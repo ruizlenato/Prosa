@@ -22,6 +22,9 @@ use super::read_sync::ReadSync;
 use super::store::Store;
 use crate::diagnostics::protocol_summary;
 
+const INITIAL_MESSAGE_PAGE: i64 = 14;
+const OLDER_MESSAGE_PAGE: i64 = 40;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkStatus {
     Welcome,
@@ -54,7 +57,12 @@ impl LinkStatus {
 pub enum Command {
     Start,
     OpenChat { jid: String, generation: u64 },
-    LoadOlderMessages { jid: String, before_ts: i64, generation: u64 },
+    LoadOlderMessages {
+        jid: String,
+        before_ts: i64,
+        before_id: String,
+        generation: u64,
+    },
     SendText { jid: String, text: String },
     ContactsSyncCompleted { session: u64, ok: bool },
     HistoryChunkDecoded { session: u64, chunk: ParsedHistoryChunk },
@@ -78,11 +86,21 @@ pub enum BackendEvent {
         messages: Vec<MessageItem>,
         older_available: bool,
     },
+    MessagesUpdated {
+        jid: String,
+        generation: u64,
+        messages: Vec<MessageItem>,
+        older_available: bool,
+    },
     OlderMessagesLoaded {
         jid: String,
         generation: u64,
         messages: Vec<MessageItem>,
         older_available: bool,
+    },
+    ChatCanonicalized {
+        from: String,
+        to: String,
     },
     SyncProgress {
         total: i32,
@@ -159,6 +177,12 @@ impl EventHandler for WorkerEventBridge {
     }
 }
 
+struct OpenChatState {
+    jid: String,
+    generation: u64,
+    loaded_limit: i64,
+}
+
 struct Worker {
     cmd_tx: tokio_mpsc::UnboundedSender<Command>,
     event_tx: mpsc::Sender<BackendEvent>,
@@ -176,7 +200,7 @@ struct Worker {
     read_sync: ReadSync,
     pending_read_sync: HashMap<String, i64>,
     connected: bool,
-    open_chat: Option<(String, u64)>,
+    open_chat: Option<OpenChatState>,
 }
 
 impl Worker {
@@ -238,8 +262,13 @@ impl Worker {
                         Command::OpenChat { jid, generation } => {
                             self.handle_open_chat(jid, generation);
                         }
-                        Command::LoadOlderMessages { jid, before_ts, generation } => {
-                            self.handle_load_older(jid, before_ts, generation);
+                        Command::LoadOlderMessages {
+                            jid,
+                            before_ts,
+                            before_id,
+                            generation,
+                        } => {
+                            self.handle_load_older(jid, before_ts, before_id, generation);
                         }
                         Command::SendText { .. } => {}
                         Command::ContactsSyncCompleted { session, ok } => {
@@ -697,6 +726,7 @@ impl Worker {
         if !chats.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
         }
+        self.emit_open_chat_refresh();
     }
 
     fn handle_contact_number_changed(
@@ -722,12 +752,12 @@ impl Worker {
         if !chats.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
         }
+        self.emit_open_chat_refresh();
     }
 
     async fn handle_messages_batch(&mut self, batch: &whatsapp_rust::types::events::MessageBatch) {
         let mut changed_chats = false;
-        let mut open_chat_updated = false;
-        let open_jid = self.open_chat.as_ref().map(|(j, _)| j.clone());
+        let mut open_chat_added: i64 = 0;
 
         for inbound in batch.messages.iter() {
             let info = &inbound.info;
@@ -774,6 +804,10 @@ impl Worker {
                 raw_proto,
             };
 
+            let is_open_chat = self
+                .open_chat
+                .as_ref()
+                .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
             let early_receipt = self.early_events.take_receipt(&chat_jid, &msg_id);
             let open_read = {
                 let Some(ref store) = self.store else {
@@ -783,6 +817,9 @@ impl Worker {
                     continue;
                 }
                 changed_chats = true;
+                if is_open_chat {
+                    open_chat_added += 1;
+                }
 
                 if !info.source.is_from_me && !info.push_name.is_empty() {
                     let _ = store.upsert_push_name(&sender_jid, info.push_name.as_str());
@@ -791,8 +828,7 @@ impl Worker {
                 if info.source.is_from_me {
                     let _ = store.mark_read_through(&chat_jid, ts_ms);
                     None
-                } else if open_jid.as_deref() == Some(chat_jid.as_str()) {
-                    open_chat_updated = true;
+                } else if is_open_chat {
                     store.mark_chat_read_all(&chat_jid).ok()
                 } else {
                     let _ = store.bump_chat_unread(&chat_jid, ts_ms);
@@ -808,19 +844,12 @@ impl Worker {
         if changed_chats {
             if let Some(ref store) = self.store {
                 self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
-                if open_chat_updated {
-                    if let Some((jid, generation)) = self.open_chat.clone() {
-                        let messages = store.get_recent_messages(&jid, 14);
-                        let total = store.count_messages(&jid);
-                        let older_available = total > messages.len() as i64;
-                        self.emit(BackendEvent::MessagesLoaded {
-                            jid,
-                            generation,
-                            messages,
-                            older_available,
-                        });
-                    }
+            }
+            if open_chat_added > 0 {
+                if let Some(ref mut open) = self.open_chat {
+                    open.loaded_limit = open.loaded_limit.saturating_add(open_chat_added);
                 }
+                self.emit_open_chat_refresh();
             }
         }
     }
@@ -860,6 +889,13 @@ impl Worker {
                 }
                 if any_updated {
                     self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                    let is_open = self
+                        .open_chat
+                        .as_ref()
+                        .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
+                    if is_open {
+                        self.emit_open_chat_refresh();
+                    }
                 }
             }
             _ => {}
@@ -888,11 +924,17 @@ impl Worker {
             }
         }
 
+        let open_canonical = self
+            .open_chat
+            .as_ref()
+            .map(|open| self.lid_dir.canonical_str(&open.jid));
         let on_demand = is_on_demand_sync(chunk.sync_type);
         let mut saved_messages = 0usize;
+        let mut open_chat_affected = false;
         for conv in chunk.conversations {
             let chat_jid = self.lid_dir.canonical_str(&conv.raw_jid);
             let chat_known = store.chat_exists(&chat_jid);
+            let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
 
             if !conv.name.is_empty() || conv.pinned || conv.archived || conv.muted || conv.last_msg_time_ms > 0 {
                 let _ = store.upsert_chat(
@@ -947,6 +989,9 @@ impl Worker {
                 };
                 if store.save_message(&new_msg, early).unwrap_or(false) {
                     saved_messages += 1;
+                    if is_open_conv {
+                        open_chat_affected = true;
+                    }
                 }
             }
 
@@ -978,16 +1023,24 @@ impl Worker {
             self.emit(BackendEvent::ChatsUpdated(chats));
             self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
         }
+        if open_chat_affected || learned > 0 || saved_pushnames > 0 {
+            self.emit_open_chat_refresh();
+        }
     }
 
     fn handle_open_chat(&mut self, jid: String, generation: u64) {
-        self.open_chat = Some((jid.clone(), generation));
+        self.open_chat = Some(OpenChatState {
+            jid: jid.clone(),
+            generation,
+            loaded_limit: INITIAL_MESSAGE_PAGE,
+        });
         let Some(ref store) = self.store else {
             return;
         };
-        let messages = store.get_recent_messages(&jid, 14);
-        let total = store.count_messages(&jid);
-        let older_available = total > messages.len() as i64;
+        let messages = store.get_recent_messages(&jid, INITIAL_MESSAGE_PAGE);
+        let older_available = messages
+            .first()
+            .is_some_and(|oldest| store.has_messages_before(&jid, oldest.timestamp, &oldest.id));
         self.emit(BackendEvent::MessagesLoaded {
             jid: jid.clone(),
             generation,
@@ -1001,6 +1054,40 @@ impl Worker {
             self.spawn_mark_as_read(&jid, targets);
             self.queue_read_sync(&jid, max_ts);
         }
+    }
+
+    fn emit_open_chat_refresh(&mut self) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let (canonical, old_jid, generation, loaded_limit) = {
+            let Some(ref mut open) = self.open_chat else {
+                return;
+            };
+            let canonical = self.lid_dir.canonical_str(&open.jid);
+            let old_jid = if canonical != open.jid {
+                Some(std::mem::replace(&mut open.jid, canonical.clone()))
+            } else {
+                None
+            };
+            (canonical, old_jid, open.generation, open.loaded_limit)
+        };
+        if let Some(old) = old_jid {
+            self.emit(BackendEvent::ChatCanonicalized {
+                from: old,
+                to: canonical.clone(),
+            });
+        }
+        let messages = store.get_recent_messages(&canonical, loaded_limit);
+        let older_available = messages.first().is_some_and(|oldest| {
+            store.has_messages_before(&canonical, oldest.timestamp, &oldest.id)
+        });
+        self.emit(BackendEvent::MessagesUpdated {
+            jid: canonical,
+            generation,
+            messages,
+            older_available,
+        });
     }
 
     fn spawn_mark_as_read(&self, chat_jid: &str, targets: Vec<(String, String)>) {
@@ -1083,16 +1170,26 @@ impl Worker {
         });
     }
 
-    fn handle_load_older(&self, jid: String, before_ts: i64, generation: u64) {
+    fn handle_load_older(
+        &mut self,
+        jid: String,
+        before_ts: i64,
+        before_id: String,
+        generation: u64,
+    ) {
         let Some(ref store) = self.store else {
             return;
         };
-        let messages = store.get_messages_before(&jid, before_ts, 40);
-        let total = store.count_messages(&jid);
+        let messages = store.get_messages_before(&jid, before_ts, &before_id, OLDER_MESSAGE_PAGE);
         let older_available = messages
             .first()
-            .map(|_| total > messages.len() as i64)
-            .unwrap_or(false);
+            .is_some_and(|oldest| store.has_messages_before(&jid, oldest.timestamp, &oldest.id));
+        if let Some(ref mut open) = self.open_chat
+            && open.jid == jid
+            && open.generation == generation
+        {
+            open.loaded_limit = open.loaded_limit.saturating_add(messages.len() as i64);
+        }
         self.emit(BackendEvent::OlderMessagesLoaded {
             jid,
             generation,
@@ -1143,6 +1240,7 @@ impl Worker {
     async fn reset_session(&mut self, message: &str) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
+        self.open_chat = None;
         self.clear_qr_file();
 
         if let Some(client) = self.client.take() {

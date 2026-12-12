@@ -241,16 +241,6 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
-    pub fn count_messages(&self, chat_jid: &str) -> i64 {
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1",
-                params![chat_jid],
-                |row| row.get(0),
-            )
-            .unwrap_or(0)
-    }
-
     pub fn get_recent_messages(&self, chat_jid: &str, limit: i64) -> Vec<MessageItem> {
         let mut items = self.query_messages_desc(chat_jid, None, limit);
         items.reverse();
@@ -261,20 +251,36 @@ impl Store {
         &self,
         chat_jid: &str,
         before_ts: i64,
+        before_id: &str,
         limit: i64,
     ) -> Vec<MessageItem> {
-        let mut items = self.query_messages_desc(chat_jid, Some(before_ts), limit);
+        let mut items = self.query_messages_desc(chat_jid, Some((before_ts, before_id)), limit);
         items.reverse();
         items
+    }
+
+    pub fn has_messages_before(&self, chat_jid: &str, before_ts: i64, before_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM messages
+                    WHERE chat_jid = ?1
+                      AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))
+                    LIMIT 1
+                )",
+                params![chat_jid, before_ts, before_id],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap_or(false)
     }
 
     fn query_messages_desc(
         &self,
         chat_jid: &str,
-        before_ts: Option<i64>,
+        before: Option<(i64, &str)>,
         limit: i64,
     ) -> Vec<MessageItem> {
-        let sql = if before_ts.is_some() {
+        let sql = if before.is_some() {
             r"
             SELECT
                 m.id,
@@ -296,9 +302,10 @@ impl Store {
                 COALESCE(ct.saved, 0) AS sender_saved
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
-            WHERE m.chat_jid = ?1 AND m.timestamp < ?2
+            WHERE m.chat_jid = ?1
+              AND (m.timestamp < ?2 OR (m.timestamp = ?2 AND m.id < ?3))
             ORDER BY m.timestamp DESC, m.id DESC
-            LIMIT ?3
+            LIMIT ?4
             "
         } else {
             r"
@@ -349,8 +356,8 @@ impl Store {
             })
         };
 
-        let mapped = match before_ts {
-            Some(ts) => stmt.query_map(params![chat_jid, ts, limit], map_row),
+        let mapped = match before {
+            Some((ts, id)) => stmt.query_map(params![chat_jid, ts, id, limit], map_row),
             None => stmt.query_map(params![chat_jid, limit], map_row),
         };
         let Ok(rows) = mapped else {
@@ -1020,5 +1027,111 @@ mod tests {
 
         store.mark_read_through(b, 3000).unwrap();
         assert_eq!(store.get_chat_list()[1].unread_count, 0);
+    }
+
+    #[test]
+    fn keyset_pagination_handles_tied_timestamps_without_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x44u8; 32]).unwrap();
+        let chat = "551199990000@s.whatsapp.net";
+
+        let specs = [
+            ("id_1", 1000i64),
+            ("id_2", 2000),
+            ("id_3", 2000),
+            ("id_4", 2000),
+            ("id_5", 3000),
+            ("id_6", 3000),
+        ];
+        for (id, ts) in specs {
+            assert!(
+                store
+                    .save_message(
+                        &NewMessage {
+                            id: id.to_string(),
+                            chat_jid: chat.to_string(),
+                            sender_jid: chat.to_string(),
+                            is_from_me: false,
+                            is_delivered: false,
+                            is_read: false,
+                            text_content: Some(id.to_string()),
+                            message_type: "text".to_string(),
+                            media_type: "text".to_string(),
+                            timestamp: ts,
+                            push_name: "Ana".to_string(),
+                            edited_at: None,
+                            raw_proto: None,
+                        },
+                        None,
+                    )
+                    .unwrap()
+            );
+        }
+
+        let page1 = store.get_recent_messages(chat, 2);
+        let ids1: Vec<&str> = page1.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids1, vec!["id_5", "id_6"]);
+        assert!(store.has_messages_before(chat, page1[0].timestamp, &page1[0].id));
+
+        let page2 = store.get_messages_before(chat, page1[0].timestamp, &page1[0].id, 2);
+        let ids2: Vec<&str> = page2.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids2, vec!["id_3", "id_4"]);
+        assert!(store.has_messages_before(chat, page2[0].timestamp, &page2[0].id));
+
+        let page3 = store.get_messages_before(chat, page2[0].timestamp, &page2[0].id, 2);
+        let ids3: Vec<&str> = page3.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids3, vec!["id_1", "id_2"]);
+        assert!(!store.has_messages_before(chat, page3[0].timestamp, &page3[0].id));
+    }
+
+    #[test]
+    fn stores_raw_proto_and_updates_outgoing_receipt_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x55u8; 32]).unwrap();
+        let chat = "551188887777@s.whatsapp.net";
+        let raw = vec![0x0a, 0x03, 0x01, 0x02, 0x03];
+
+        assert!(
+            store
+                .save_message(
+                    &NewMessage {
+                        id: "out_media_1".to_string(),
+                        chat_jid: chat.to_string(),
+                        sender_jid: chat.to_string(),
+                        is_from_me: true,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: None,
+                        message_type: "image".to_string(),
+                        media_type: "image".to_string(),
+                        timestamp: 5000,
+                        push_name: String::new(),
+                        edited_at: None,
+                        raw_proto: Some(raw.clone()),
+                    },
+                    None,
+                )
+                .unwrap()
+        );
+
+        let stored_blob: Option<Vec<u8>> = store
+            .conn
+            .query_row(
+                "SELECT raw_proto FROM messages WHERE id = 'out_media_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_blob, Some(raw));
+
+        assert!(store.mark_message_receipt("out_media_1", true, false).unwrap());
+        let after_delivered = store.get_recent_messages(chat, 10);
+        assert!(after_delivered[0].is_delivered);
+        assert!(!after_delivered[0].is_read);
+
+        assert!(store.mark_message_receipt("out_media_1", true, true).unwrap());
+        let after_read = store.get_recent_messages(chat, 10);
+        assert!(after_read[0].is_delivered);
+        assert!(after_read[0].is_read);
     }
 }

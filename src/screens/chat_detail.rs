@@ -1,5 +1,5 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
-use crate::protocol::models::MessageItem;
+use crate::protocol::models::{MessageItem, MessageKind};
 use crate::screens::chat_row::avatar_placeholder;
 use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, secondary_text, sender_color};
 use std::process::Command;
@@ -7,23 +7,20 @@ use windows_reactor::*;
 
 pub(crate) fn media_label(media_type: &str) -> &'static str {
     let kind = media_type.to_ascii_lowercase();
-    if kind.contains("live_location") || kind.contains("live-location") || kind.contains("livelocation")
+    if kind.contains("live_location")
+        || kind.contains("live-location")
+        || kind.contains("livelocation")
     {
-        "📍 Real time Location"
-    } else if kind.contains("location") {
-        "📍 Location"
-    } else if kind.contains("poll") {
-        "📊 Poll"
-    } else if kind.contains("image") {
-        "🖼 Image"
-    } else if kind.contains("video") || kind == "ptv" {
-        "📹 Video"
-    } else if kind.contains("audio") || kind.contains("ptt") || kind == "voice" {
-        "🎤 Voice message"
-    } else if kind.contains("sticker") {
-        "🎭 Sticker"
-    } else {
-        "📎 File"
+        return "📍 Real time Location";
+    }
+    match MessageKind::from_media_type(media_type) {
+        MessageKind::Image => "🖼 Image",
+        MessageKind::Audio => "🎤 Voice message",
+        MessageKind::Video => "📹 Video",
+        MessageKind::Sticker => "🎭 Sticker",
+        MessageKind::Location => "📍 Location",
+        MessageKind::Poll => "📊 Poll",
+        MessageKind::Text | MessageKind::Document | MessageKind::Unknown => "📎 File",
     }
 }
 
@@ -721,5 +718,35 @@ pub fn chat_detail(
                     )),
             )
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_label_maps_all_media_kinds() {
+        assert_eq!(media_label("image"), "🖼 Image");
+        assert_eq!(media_label("audio"), "🎤 Voice message");
+        assert_eq!(media_label("ptt"), "🎤 Voice message");
+        assert_eq!(media_label("video"), "📹 Video");
+        assert_eq!(media_label("document"), "📎 File");
+        assert_eq!(media_label("sticker"), "🎭 Sticker");
+        assert_eq!(media_label("location"), "📍 Location");
+        assert_eq!(media_label("live_location"), "📍 Real time Location");
+        assert_eq!(media_label("poll"), "📊 Poll");
+        assert_eq!(media_label("unknown"), "📎 File");
+    }
+
+    #[test]
+    fn sender_fallback_never_formats_lid_as_phone() {
+        assert_eq!(sender_fallback("12345678901234@lid"), "Unknown contact");
+        assert_eq!(
+            sender_fallback("12345678901234@hosted.lid"),
+            "Unknown contact"
+        );
+        let pn = sender_fallback("5511999887766@s.whatsapp.net");
+        assert!(pn.starts_with("+55"));
     }
 }

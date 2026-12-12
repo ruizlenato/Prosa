@@ -26,7 +26,6 @@ impl MessageKind {
         }
     }
 
-    #[allow(dead_code)]
     pub fn from_media_type(raw: &str) -> Self {
         let kind = raw.to_ascii_lowercase();
         if kind == "text" || kind.is_empty() {

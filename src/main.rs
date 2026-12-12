@@ -127,6 +127,19 @@ impl ProsaApp {
                         self.older_available = older_available;
                     }
                 }
+                BackendEvent::MessagesUpdated {
+                    jid,
+                    generation,
+                    messages,
+                    older_available,
+                } => {
+                    if self.selected_chat_jid.as_deref() == Some(jid.as_str())
+                        && self.chat_open_generation == generation
+                    {
+                        self.messages = messages;
+                        self.older_available = older_available;
+                    }
+                }
                 BackendEvent::OlderMessagesLoaded {
                     jid,
                     generation,
@@ -137,11 +150,21 @@ impl ProsaApp {
                         && self.chat_open_generation == generation
                     {
                         if !messages.is_empty() {
-                            let mut merged = messages;
+                            let existing: std::collections::HashSet<&str> =
+                                self.messages.iter().map(|m| m.id.as_str()).collect();
+                            let mut merged: Vec<MessageItem> = messages
+                                .into_iter()
+                                .filter(|m| !existing.contains(m.id.as_str()))
+                                .collect();
                             merged.append(&mut self.messages);
                             self.messages = merged;
                         }
                         self.older_available = older_available;
+                    }
+                }
+                BackendEvent::ChatCanonicalized { from, to } => {
+                    if self.selected_chat_jid.as_deref() == Some(from.as_str()) {
+                        self.selected_chat_jid = Some(to);
                     }
                 }
                 BackendEvent::SyncProgress { total, completed } => {
@@ -214,10 +237,13 @@ impl Component for ProsaApp {
                 });
             }
             Message::LoadOlder(jid) => {
-                if let Some(oldest_ts) = self.messages.first().map(|m| m.timestamp) {
+                if let Some((before_ts, before_id)) =
+                    self.messages.first().map(|m| (m.timestamp, m.id.clone()))
+                {
                     self.backend.send(Command::LoadOlderMessages {
                         jid,
-                        before_ts: oldest_ts,
+                        before_ts,
+                        before_id,
                         generation: self.chat_open_generation,
                     });
                 }
