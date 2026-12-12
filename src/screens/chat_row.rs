@@ -1,0 +1,392 @@
+use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
+use crate::protocol::models::ChatListItem;
+use crate::screens::chat_detail::media_label;
+use crate::screens::{contact_display_title, image, secondary_text, subtle_fill};
+use windows_reactor::*;
+
+fn format_timestamp(ts_ms: i64) -> String {
+    let dt = match chrono::DateTime::from_timestamp_millis(ts_ms) {
+        Some(dt) => dt.with_timezone(&chrono::Local),
+        None => return String::new(),
+    };
+    let now = chrono::Local::now();
+    let diff_days = (now - dt).num_days();
+    if diff_days == 0 {
+        dt.format("%H:%M").to_string()
+    } else if diff_days < 7 {
+        dt.format("%a").to_string()
+    } else {
+        dt.format("%d/%m/%Y").to_string()
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn bold_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    while index < chars.len() {
+        if chars[index] == '*' {
+            if index == open + 1 {
+                return None;
+            }
+            let content = &chars[open + 1..index];
+            if content.iter().any(|c| *c == '*') {
+                return None;
+            }
+            if content[0].is_whitespace() || content[content.len() - 1].is_whitespace() {
+                return None;
+            }
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn preview_segments(text: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut segments: Vec<(String, bool)> = Vec::new();
+    let mut plain = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '*' {
+            if let Some(close) = bold_close(&chars, index) {
+                let content: String = chars[index + 1..close].iter().collect();
+                if !plain.is_empty() {
+                    segments.push((std::mem::take(&mut plain), false));
+                }
+                segments.push((content, true));
+                index = close + 1;
+                continue;
+            }
+        }
+        plain.push(chars[index]);
+        index += 1;
+    }
+    if !plain.is_empty() {
+        segments.push((plain, false));
+    }
+    if segments.is_empty() {
+        segments.push((text.to_string(), false));
+    }
+    segments
+}
+
+fn preview_block(text: &str, bold: bool, scheme: ColorScheme) -> TextBlock {
+    let weight = if bold {
+        FontWeight::SEMI_BOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    TextBlock::new()
+        .text(text)
+        .font_size(13.0)
+        .font_weight(weight)
+        .foreground(secondary_text(scheme))
+        .text_wrapping(TextWrapping::NoWrap)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .max_lines(1)
+        .grid_column(0)
+        .vertical_alignment(VerticalAlignment::Top)
+}
+
+fn preview_view(preview: &str, prefix: Option<String>, scheme: ColorScheme) -> View {
+    let mut spans: Vec<(String, bool)> = Vec::new();
+    let has_prefix = prefix.is_some();
+    if let Some(prefix) = prefix {
+        spans.push((prefix, false));
+    }
+    let body_start = spans.len();
+    spans.extend(preview_segments(preview));
+    if spans.len() == 1 {
+        let (text, bold) = &spans[0];
+        return preview_block(text, *bold, scheme).into();
+    }
+    let count = spans.len();
+    let mut columns: Vec<GridLength> = Vec::with_capacity(count);
+    for index in 0..count {
+        if index + 1 == count {
+            columns.push(GridLength::STAR);
+        } else {
+            columns.push(GridLength::Auto);
+        }
+    }
+    let blocks: Vec<KeyedView> = spans
+        .iter()
+        .enumerate()
+        .map(|(index, (text, bold))| {
+            let mut block = preview_block(text, *bold, scheme).grid_column(index as i32);
+            if has_prefix && index == body_start {
+                block = block.margin(Thickness::new(4.0, 0.0, 0.0, 0.0));
+            }
+            KeyedView::new(format!("preview-{index}"), block)
+        })
+        .collect();
+    Grid::new()
+        .columns(columns)
+        .grid_column(0)
+        .vertical_alignment(VerticalAlignment::Top)
+        .keyed_children(blocks)
+        .into()
+}
+
+fn preview_text(item: &ChatListItem, max_chars: usize) -> String {
+    let body = item.last_message.as_deref().unwrap_or("");
+    if body.is_empty() {
+        let media_type = item.last_media_type.as_str();
+        if media_type.is_empty() || media_type == "text" {
+            return "No messages".to_string();
+        }
+        return media_label(media_type).to_string();
+    }
+    let flat: String = body
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let squeezed = flat.split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    truncate(&squeezed, max_chars)
+}
+
+fn timestamp_unread(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
+        ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
+    }
+}
+
+fn badge_text_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0xFF, 0xFF, 0xFF),
+        ColorScheme::Dark => Color::rgb(0x00, 0x00, 0x00),
+    }
+}
+
+fn selected_fill(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x14, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x59, 0xA8, 0xA8, 0xA8),
+    }
+}
+
+pub(crate) fn avatar_placeholder(
+    uri: &str,
+    size: f64,
+    corner_radius: f64,
+    scheme: ColorScheme,
+) -> View {
+    Border::new()
+        .width(size)
+        .height(size)
+        .corner_radius(corner_radius)
+        .background(subtle_fill(scheme))
+        .content(
+            image(uri)
+                .stretch(Stretch::UniformToFill)
+                .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_alignment(HorizontalAlignment::Center),
+        )
+        .into()
+}
+
+pub fn chat_row(
+    item: ChatListItem,
+    fallback_uri: &str,
+    name_max_chars: usize,
+    preview_max_chars: usize,
+    is_selected: bool,
+    scheme: ColorScheme,
+    set_selected_chat: &Callback<String>,
+) -> View {
+    let display_name = contact_display_title(
+        &item.jid,
+        &truncate(&item.display_name, name_max_chars),
+        item.contact_saved,
+    );
+    let preview = preview_text(&item, preview_max_chars);
+    let sender_prefix = if item.jid.ends_with("@g.us")
+        && !item.last_is_from_me
+        && !item.last_sender_name.is_empty()
+    {
+        Some(if item.last_sender_saved {
+            format!("{}: ", item.last_sender_name)
+        } else {
+            format!("~ {}: ", item.last_sender_name)
+        })
+    } else {
+        None
+    };
+    let timestamp = format_timestamp(item.last_message_timestamp);
+    let unread = item.unread_count;
+
+    let unread_badge: View = if unread > 0 {
+        let badge_text = if unread > 999 {
+            "999+".to_string()
+        } else {
+            unread.to_string()
+        };
+        TextBlock::new()
+            .text(&badge_text)
+            .font_size(10.78)
+            .foreground(badge_text_color(scheme))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+    } else {
+        TextBlock::new().into()
+    };
+
+    let unread_cell: View = if unread > 0 {
+        Border::new()
+            .background(Color::rgb(0x1D, 0xAA, 0x61))
+            .corner_radius(9.0)
+            .min_width(20.0)
+            .height(18.0)
+            .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(unread_badge)
+            .into()
+    } else {
+        TextBlock::new().into()
+    };
+
+    let muted_icon: View = if item.muted {
+        SymbolIcon::new()
+            .symbol(Symbol::Mute)
+            .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+    } else {
+        TextBlock::new().into()
+    };
+
+    let pin_icon: View = if item.pinned {
+        SymbolIcon::new()
+            .symbol(Symbol::Pin)
+            .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+    } else {
+        TextBlock::new().into()
+    };
+
+    let flags_strip = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .height(20.0)
+        .min_width(14.0)
+        .vertical_alignment(VerticalAlignment::Top)
+        .grid_column(1)
+        .children((muted_icon, pin_icon, unread_cell));
+
+    let timestamp_style = if unread > 0 {
+        (timestamp_unread(scheme), FontWeight::SEMI_BOLD)
+    } else {
+        (secondary_text(scheme), FontWeight::NORMAL)
+    };
+
+    let title_row = Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .grid_row(0)
+        .vertical_alignment(VerticalAlignment::Bottom)
+        .margin(Thickness::new(0.0, 0.0, 0.0, -1.0))
+        .children((
+            TextBlock::new()
+                .text(&display_name)
+                .font_size(14.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(ThemeBrush::PrimaryText)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .max_lines(1)
+                .vertical_alignment(VerticalAlignment::Center),
+            TextBlock::new()
+                .text(&timestamp)
+                .font_size(12.0)
+                .font_weight(timestamp_style.1)
+                .foreground(timestamp_style.0)
+                .margin(Thickness::new(14.0, 0.0, 0.0, 0.0))
+                .grid_column(1)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Center),
+        ));
+
+    let preview_left: View = if item.last_is_from_me {
+        let tick_uri = if item.last_is_read {
+            read_tick_uri()
+        } else if item.last_is_delivered {
+            delivered_tick_uri()
+        } else {
+            sent_tick_uri()
+        };
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(2.0)
+            .grid_column(0)
+            .vertical_alignment(VerticalAlignment::Top)
+            .children((
+                image(tick_uri)
+                    .width(16.0)
+                    .height(16.0)
+                    .vertical_alignment(VerticalAlignment::Top),
+                preview_view(&preview, sender_prefix, scheme),
+            ))
+            .into()
+    } else {
+        preview_view(&preview, sender_prefix, scheme)
+    };
+
+    let preview_row = Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .grid_row(1)
+        .vertical_alignment(VerticalAlignment::Top)
+        .margin(Thickness::new(0.0, -1.0, 0.0, 0.0))
+        .children((preview_left, flags_strip));
+
+    let text_stack = Grid::new()
+        .rows([GridLength::Star(1.0), GridLength::Star(1.0)])
+        .grid_column(1)
+        .children((title_row, preview_row));
+
+    let avatar_uri = item.avatar_uri.as_deref().unwrap_or(fallback_uri);
+    let avatar = Border::new()
+        .grid_column(0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(24.0, 12.0, 14.0, 12.0))
+        .content(avatar_placeholder(avatar_uri, 48.0, 24.0, scheme));
+
+    let background = Border::new()
+        .margin(Thickness::new(15.0, 2.0, 10.0, 2.0))
+        .corner_radius(5.0);
+    let background = if is_selected {
+        background.background(selected_fill(scheme))
+    } else {
+        background
+    };
+
+    let content = Grid::new()
+        .columns([
+            GridLength::Auto,
+            GridLength::STAR,
+            GridLength::Pixel(24.0),
+        ])
+        .children((avatar, text_stack));
+
+    Border::new()
+        .margin(Thickness::new(-28.0, 0.0, -12.0, 0.0))
+        .background(Color::transparent())
+        .on_pointer_released({
+            let set_selected_chat = set_selected_chat.clone();
+            let jid = item.jid.clone();
+            move |_| {
+                let _ = set_selected_chat.call(jid.clone());
+            }
+        })
+        .content(Grid::new().children((background, content)))
+        .into()
+}

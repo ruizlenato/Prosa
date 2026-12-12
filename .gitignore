@@ -1,0 +1,6 @@
+target/
+*.db
+*.db.enc
+*.db-wal
+*.db-shm
+examples/*

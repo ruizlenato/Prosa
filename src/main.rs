@@ -1,0 +1,340 @@
+#![windows_subsystem = "console"]
+
+mod components;
+mod diagnostics;
+mod protocol;
+mod safety;
+mod screens;
+mod single_instance;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+use protocol::models::{ChatListItem, MessageItem};
+use protocol::{BackendEvent, BackendHandle, Command, LinkStatus};
+use windows_reactor::*;
+
+static WAKE_TX: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn trigger_wake() {
+    if !WAKE_PENDING.swap(true, Ordering::AcqRel)
+        && let Some(tx) = WAKE_TX.get()
+    {
+        let _ = tx.send(());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AppScreen {
+    Welcome,
+    QrLogin,
+    Loading,
+    Main,
+}
+
+#[derive(Clone)]
+enum Message {
+    Wake,
+    Started,
+    Scheme(ColorScheme),
+    TogglePane,
+    SelectChat(String),
+    LoadOlder(String),
+}
+
+struct ProsaApp {
+    backend: BackendHandle,
+    wake_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+    scheme: ColorScheme,
+    pane_open: bool,
+    screen: AppScreen,
+    qr_image_path: Option<String>,
+    error: Option<String>,
+    sync_total: i32,
+    sync_completed_count: i32,
+    chat_list: Vec<ChatListItem>,
+    channel_list: Vec<ChatListItem>,
+    profile_picture_url: Option<String>,
+    messages: Vec<MessageItem>,
+    selected_chat_jid: Option<String>,
+    chat_open_generation: u64,
+    messages_open_generation: u64,
+    older_available: bool,
+    render_gen: u64,
+}
+
+fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<ProsaApp>) {
+    let rx = Arc::clone(rx);
+    let _ = context.spawn_background(move |_| {
+        if let Ok(rx) = rx.lock() {
+            let _ = rx.recv();
+        }
+        Message::Wake
+    });
+}
+
+impl ProsaApp {
+    fn drain_backend_events(&mut self) {
+        while let Ok(event) = self.backend.try_recv() {
+            self.render_gen = self.render_gen.wrapping_add(1);
+            match event {
+                BackendEvent::LinkStatusChanged(status) => match status {
+                    LinkStatus::Welcome => {
+                        self.screen = AppScreen::Welcome;
+                        self.qr_image_path = None;
+                        self.chat_list.clear();
+                        self.messages.clear();
+                        self.selected_chat_jid = None;
+                    }
+                    LinkStatus::Starting | LinkStatus::Connecting | LinkStatus::Syncing => {
+                        self.error = None;
+                        self.screen = AppScreen::Loading;
+                    }
+                    LinkStatus::QrCode { qr_image_path } => {
+                        self.error = None;
+                        self.qr_image_path = qr_image_path;
+                        self.screen = AppScreen::QrLogin;
+                    }
+                    LinkStatus::Connected => {
+                        self.error = None;
+                        self.qr_image_path = None;
+                        self.screen = AppScreen::Main;
+                    }
+                    LinkStatus::Disconnected { reason } => {
+                        self.error = Some(reason);
+                    }
+                    LinkStatus::Failed(msg) => {
+                        self.error = Some(msg);
+                        self.qr_image_path = None;
+                        self.screen = AppScreen::Welcome;
+                    }
+                },
+                BackendEvent::ChatsUpdated(chats) => {
+                    self.chat_list = chats;
+                }
+                BackendEvent::MessagesLoaded {
+                    jid,
+                    generation,
+                    messages,
+                    older_available,
+                } => {
+                    if self.selected_chat_jid.as_deref() == Some(jid.as_str())
+                        && self.chat_open_generation == generation
+                    {
+                        self.messages = messages;
+                        self.messages_open_generation = generation;
+                        self.older_available = older_available;
+                    }
+                }
+                BackendEvent::OlderMessagesLoaded {
+                    jid,
+                    generation,
+                    messages,
+                    older_available,
+                } => {
+                    if self.selected_chat_jid.as_deref() == Some(jid.as_str())
+                        && self.chat_open_generation == generation
+                    {
+                        if !messages.is_empty() {
+                            let mut merged = messages;
+                            merged.append(&mut self.messages);
+                            self.messages = merged;
+                        }
+                        self.older_available = older_available;
+                    }
+                }
+                BackendEvent::SyncProgress { total, completed } => {
+                    self.sync_total = total;
+                    self.sync_completed_count = completed;
+                }
+                BackendEvent::Error(msg) => {
+                    self.error = Some(msg);
+                }
+            }
+        }
+    }
+}
+
+impl Component for ProsaApp {
+    type Input = ();
+    type Message = Message;
+
+    fn create(_input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = WAKE_TX.set(tx);
+        let wake_rx = Arc::new(Mutex::new(rx));
+        arm_wake(&wake_rx, context);
+
+        let backend = BackendHandle::spawn(Arc::new(trigger_wake));
+
+        Self {
+            backend,
+            wake_rx,
+            scheme: ColorScheme::Light,
+            pane_open: false,
+            screen: AppScreen::Welcome,
+            qr_image_path: None,
+            error: None,
+            sync_total: 0,
+            sync_completed_count: 0,
+            chat_list: Vec::new(),
+            channel_list: Vec::new(),
+            profile_picture_url: None,
+            messages: Vec::new(),
+            selected_chat_jid: None,
+            chat_open_generation: 0,
+            messages_open_generation: 0,
+            older_available: false,
+            render_gen: 0,
+        }
+    }
+
+    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
+        match message {
+            Message::Wake => {
+                WAKE_PENDING.store(false, Ordering::Release);
+                self.drain_backend_events();
+                arm_wake(&self.wake_rx, context);
+            }
+            Message::Started => {
+                self.error = None;
+                self.screen = AppScreen::QrLogin;
+                self.backend.send(Command::Start);
+            }
+            Message::Scheme(scheme) => self.scheme = scheme,
+            Message::TogglePane => self.pane_open = !self.pane_open,
+            Message::SelectChat(jid) => {
+                self.selected_chat_jid = Some(jid.clone());
+                self.chat_open_generation = self.chat_open_generation.wrapping_add(1);
+                self.older_available = false;
+                self.backend.send(Command::OpenChat {
+                    jid,
+                    generation: self.chat_open_generation,
+                });
+            }
+            Message::LoadOlder(jid) => {
+                if let Some(oldest_ts) = self.messages.first().map(|m| m.timestamp) {
+                    self.backend.send(Command::LoadOlderMessages {
+                        jid,
+                        before_ts: oldest_ts,
+                        generation: self.chat_open_generation,
+                    });
+                }
+            }
+        }
+    }
+
+    fn view(&self, _input: &Self::Input, context: &mut ViewContext<Self>) -> View {
+        context.window_visuals(
+            WindowVisuals::new()
+                .backdrop(SystemBackdrop::None)
+                .client_size(900.0, 600.0)
+                .constraints(WindowConstraints::default()),
+        );
+        let scheme_callback = context.callback(Message::Scheme);
+        context.on_color_scheme(scheme_callback);
+
+        let is_welcome = self.screen == AppScreen::Welcome;
+        let is_main = self.screen == AppScreen::Main;
+        let frame = if is_welcome { 48.0 } else { 0.0 };
+
+        let title_bar = TitleBar::new()
+            .title(if is_main { "Prosa" } else { "" })
+            .is_pane_toggle_button_visible(is_main)
+            .preferred_height(WindowTitleBarHeight::Standard)
+            .on_pane_toggle_requested(context.message(Message::TogglePane));
+
+        let title_bar: View = title_bar.right_header(TextBlock::new()).into();
+
+        let content: View = match self.screen {
+            AppScreen::Welcome => {
+                let welcome = screens::welcome::welcome_screen(
+                    self.scheme,
+                    context.message(Message::Started),
+                );
+                if let Some(ref err) = self.error {
+                    StackPanel::new()
+                        .spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .children((
+                            welcome,
+                            TextBlock::new()
+                                .text(err)
+                                .foreground(Color::rgb(0xC4, 0x2B, 0x1C))
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .text_wrapping(TextWrapping::Wrap),
+                        ))
+                        .into()
+                } else {
+                    welcome
+                }
+            }
+            AppScreen::QrLogin => screens::login::login_screen(
+                &screens::login::LoginProps {
+                    mode: screens::login::LoginMode::QrCode {
+                        qr_image_path: self.qr_image_path.clone(),
+                    },
+                },
+                self.scheme,
+            ),
+            AppScreen::Loading => screens::loading::loading_screen(
+                &screens::loading::LoadingProps {
+                    sync_total: self.sync_total,
+                    sync_completed_count: self.sync_completed_count,
+                },
+                self.scheme,
+            ),
+            AppScreen::Main => {
+                let select_cb = context.callback(Message::SelectChat);
+                let older_cb = context.callback(Message::LoadOlder);
+                View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
+                    chat_list: self.chat_list.clone(),
+                    channel_list: self.channel_list.clone(),
+                    profile_picture_url: self.profile_picture_url.clone(),
+                    render_gen: self.render_gen,
+                    messages: self.messages.clone(),
+                    messages_open_generation: self.messages_open_generation,
+                    has_older: self.older_available,
+                    pane_open: self.pane_open,
+                    scheme: self.scheme,
+                    on_chat_selected: select_cb,
+                    on_load_older: older_cb,
+                })
+            }
+        };
+
+        let chrome = Border::new()
+            .grid_row(0)
+            .margin(Thickness::new(frame, frame, frame, 0.0))
+            .content(title_bar);
+
+        let body = Border::new()
+            .grid_row(1)
+            .margin(Thickness::new(frame, 0.0, frame, frame))
+            .content(content);
+
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR])
+            .background(screens::main_background(self.scheme))
+            .children((chrome, body))
+            .into()
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance_guard) = single_instance::acquire() else {
+        return Ok(());
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "prosa=info,whatsapp_rust=warn".into()),
+        )
+        .init();
+
+    App::run_component::<ProsaApp>(())?;
+    Ok(())
+}

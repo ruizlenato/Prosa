@@ -1,0 +1,722 @@
+use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
+use crate::protocol::models::MessageItem;
+use crate::screens::chat_row::avatar_placeholder;
+use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, secondary_text, sender_color};
+use std::process::Command;
+use windows_reactor::*;
+
+pub(crate) fn media_label(media_type: &str) -> &'static str {
+    let kind = media_type.to_ascii_lowercase();
+    if kind.contains("live_location") || kind.contains("live-location") || kind.contains("livelocation")
+    {
+        "📍 Real time Location"
+    } else if kind.contains("location") {
+        "📍 Location"
+    } else if kind.contains("poll") {
+        "📊 Poll"
+    } else if kind.contains("image") {
+        "🖼 Image"
+    } else if kind.contains("video") || kind == "ptv" {
+        "📹 Video"
+    } else if kind.contains("audio") || kind.contains("ptt") || kind == "voice" {
+        "🎤 Voice message"
+    } else if kind.contains("sticker") {
+        "🎭 Sticker"
+    } else {
+        "📎 File"
+    }
+}
+
+fn format_time(ts_ms: i64) -> String {
+    let dt = match chrono::DateTime::from_timestamp_millis(ts_ms) {
+        Some(dt) => dt.with_timezone(&chrono::Local),
+        None => return String::new(),
+    };
+    dt.format("%H:%M").to_string()
+}
+
+fn bold_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    while index < chars.len() {
+        if chars[index] == '*' {
+            if index == open + 1 {
+                return None;
+            }
+            let content = &chars[open + 1..index];
+            if content.iter().any(|c| *c == '*') {
+                return None;
+            }
+            if content[0].is_whitespace() || content[content.len() - 1].is_whitespace() {
+                return None;
+            }
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn styled_spans(text: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans: Vec<(String, bool)> = Vec::new();
+    let mut plain = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '*' {
+            let closed = bold_close(&chars, index)
+                .filter(|close| *close > index + 1 && !chars[index + 1].is_whitespace());
+            if let Some(close) = closed {
+                let content: String = chars[index + 1..close].iter().collect();
+                if !plain.is_empty() {
+                    spans.push((std::mem::take(&mut plain), false));
+                }
+                spans.push((content, true));
+                index = close + 1;
+                continue;
+            }
+        }
+        plain.push(chars[index]);
+        index += 1;
+    }
+    if !plain.is_empty() {
+        spans.push((plain, false));
+    }
+    spans
+}
+
+fn link_bounds(text: &str) -> Option<(usize, usize)> {
+    let lowered = text.to_ascii_lowercase();
+    let start = match (lowered.find("http://"), lowered.find("https://")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let rest = &text[start..];
+    let length = rest
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    Some((start, start + length))
+}
+
+fn message_segments(raw: &str) -> Vec<(String, bool, bool)> {
+    let spans = styled_spans(raw);
+    let mut combined = String::new();
+    for (text, _) in &spans {
+        combined.push_str(text);
+    }
+    let link = link_bounds(&combined);
+    let mut segments: Vec<(String, bool, bool)> = Vec::new();
+    let mut offset = 0;
+    for (text, bold) in spans {
+        let start = offset;
+        let end = offset + text.len();
+        offset = end;
+        let mut parts: Vec<(String, bool, bool)> = Vec::new();
+        let mut handled = false;
+        if let Some((link_start, link_end)) = link {
+            let low = link_start.max(start);
+            let high = link_end.min(end);
+            if low < high {
+                handled = true;
+                if low > start {
+                    parts.push((text[..low - start].to_string(), bold, false));
+                }
+                parts.push((text[low - start..high - start].to_string(), bold, true));
+                if high < end {
+                    parts.push((text[high - start..].to_string(), bold, false));
+                }
+            }
+        }
+        if !handled {
+            parts.push((text, bold, false));
+        }
+        for part in parts {
+            if part.0.is_empty() {
+                continue;
+            }
+            match segments.last_mut() {
+                Some(last) if last.1 == part.1 && last.2 == part.2 => last.0.push_str(&part.0),
+                _ => segments.push(part),
+            }
+        }
+    }
+    if segments.is_empty() {
+        segments.push((raw.to_string(), false, false));
+    }
+    segments
+}
+
+fn sender_fallback(sender_jid: &str) -> String {
+    let local = sender_jid.split('@').next().unwrap_or(sender_jid);
+    let digits: String = local.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return local.to_string();
+    }
+    intl_phone(&digits)
+}
+
+fn link_text_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x00, 0x7B, 0xFC),
+        ColorScheme::Dark => Color::rgb(0x53, 0xBD, 0xEB),
+    }
+}
+
+fn bubble_fill(is_from_me: bool, scheme: ColorScheme) -> Color {
+    match (is_from_me, scheme) {
+        (true, ColorScheme::Light) => Color::rgb(0xD9, 0xFD, 0xD3),
+        (true, ColorScheme::Dark) => Color::rgb(0x00, 0x5C, 0x4B),
+        (false, ColorScheme::Light) => Color::rgb(0xFF, 0xFF, 0xFF),
+        (false, ColorScheme::Dark) => Color::rgb(0x36, 0x36, 0x36),
+    }
+}
+
+fn bubble_text_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x11, 0x1B, 0x21),
+        ColorScheme::Dark => Color::rgb(0xE9, 0xED, 0xEF),
+    }
+}
+
+fn bubble_meta_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x66, 0x77, 0x81),
+        ColorScheme::Dark => Color::rgb(0x86, 0x96, 0xA8),
+    }
+}
+
+#[derive(Clone)]
+struct MessageListProps {
+    chat_jid: String,
+    messages: Vec<MessageItem>,
+    open_generation: u64,
+    has_older: bool,
+    on_load_older: Callback<String>,
+    scheme: ColorScheme,
+}
+
+impl PartialEq for MessageListProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.chat_jid == other.chat_jid
+            && self.messages == other.messages
+            && self.open_generation == other.open_generation
+            && self.has_older == other.has_older
+            && self.scheme == other.scheme
+    }
+}
+
+#[derive(Clone)]
+enum MessageListMessage {
+    View(ScrollViewMetrics),
+    OpenReady,
+    LoadOlder(String),
+}
+
+struct PrependAnchor {
+    first_message_id: Option<String>,
+    message_count: usize,
+    vertical_offset: f64,
+    extent_height: f64,
+}
+
+struct MessageList {
+    scroll_view: ElementRef<ScrollView>,
+    _scroll_observation: ElementObservation,
+    metrics: ScrollViewMetrics,
+    chat_jid: String,
+    open_generation: u64,
+    scroll_request: Option<u64>,
+    pending_open: bool,
+    open_ready: bool,
+    pending_prepend: Option<PrependAnchor>,
+}
+
+impl MessageList {
+    fn try_scroll_to_latest(&mut self) {
+        if !self.pending_open
+            || !self.open_ready
+            || self.metrics.viewport_height <= 0.0
+            || self.metrics.extent_height <= 0.0
+        {
+            return;
+        }
+        let max_offset = (self.metrics.extent_height - self.metrics.viewport_height).max(0.0);
+        if self.metrics.vertical_offset >= max_offset - 1.0 {
+            self.pending_open = false;
+            self.open_ready = false;
+            return;
+        }
+        let _ = self
+            .scroll_view
+            .request_scroll_to(0.0, 1_000_000.0, false, |_| {});
+    }
+
+    fn try_restore_prepend(&mut self, input: &MessageListProps) {
+        let Some(anchor) = self.pending_prepend.as_mut() else {
+            return;
+        };
+        let first_id = input.messages.first().map(|message| message.id.as_str());
+        if first_id == anchor.first_message_id.as_deref() {
+            anchor.message_count = input.messages.len();
+            anchor.vertical_offset = self.metrics.vertical_offset;
+            anchor.extent_height = self.metrics.extent_height;
+            return;
+        }
+        if input.messages.len() <= anchor.message_count
+            || self.metrics.extent_height <= anchor.extent_height
+        {
+            return;
+        }
+        let anchor = self.pending_prepend.take().unwrap();
+        if anchor.vertical_offset > 0.5 {
+            return;
+        }
+        let target = anchor.vertical_offset + self.metrics.extent_height - anchor.extent_height;
+        let accepted = self
+            .scroll_view
+            .request_scroll_to(0.0, target, false, |_| {});
+        if !accepted {
+            self.pending_prepend = Some(anchor);
+        }
+    }
+}
+
+impl Component for MessageList {
+    type Input = MessageListProps;
+    type Message = MessageListMessage;
+
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let scroll_request = (!input.messages.is_empty()).then_some(input.open_generation);
+        let scroll_view = ElementRef::new();
+        let observed = context.callback(MessageListMessage::View);
+        let scroll_observation = scroll_view.observe_view(move |metrics| observed.call(metrics));
+        Self {
+            scroll_view,
+            _scroll_observation: scroll_observation,
+            metrics: ScrollViewMetrics::default(),
+            chat_jid: input.chat_jid.clone(),
+            open_generation: input.open_generation,
+            pending_open: scroll_request.is_some(),
+            open_ready: false,
+            pending_prepend: None,
+            scroll_request,
+        }
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
+        if self.chat_jid != input.chat_jid {
+            self.chat_jid = input.chat_jid.clone();
+            self.scroll_request = None;
+            self.pending_open = false;
+            self.open_ready = false;
+            self.pending_prepend = None;
+        }
+        if self.open_generation != input.open_generation {
+            self.open_generation = input.open_generation;
+            self.scroll_request = (!input.messages.is_empty()).then_some(input.open_generation);
+            self.pending_open = self.scroll_request.is_some();
+            self.open_ready = false;
+            self.pending_prepend = None;
+        }
+    }
+
+    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
+        match message {
+            MessageListMessage::View(metrics) => self.metrics = metrics,
+            MessageListMessage::OpenReady => self.open_ready = true,
+            MessageListMessage::LoadOlder(jid) => {
+                let input = context.input();
+                self.pending_prepend = Some(PrependAnchor {
+                    first_message_id: input.messages.first().map(|message| message.id.clone()),
+                    message_count: input.messages.len(),
+                    vertical_offset: self.metrics.vertical_offset,
+                    extent_height: self.metrics.extent_height,
+                });
+                input.on_load_older.call(jid);
+            }
+        }
+        self.try_scroll_to_latest();
+        self.try_restore_prepend(context.input());
+    }
+
+    fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
+        if let Some(request) = self.scroll_request {
+            let ready = context.sender();
+            context.use_effect("open-latest", request, move || {
+                let _ = ready.send(MessageListMessage::OpenReady);
+                None
+            });
+        }
+        let messages = &input.messages;
+        let has_older = input.has_older;
+        let chat_jid = input.chat_jid.as_str();
+        let scheme = input.scheme;
+        if messages.is_empty() {
+            Border::new()
+                .background(ThemeBrush::SolidBackground)
+                .grid_row(1)
+                .content(
+                    ScrollViewer::new().content(
+                        StackPanel::new()
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .children((
+                                TextBlock::new()
+                                    .text("No messages")
+                                    .foreground(secondary_text(scheme))
+                                    .font_size(14.0)
+                                    .horizontal_alignment(HorizontalAlignment::Center)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            )),
+                    ),
+                )
+                .into()
+        } else {
+            let mut bubbles: Vec<KeyedView> = Vec::new();
+
+            if has_older {
+                let jid = chat_jid.to_string();
+                let load_older = context.sender();
+                bubbles.push(KeyedView::new(
+                    "load-older",
+                    Border::new()
+                        .background(chat_list_background(scheme))
+                        .corner_radius(8.0)
+                        .padding(Thickness::new(7.0, 6.0, 7.0, 6.0))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .on_pointer_released(move |_| {
+                            let _ = load_older.send(MessageListMessage::LoadOlder(jid.clone()));
+                        })
+                        .content(
+                            TextBlock::new()
+                                .text("Load earlier messages")
+                                .font_size(12.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .foreground(ThemeBrush::PrimaryText),
+                        ),
+                ));
+            }
+
+            let is_group = chat_jid.ends_with("@g.us");
+            bubbles.extend(messages
+                .iter()
+                .enumerate()
+                .map(|(message_index, msg)| {
+                    let time = format_time(msg.timestamp);
+                    let text_opt = msg
+                        .text_content
+                        .as_deref()
+                        .filter(|content| !content.is_empty());
+                    let raw = match text_opt {
+                        Some(content) => content,
+                        None => media_label(&msg.media_type),
+                    };
+                    let segments = message_segments(raw);
+
+                    let sender_line: Option<View> = if is_group && !msg.is_from_me {
+                        let display = if msg.sender_name.is_empty() {
+                            sender_fallback(&msg.sender_jid)
+                        } else if msg.sender_saved {
+                            msg.sender_name.clone()
+                        } else {
+                            format!("~ {}", msg.sender_name)
+                        };
+                        Some(
+                            TextBlock::new()
+                                .text(&display)
+                                .font_size(14.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .foreground(sender_color(&msg.sender_jid, scheme))
+                                .text_wrapping(TextWrapping::NoWrap)
+                                .max_lines(1)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .into(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let bubble_bg = bubble_fill(msg.is_from_me, scheme);
+
+                    let time_el: View = TextBlock::new()
+                        .text(&time)
+                        .font_size(11.0)
+                        .foreground(bubble_meta_color(scheme))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .into();
+
+                    let meta: View = if msg.is_from_me {
+                        let tick_uri = if msg.is_read {
+                            read_tick_uri()
+                        } else if msg.is_delivered {
+                            delivered_tick_uri()
+                        } else {
+                            sent_tick_uri()
+                        };
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(4.0)
+                            .horizontal_alignment(HorizontalAlignment::Right)
+                            .margin(Thickness::new(8.0, 4.0, 0.0, 0.0))
+                            .children((
+                                time_el,
+                                image(tick_uri)
+                                    .width(14.0)
+                                    .height(14.0)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            ))
+                            .into()
+                    } else {
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(4.0)
+                            .horizontal_alignment(HorizontalAlignment::Right)
+                            .margin(Thickness::new(8.0, 4.0, 0.0, 0.0))
+                            .children((time_el,))
+                            .into()
+                    };
+
+                    let mut segment_views: Vec<View> = Vec::new();
+                    for (segment_text, bold, is_link) in &segments {
+                        let foreground = if *is_link {
+                            link_text_color(scheme)
+                        } else {
+                            bubble_text_color(scheme)
+                        };
+                        let weight = if *bold {
+                            FontWeight::SEMI_BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        };
+                        let label: View = TextBlock::new()
+                            .text(segment_text)
+                            .font_size(14.0)
+                            .font_weight(weight)
+                            .foreground(foreground)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                            .into();
+                        if *is_link {
+                            let url = segment_text.clone();
+                            let clickable: View = Border::new()
+                                .background(Color::transparent())
+                                .horizontal_alignment(HorizontalAlignment::Left)
+                                .on_pointer_released(move |_| {
+                                    let _ = Command::new("rundll32.exe")
+                                        .args(["url.dll,FileProtocolHandler", &url])
+                                        .spawn();
+                                })
+                                .content(label)
+                                .into();
+                            segment_views.push(clickable);
+                        } else {
+                            segment_views.push(label);
+                        }
+                    }
+
+                    let text_el: View = if segment_views.len() == 1 {
+                        segment_views.pop().unwrap()
+                    } else {
+                        let keyed: Vec<KeyedView> = segment_views
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, view)| KeyedView::new(format!("segment-{index}"), view))
+                            .collect();
+                        StackPanel::new()
+                            .spacing(0.0)
+                            .keyed_children(keyed)
+                            .into()
+                    };
+
+                    let mut bubble_children: Vec<KeyedView> = Vec::new();
+                    if let Some(sender) = sender_line {
+                        bubble_children.push(KeyedView::new("sender", sender));
+                    }
+                    bubble_children.push(KeyedView::new("text", text_el));
+                    bubble_children.push(KeyedView::new("meta", meta));
+
+                    let bubble: View = Border::new()
+                        .background(bubble_bg)
+                        .corner_radius(6.0)
+                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                        .max_width(400.0)
+                        .content(
+                            StackPanel::new()
+                                .spacing(4.0)
+                                .keyed_children(bubble_children),
+                        )
+                        .into();
+
+                    let alignment = if msg.is_from_me {
+                        HorizontalAlignment::Right
+                    } else {
+                        HorizontalAlignment::Left
+                    };
+
+                    KeyedView::new(
+                        msg.id.clone(),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .horizontal_alignment(alignment)
+                            .margin(Thickness::new(
+                                0.0,
+                                if has_older || message_index > 0 { 4.0 } else { 0.0 },
+                                0.0,
+                                0.0,
+                            ))
+                            .children((bubble,)),
+                    )
+                }));
+
+            Border::new()
+                .background(ThemeBrush::SolidBackground)
+                .grid_row(1)
+                .content(
+                    ScrollView::new()
+                        .element_ref(&self.scroll_view)
+                        .content_orientation(ScrollingContentOrientation::Vertical)
+                        .vertical_anchor_ratio(1.0)
+                        .content(
+                            Border::new()
+                                .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
+                                .content(
+                                    ItemsRepeater::new()
+                                        .vertical_alignment(VerticalAlignment::Bottom)
+                                        .items(bubbles),
+                                ),
+                        ),
+                )
+                .into()
+        }
+    }
+}
+
+pub fn chat_detail(
+    selected_chat_name: Option<&str>,
+    selected_chat_avatar: Option<&str>,
+    messages: &[MessageItem],
+    messages_open_generation: u64,
+    has_older: bool,
+    on_load_older: &Callback<String>,
+    chat_jid: &str,
+    contact_saved: bool,
+    scheme: ColorScheme,
+) -> View {
+    if let Some(name) = selected_chat_name {
+        let fallback = crate::components::assets::default_avatar_uri();
+        let pic_uri = selected_chat_avatar.as_deref().unwrap_or(fallback);
+
+        let header = Border::new()
+            .height(63.0)
+            .background(chrome_background(scheme))
+            .padding(Thickness::new(16.0, 0.0, 16.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .grid_row(0)
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(12.0)
+                    .children((
+                        Border::new()
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(avatar_placeholder(&pic_uri, 41.0, 20.5, scheme)),
+                        TextBlock::new()
+                            .text(contact_display_title(chat_jid, name, contact_saved))
+                            .font_size(16.0)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .foreground(ThemeBrush::PrimaryText)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )),
+            );
+
+        let messages_list = View::component::<MessageList>(MessageListProps {
+            chat_jid: chat_jid.to_string(),
+            messages: messages.to_vec(),
+            open_generation: messages_open_generation,
+            has_older,
+            on_load_older: on_load_older.clone(),
+            scheme,
+        });
+
+        let emoji_icon = FontIcon::new()
+            .glyph("\u{E76E}")
+            .grid_column(0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(Thickness::new(8.0, 0.0, 12.0, 0.0));
+
+        let attach_icon = FontIcon::new()
+            .glyph("\u{E723}")
+            .grid_column(1)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(Thickness::new(0.0, 0.0, 12.0, 0.0));
+
+        let message_input = TextBox::new()
+            .text("")
+            .background(Color::transparent())
+            .border_brush(Color::transparent())
+            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+            .placeholder_text("Type a message")
+            .text_wrapping(TextWrapping::Wrap)
+            .accepts_return(true)
+            .max_height(120.0)
+            .grid_column(2)
+            .vertical_alignment(VerticalAlignment::Center);
+
+        let mic_icon = FontIcon::new()
+            .glyph("\u{E720}")
+            .grid_column(3)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(Thickness::new(12.0, 0.0, 8.0, 0.0));
+
+        let input_bar = Border::new()
+            .background(chrome_background(scheme))
+            .padding(Thickness::xy(16.0, 4.0))
+            .margin(Thickness::new(12.0, 6.0, 12.0, 6.0))
+            .grid_row(2)
+            .content(
+                Grid::new()
+                    .columns([
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::STAR,
+                        GridLength::Auto,
+                    ])
+                    .children((emoji_icon, attach_icon, message_input, mic_icon)),
+            );
+
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .background(ThemeBrush::CardBackground)
+            .grid_column(2)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((header, messages_list, input_bar))
+            .into()
+    } else {
+        Border::new()
+            .background(ThemeBrush::CardBackground)
+            .grid_column(2)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .content(
+                StackPanel::new()
+                    .spacing(16.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((
+                        TextBlock::new()
+                            .text("Select a chat")
+                            .font_size(20.0)
+                            .foreground(ThemeBrush::PrimaryText)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                        TextBlock::new()
+                            .text("Choose a conversation from the list to start messaging.")
+                            .font_size(14.0)
+                            .foreground(secondary_text(scheme))
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .text_wrapping(TextWrapping::Wrap),
+                    )),
+            )
+            .into()
+    }
+}

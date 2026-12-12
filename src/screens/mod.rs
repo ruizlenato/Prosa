@@ -1,0 +1,173 @@
+pub mod chat_detail;
+pub mod chat_list;
+pub mod chat_row;
+pub mod home;
+pub mod loading;
+pub mod login;
+pub mod welcome;
+
+use windows_reactor::*;
+
+pub(crate) fn secondary_text(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x9E, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0xC5, 0xFF, 0xFF, 0xFF),
+    }
+}
+
+pub(crate) fn subtle_fill(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x09, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x0F, 0xFF, 0xFF, 0xFF),
+    }
+}
+
+pub(crate) fn main_background(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0xF3, 0xF3, 0xF3),
+        ColorScheme::Dark => Color::rgb(0x20, 0x20, 0x20),
+    }
+}
+
+pub(crate) fn layer_fill(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x80, 0xFF, 0xFF, 0xFF),
+        ColorScheme::Dark => Color::argb(0x4C, 0x3A, 0x3A, 0x3A),
+    }
+}
+
+pub(crate) fn chat_list_background(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0xC0, 0xFF, 0xFF, 0xFF),
+        ColorScheme::Dark => Color::rgb(0x27, 0x27, 0x27),
+    }
+}
+
+pub(crate) fn chrome_background(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0xF0, 0xF0, 0xF0),
+        ColorScheme::Dark => Color::rgb(0x27, 0x27, 0x27),
+    }
+}
+
+pub(crate) fn badge_fill(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
+        ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
+    }
+}
+
+pub(crate) fn badge_text(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0xE6, 0x20, 0x20, 0x20),
+        ColorScheme::Dark => Color::argb(0xE6, 0xDF, 0xDF, 0xDF),
+    }
+}
+
+pub(crate) fn sender_color(sender_jid: &str, scheme: ColorScheme) -> Color {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in sender_jid.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let index = (hash % 11) as usize;
+    match scheme {
+        ColorScheme::Light => match index {
+            0 => Color::rgb(0x06, 0xCF, 0x9C),
+            1 => Color::rgb(0x53, 0xBD, 0xEB),
+            2 => Color::rgb(0xE5, 0x42, 0xA3),
+            3 => Color::rgb(0xA5, 0xB3, 0x37),
+            4 => Color::rgb(0x00, 0x7B, 0xFC),
+            5 => Color::rgb(0xC8, 0x96, 0x31),
+            6 => Color::rgb(0x1B, 0x87, 0x55),
+            7 => Color::rgb(0x7F, 0x66, 0xFF),
+            8 => Color::rgb(0x5E, 0x47, 0xDE),
+            9 => Color::rgb(0x1D, 0xAA, 0x61),
+            _ => Color::rgb(0xFF, 0x2E, 0x74),
+        },
+        ColorScheme::Dark => match index {
+            0 => Color::rgb(0x06, 0xCF, 0x9C),
+            1 => Color::rgb(0x53, 0xBD, 0xEB),
+            2 => Color::rgb(0xE2, 0x6A, 0xB6),
+            3 => Color::rgb(0xA5, 0xB3, 0x37),
+            4 => Color::rgb(0x53, 0xA6, 0xFD),
+            5 => Color::rgb(0xFF, 0xBC, 0x38),
+            6 => Color::rgb(0x1D, 0xAA, 0x61),
+            7 => Color::rgb(0xA7, 0x91, 0xFF),
+            8 => Color::rgb(0x7F, 0x66, 0xFF),
+            9 => Color::rgb(0x42, 0xC7, 0xB8),
+            _ => Color::rgb(0xFF, 0x72, 0xA1),
+        },
+    }
+}
+
+pub(crate) fn intl_phone(digits: &str) -> String {
+    let trimmed: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = format!("+{trimmed}");
+    match candidate.parse::<rlibphonenumber::PhoneNumber>() {
+        Ok(number) => number
+            .format_as(rlibphonenumber::PhoneNumberFormat::International)
+            .to_string(),
+        Err(_) => candidate,
+    }
+}
+
+fn jid_phone(jid: &str) -> String {
+    let local = jid.split('@').next().unwrap_or(jid);
+    let digits: String = local.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return local.to_string();
+    }
+    intl_phone(&digits)
+}
+
+fn digits_only(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+pub(crate) fn contact_display_title(
+    jid: &str,
+    display_name: &str,
+    contact_saved: bool,
+) -> String {
+    let is_contact_chat = !(jid.ends_with("@g.us")
+        || jid.ends_with("@newsletter")
+        || jid.ends_with("@broadcast")
+        || jid.ends_with("@status"));
+    if !is_contact_chat || contact_saved {
+        return display_name.to_string();
+    }
+    let phone = jid_phone(jid);
+    if phone.is_empty() {
+        return display_name.to_string();
+    }
+    let display_digits = digits_only(display_name);
+    if !display_digits.is_empty() && display_digits == digits_only(&phone) {
+        return phone;
+    }
+    format!("~ {display_name} ({phone})")
+}
+
+pub(crate) fn image(uri: &str) -> Image {
+    Image::new()
+        .source(uri)
+        .unwrap_or_else(|_| Image::new().source(encode_uri(uri)).unwrap_or_default())
+}
+
+fn encode_uri(uri: &str) -> String {
+    let mut encoded = String::with_capacity(uri.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in uri.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}

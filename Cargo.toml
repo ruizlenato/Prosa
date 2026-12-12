@@ -1,0 +1,49 @@
+[package]
+name = "prosa"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "A native WhatsApp desktop client for Windows 11"
+repository = "https://github.com/ruizlenato/Prosa"
+rust-version = "1.95"
+
+[dependencies]
+windows-reactor = "0.101"
+whatsapp-rust = { version = "0.8", default-features = false, features = [
+    "tokio-runtime",
+    "tokio-transport",
+    "ureq-client",
+    "sqlite-storage",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+qrcode = { version = "0.15", features = ["image"] }
+image = "0.25"
+dirs = "7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+zeroize = "1"
+getrandom = "0.4"
+chrono = "0.4"
+hex = "0.4"
+rlibphonenumber = "2.2"
+resvg = "0.51"
+usvg = "0.51"
+tiny-skia = "0.12"
+windows = { version = "0.101", features = [
+    "Win32_Security_Credentials",
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+windows-reactor-setup = "0.101"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
