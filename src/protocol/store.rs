@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
 use super::contacts::phone_digits_from_jid;
-use super::models::{ChatListItem, ContactItem, MessageItem, NewContact};
+use super::models::{ChatListItem, ContactItem, MessageItem, NewChat, NewContact, NewMessage};
 use crate::safety::sanitize_display_name;
 
 #[derive(Debug)]
@@ -551,6 +551,279 @@ impl Store {
             }
         }
     }
+
+    pub fn chat_exists(&self, chat_jid: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM chats WHERE jid = ?1 LIMIT 1",
+                params![chat_jid],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn upsert_chat(&self, chat: &NewChat, overwrite_name: bool) -> Result<(), StoreError> {
+        let name = sanitize_display_name(&chat.name);
+        if overwrite_name {
+            self.conn.execute(
+                "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(jid) DO UPDATE SET
+                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+                     muted = excluded.muted,
+                     pinned = excluded.pinned,
+                     last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
+                     archived = excluded.archived",
+                params![
+                    chat.jid,
+                    name,
+                    i32::from(chat.muted),
+                    i32::from(chat.pinned),
+                    chat.last_message_time,
+                    i32::from(chat.archived),
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(jid) DO UPDATE SET
+                     name = CASE WHEN chats.name = '' THEN excluded.name ELSE chats.name END,
+                     muted = MAX(chats.muted, excluded.muted),
+                     pinned = excluded.pinned,
+                     last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
+                     archived = excluded.archived",
+                params![
+                    chat.jid,
+                    name,
+                    i32::from(chat.muted),
+                    i32::from(chat.pinned),
+                    chat.last_message_time,
+                    i32::from(chat.archived),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn save_message(
+        &self,
+        msg: &NewMessage,
+        early_receipt: Option<(bool, bool)>,
+    ) -> Result<bool, StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO chats (jid, name, muted, pinned, last_message_time, archived)
+             VALUES (?1, '', 0, 0, 0, 0)",
+            params![msg.chat_jid],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET last_message_time = MAX(last_message_time, ?1) WHERE jid = ?2",
+            params![msg.timestamp, msg.chat_jid],
+        )?;
+
+        let clean_push = sanitize_display_name(&msg.push_name);
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO messages
+             (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, text_content,
+              message_type, media_type, timestamp, push_name, edited_at, raw_proto)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                msg.id,
+                msg.chat_jid,
+                msg.sender_jid,
+                i32::from(msg.is_from_me),
+                i32::from(msg.is_delivered),
+                i32::from(msg.is_read),
+                msg.text_content,
+                msg.message_type,
+                msg.media_type,
+                msg.timestamp,
+                clean_push,
+                msg.edited_at,
+                msg.raw_proto,
+            ],
+        )? > 0;
+
+        if !inserted && msg.is_from_me {
+            self.conn.execute(
+                "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+                 is_read = MAX(is_read, ?3) WHERE id = ?1 AND is_from_me = 1",
+                params![msg.id, i32::from(msg.is_delivered), i32::from(msg.is_read)],
+            )?;
+        }
+
+        if inserted {
+            if let Some((delivered, read)) = early_receipt {
+                self.conn.execute(
+                    "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+                     is_read = MAX(is_read, ?3) WHERE id = ?1",
+                    params![msg.id, i32::from(delivered), i32::from(read)],
+                )?;
+            }
+        }
+        Ok(inserted)
+    }
+
+    pub fn bump_chat_unread(&self, chat_jid: &str, msg_ts: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE chats SET unread_count = unread_count + 1
+             WHERE jid = ?1 AND (read_through IS NULL OR ?2 > read_through)",
+            params![chat_jid, msg_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_read_through(&self, chat_jid: &str, through_ts: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE chats SET read_through = CASE
+                 WHEN read_through IS NULL THEN ?2
+                 ELSE MAX(read_through, ?2)
+             END
+             WHERE jid = ?1",
+            params![chat_jid, through_ts],
+        )?;
+        self.conn.execute(
+            "UPDATE messages SET is_read = 1
+             WHERE chat_jid = ?1 AND is_from_me = 0 AND timestamp <= ?2",
+            params![chat_jid, through_ts],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET unread_count = (
+                 SELECT COUNT(*) FROM messages m
+                 WHERE m.chat_jid = ?1 AND m.is_from_me = 0 AND m.is_read = 0
+                   AND m.timestamp > COALESCE(chats.read_through, 0)
+             )
+             WHERE jid = ?1",
+            params![chat_jid],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_chat_read_all(&self, chat_jid: &str) -> Result<(Vec<(String, String)>, i64), StoreError> {
+        let mut targets = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, sender_jid FROM messages
+                 WHERE chat_jid = ?1 AND is_from_me = 0 AND is_read = 0",
+            )?;
+            let rows = stmt.query_map(params![chat_jid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows.flatten() {
+                targets.push(row);
+            }
+        }
+        let max_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(timestamp), 0) FROM messages WHERE chat_jid = ?1",
+                params![chat_jid],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        self.conn.execute(
+            "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND is_from_me = 0 AND is_read = 0",
+            params![chat_jid],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET unread_count = 0,
+                 read_through = CASE
+                     WHEN read_through IS NULL THEN ?2
+                     ELSE MAX(read_through, ?2)
+                 END
+             WHERE jid = ?1",
+            params![chat_jid, max_ts],
+        )?;
+        Ok((targets, max_ts))
+    }
+
+    pub fn set_chat_unread_max(&self, chat_jid: &str, count: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE chats SET unread_count = MAX(unread_count, ?2) WHERE jid = ?1",
+            params![chat_jid, count],
+        )?;
+        Ok(())
+    }
+
+    pub fn history_unread(&self, chat_jid: &str, remote_unread: i64) -> i64 {
+        let read_through: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT read_through FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        match read_through {
+            Some(rt) => self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages
+                     WHERE chat_jid = ?1 AND is_from_me = 0 AND is_read = 0 AND timestamp > ?2",
+                    params![chat_jid, rt],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0),
+            None => remote_unread,
+        }
+    }
+
+    pub fn set_chat_pinned(&self, chat_jid: &str, pinned: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived)
+             VALUES (?1, '', 0, ?2, 0, 0)
+             ON CONFLICT(jid) DO UPDATE SET pinned = excluded.pinned",
+            params![chat_jid, i32::from(pinned)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_muted(&self, chat_jid: &str, muted: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived)
+             VALUES (?1, '', ?2, 0, 0, 0)
+             ON CONFLICT(jid) DO UPDATE SET muted = excluded.muted",
+            params![chat_jid, i32::from(muted)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_archived(&self, chat_jid: &str, archived: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived)
+             VALUES (?1, '', 0, 0, 0, ?2)
+             ON CONFLICT(jid) DO UPDATE SET archived = excluded.archived",
+            params![chat_jid, i32::from(archived)],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chat(&self, chat_jid: &str) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![chat_jid])?;
+        self.conn.execute("DELETE FROM chats WHERE jid = ?1", params![chat_jid])?;
+        Ok(())
+    }
+
+    pub fn mark_message_receipt(
+        &self,
+        id: &str,
+        delivered: bool,
+        read: bool,
+    ) -> Result<bool, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+             is_read = MAX(is_read, ?3) WHERE id = ?1",
+            params![id, i32::from(delivered), i32::from(read)],
+        )? > 0;
+        Ok(updated)
+    }
 }
 
 #[cfg(test)]
@@ -667,5 +940,85 @@ mod tests {
         let msgs = store.get_recent_messages(pn, 10);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].sender_jid, pn);
+    }
+
+    #[test]
+    fn chat_list_sorts_pinned_then_recent_and_tracks_unread_watermarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x33u8; 32]).unwrap();
+
+        let a = "551100000001@s.whatsapp.net";
+        let b = "551100000002@s.whatsapp.net";
+
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: a.to_string(),
+                    name: "Alice".to_string(),
+                    muted: false,
+                    pinned: true,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                true,
+            )
+            .unwrap();
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: b.to_string(),
+                    name: "Bob".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 2000,
+                    archived: false,
+                },
+                true,
+            )
+            .unwrap();
+
+        let msg_b = NewMessage {
+            id: "b1".to_string(),
+            chat_jid: b.to_string(),
+            sender_jid: b.to_string(),
+            is_from_me: false,
+            is_delivered: false,
+            is_read: false,
+            text_content: Some("hi".to_string()),
+            message_type: "text".to_string(),
+            media_type: "text".to_string(),
+            timestamp: 2000,
+            push_name: "Bob".to_string(),
+            edited_at: None,
+            raw_proto: None,
+        };
+        assert!(store.save_message(&msg_b, None).unwrap());
+        store.bump_chat_unread(b, 2000).unwrap();
+
+        let list = store.get_chat_list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].jid, a);
+        assert_eq!(list[1].jid, b);
+        assert_eq!(list[1].unread_count, 1);
+
+        let (targets, max_ts) = store.mark_chat_read_all(b).unwrap();
+        assert_eq!(targets, vec![("b1".to_string(), b.to_string())]);
+        assert_eq!(max_ts, 2000);
+        assert_eq!(store.get_chat_list()[1].unread_count, 0);
+
+        store.bump_chat_unread(b, 1500).unwrap();
+        assert_eq!(store.get_chat_list()[1].unread_count, 0);
+
+        let msg_b2 = NewMessage {
+            id: "b2".to_string(),
+            timestamp: 3000,
+            ..msg_b
+        };
+        assert!(store.save_message(&msg_b2, None).unwrap());
+        store.bump_chat_unread(b, 3000).unwrap();
+        assert_eq!(store.get_chat_list()[1].unread_count, 1);
+
+        store.mark_read_through(b, 3000).unwrap();
+        assert_eq!(store.get_chat_list()[1].unread_count, 0);
     }
 }

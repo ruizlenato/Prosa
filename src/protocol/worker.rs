@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -7,13 +8,16 @@ use tokio::sync::mpsc as tokio_mpsc;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::types::events::{Event, EventHandler};
-use whatsapp_rust::{Client, wacore::store::DevicePropsOverride};
+use whatsapp_rust::{Client, Jid, wacore::store::DevicePropsOverride};
 
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
+use super::history::{
+    ParsedHistoryChunk, extract_message_content, is_on_demand_sync, parse_history_sync,
+};
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
-use super::models::{ChatListItem, MessageItem, NewContact};
+use super::models::{ChatListItem, MessageItem, NewChat, NewContact, NewMessage};
 use super::read_sync::ReadSync;
 use super::store::Store;
 use crate::diagnostics::protocol_summary;
@@ -53,10 +57,12 @@ pub enum Command {
     LoadOlderMessages { jid: String, before_ts: i64, generation: u64 },
     SendText { jid: String, text: String },
     ContactsSyncCompleted { session: u64, ok: bool },
-    HistoryContactsDecoded {
+    HistoryChunkDecoded { session: u64, chunk: ParsedHistoryChunk },
+    ReadSyncFinished {
         session: u64,
-        lid_pairs: Vec<(String, String)>,
-        pushnames: Vec<(String, String)>,
+        chat: String,
+        through: i64,
+        ok: bool,
     },
     Logout,
     Shutdown,
@@ -168,6 +174,7 @@ struct Worker {
     link_watch: LinkWatch,
     early_events: EarlyEvents,
     read_sync: ReadSync,
+    pending_read_sync: HashMap<String, i64>,
     connected: bool,
     open_chat: Option<(String, u64)>,
 }
@@ -193,6 +200,7 @@ impl Worker {
             link_watch: LinkWatch::default(),
             early_events: EarlyEvents::default(),
             read_sync: ReadSync::default(),
+            pending_read_sync: HashMap::new(),
             connected: false,
             open_chat: None,
         }
@@ -245,13 +253,26 @@ impl Worker {
                                 }
                             }
                         }
-                        Command::HistoryContactsDecoded {
+                        Command::HistoryChunkDecoded { session, chunk } => {
+                            if session == self.session_gen {
+                                self.apply_history_chunk(chunk);
+                            }
+                        }
+                        Command::ReadSyncFinished {
                             session,
-                            lid_pairs,
-                            pushnames,
+                            chat,
+                            through,
+                            ok,
                         } => {
                             if session == self.session_gen {
-                                self.apply_history_contacts(lid_pairs, pushnames);
+                                self.read_sync.finish(&chat, through, ok, Instant::now());
+                                if !ok {
+                                    self.pending_read_sync
+                                        .entry(chat)
+                                        .and_modify(|ts| *ts = (*ts).max(through))
+                                        .or_insert(through);
+                                }
+                                self.flush_read_sync();
                             }
                         }
                         Command::Logout => {
@@ -286,6 +307,7 @@ impl Worker {
         self.link_watch = LinkWatch::default();
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
+        self.pending_read_sync.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
         let msg_path = messages_db_path();
@@ -392,6 +414,7 @@ impl Worker {
                 self.connected = true;
                 self.clear_qr_file();
                 self.maybe_sync_contacts();
+                self.flush_read_sync();
                 let chats = self
                     .store
                     .as_ref()
@@ -448,6 +471,83 @@ impl Worker {
                 }
                 self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
             }
+            Event::Messages(batch) => {
+                self.handle_messages_batch(batch).await;
+            }
+            Event::Receipt(receipt) => {
+                self.handle_receipt(receipt).await;
+            }
+            Event::MarkChatAsReadUpdate(update) => {
+                let chat_jid = self.resolve_jid_async(&update.jid, None).await;
+                if let Some(ref store) = self.store {
+                    if update.action.read.unwrap_or(true) {
+                        let through_ms = update
+                            .action
+                            .message_range
+                            .as_option()
+                            .and_then(|r| r.last_message_timestamp)
+                            .map(|secs| secs as i64 * 1000)
+                            .unwrap_or_else(|| update.timestamp.as_millis());
+                        let _ = store.mark_read_through(&chat_jid, through_ms);
+                        self.pending_read_sync.remove(&chat_jid);
+                    } else {
+                        let _ = store.set_chat_unread_max(&chat_jid, 1);
+                    }
+                    let chats = store.get_chat_list();
+                    self.emit(BackendEvent::ChatsUpdated(chats));
+                }
+            }
+            Event::PinUpdate(update) => {
+                let chat_jid = self.resolve_jid_async(&update.jid, None).await;
+                if let Some(ref store) = self.store {
+                    let _ = store.set_chat_pinned(&chat_jid, update.action.pinned.unwrap_or(false));
+                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                }
+            }
+            Event::MuteUpdate(update) => {
+                let chat_jid = self.resolve_jid_async(&update.jid, None).await;
+                if let Some(ref store) = self.store {
+                    let _ = store.set_chat_muted(&chat_jid, update.action.muted.unwrap_or(false));
+                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                }
+            }
+            Event::ArchiveUpdate(update) => {
+                let chat_jid = self.resolve_jid_async(&update.jid, None).await;
+                if let Some(ref store) = self.store {
+                    let _ =
+                        store.set_chat_archived(&chat_jid, update.action.archived.unwrap_or(false));
+                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                }
+            }
+            Event::DeleteChatUpdate(update) => {
+                let chat_jid = self.resolve_jid_async(&update.jid, None).await;
+                if let Some(ref store) = self.store {
+                    let _ = store.delete_chat(&chat_jid);
+                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                }
+            }
+            Event::GroupUpdate(update) => {
+                use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
+                if let GroupNotificationAction::Subject { ref subject, .. } = *update.action {
+                    if !subject.is_empty() {
+                        if let Some(ref store) = self.store {
+                            let chat_jid = normalize_bare_jid(&update.group_jid.to_non_ad().to_string());
+                            let _ = store.upsert_chat(
+                                &NewChat {
+                                    jid: chat_jid,
+                                    name: subject.clone(),
+                                    muted: false,
+                                    pinned: false,
+                                    last_message_time: 0,
+                                    archived: false,
+                                },
+                                true,
+                            );
+                            self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                        }
+                    }
+                }
+            }
             Event::ContactUpdate(update) => {
                 self.handle_contact_update(update).await;
             }
@@ -466,27 +566,38 @@ impl Worker {
                     else {
                         return;
                     };
-                    let lid_pairs: Vec<(String, String)> = history
-                        .phone_number_to_lid_mappings
-                        .iter()
-                        .filter_map(|m| Some((m.lid_jid.clone()?, m.pn_jid.clone()?)))
-                        .collect();
-                    let pushnames: Vec<(String, String)> = history
-                        .pushnames
-                        .iter()
-                        .filter_map(|p| Some((p.id.clone()?, p.pushname.clone()?)))
-                        .collect();
-                    if !lid_pairs.is_empty() || !pushnames.is_empty() {
-                        let _ = cmd_tx.send(Command::HistoryContactsDecoded {
-                            session,
-                            lid_pairs,
-                            pushnames,
-                        });
-                    }
+                    let chunk = parse_history_sync(&history);
+                    let _ = cmd_tx.send(Command::HistoryChunkDecoded { session, chunk });
                 });
             }
             _ => {}
         }
+    }
+
+    async fn resolve_jid_async(&mut self, jid: &Jid, alt: Option<&Jid>) -> String {
+        let lookup_target = match self.store.as_ref() {
+            Some(store) => {
+                match self
+                    .lid_dir
+                    .fast_resolve(store, &mut self.early_events, jid, alt)
+                {
+                    Ok(resolved) => return resolved,
+                    Err(lid_jid) => lid_jid,
+                }
+            }
+            None => return normalize_bare_jid(&jid.to_non_ad().to_string()),
+        };
+
+        if let Some(client) = self.client.clone() {
+            if let Some((lid, pn)) = lookup_lid_pn(&client, &lookup_target).await {
+                if let Some(ref store) = self.store {
+                    self.lid_dir
+                        .learn_pair(store, &mut self.early_events, &lid, &pn);
+                }
+                return pn;
+            }
+        }
+        normalize_bare_jid(&lookup_target.to_string())
     }
 
     fn maybe_sync_contacts(&mut self) {
@@ -613,16 +724,154 @@ impl Worker {
         }
     }
 
-    fn apply_history_contacts(
-        &mut self,
-        lid_pairs: Vec<(String, String)>,
-        pushnames: Vec<(String, String)>,
-    ) {
+    async fn handle_messages_batch(&mut self, batch: &whatsapp_rust::types::events::MessageBatch) {
+        let mut changed_chats = false;
+        let mut open_chat_updated = false;
+        let open_jid = self.open_chat.as_ref().map(|(j, _)| j.clone());
+
+        for inbound in batch.messages.iter() {
+            let info = &inbound.info;
+            let raw_chat = info.source.chat.to_non_ad().to_string();
+            if raw_chat.ends_with("@broadcast")
+                || raw_chat.ends_with("@status")
+                || raw_chat.ends_with("@newsletter")
+            {
+                continue;
+            }
+
+            let chat_alt = info
+                .source
+                .recipient_alt
+                .as_ref()
+                .or(info.source.sender_alt.as_ref());
+            let chat_jid = self.resolve_jid_async(&info.source.chat, chat_alt).await;
+            let sender_jid = self
+                .resolve_jid_async(&info.source.sender, info.source.sender_alt.as_ref())
+                .await;
+
+            let Some((text_content, kind, raw_proto)) =
+                extract_message_content(Some(&inbound.message))
+            else {
+                continue;
+            };
+
+            let msg_id = info.id.to_string();
+            let ts_ms = info.timestamp.as_millis();
+            let kind_str = kind.as_str().to_string();
+            let new_msg = NewMessage {
+                id: msg_id.clone(),
+                chat_jid: chat_jid.clone(),
+                sender_jid: sender_jid.clone(),
+                is_from_me: info.source.is_from_me,
+                is_delivered: false,
+                is_read: false,
+                text_content,
+                message_type: kind_str.clone(),
+                media_type: kind_str,
+                timestamp: ts_ms,
+                push_name: info.push_name.to_string(),
+                edited_at: None,
+                raw_proto,
+            };
+
+            let early_receipt = self.early_events.take_receipt(&chat_jid, &msg_id);
+            let open_read = {
+                let Some(ref store) = self.store else {
+                    continue;
+                };
+                if !store.save_message(&new_msg, early_receipt).unwrap_or(false) {
+                    continue;
+                }
+                changed_chats = true;
+
+                if !info.source.is_from_me && !info.push_name.is_empty() {
+                    let _ = store.upsert_push_name(&sender_jid, info.push_name.as_str());
+                }
+
+                if info.source.is_from_me {
+                    let _ = store.mark_read_through(&chat_jid, ts_ms);
+                    None
+                } else if open_jid.as_deref() == Some(chat_jid.as_str()) {
+                    open_chat_updated = true;
+                    store.mark_chat_read_all(&chat_jid).ok()
+                } else {
+                    let _ = store.bump_chat_unread(&chat_jid, ts_ms);
+                    None
+                }
+            };
+            if let Some((targets, max_ts)) = open_read {
+                self.spawn_mark_as_read(&chat_jid, targets);
+                self.queue_read_sync(&chat_jid, max_ts);
+            }
+        }
+
+        if changed_chats {
+            if let Some(ref store) = self.store {
+                self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                if open_chat_updated {
+                    if let Some((jid, generation)) = self.open_chat.clone() {
+                        let messages = store.get_recent_messages(&jid, 14);
+                        let total = store.count_messages(&jid);
+                        let older_available = total > messages.len() as i64;
+                        self.emit(BackendEvent::MessagesLoaded {
+                            jid,
+                            generation,
+                            messages,
+                            older_available,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_receipt(&mut self, receipt: &whatsapp_rust::types::events::Receipt) {
+        use whatsapp_rust::wacore::types::presence::ReceiptType;
+        let chat_alt = receipt
+            .source
+            .recipient_alt
+            .as_ref()
+            .or(receipt.source.sender_alt.as_ref());
+        let chat_jid = self.resolve_jid_async(&receipt.source.chat, chat_alt).await;
+
+        let Some(ref store) = self.store else {
+            return;
+        };
+
+        match receipt.r#type {
+            ReceiptType::ReadSelf => {
+                let through_ms = receipt.timestamp.as_millis();
+                let _ = store.mark_read_through(&chat_jid, through_ms);
+                self.pending_read_sync.remove(&chat_jid);
+                self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+            }
+            ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played => {
+                let is_read = matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played);
+                let is_delivered = is_read || matches!(receipt.r#type, ReceiptType::Delivered);
+                let mut any_updated = false;
+                for msg_id in &receipt.message_ids {
+                    let id = msg_id.to_string();
+                    match store.mark_message_receipt(&id, is_delivered, is_read) {
+                        Ok(true) => any_updated = true,
+                        _ => self
+                            .early_events
+                            .wait_receipt(&chat_jid, &id, is_delivered, is_read),
+                    }
+                }
+                if any_updated {
+                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_history_chunk(&mut self, chunk: ParsedHistoryChunk) {
         let Some(ref store) = self.store else {
             return;
         };
         let mut learned = 0usize;
-        for (lid, pn) in &lid_pairs {
+        for (lid, pn) in &chunk.lid_pairs {
             if self
                 .lid_dir
                 .learn_pair(store, &mut self.early_events, lid, pn)
@@ -632,20 +881,102 @@ impl Worker {
             }
         }
         let mut saved_pushnames = 0usize;
-        for (raw_jid, push_name) in &pushnames {
+        for (raw_jid, push_name) in &chunk.pushnames {
             let canonical = self.lid_dir.canonical_str(raw_jid);
             if store.upsert_push_name(&canonical, push_name).is_ok() {
                 saved_pushnames += 1;
             }
         }
+
+        let on_demand = is_on_demand_sync(chunk.sync_type);
+        let mut saved_messages = 0usize;
+        for conv in chunk.conversations {
+            let chat_jid = self.lid_dir.canonical_str(&conv.raw_jid);
+            let chat_known = store.chat_exists(&chat_jid);
+
+            if !conv.name.is_empty() || conv.pinned || conv.archived || conv.muted || conv.last_msg_time_ms > 0 {
+                let _ = store.upsert_chat(
+                    &NewChat {
+                        jid: chat_jid.clone(),
+                        name: conv.name.clone(),
+                        muted: conv.muted,
+                        pinned: conv.pinned,
+                        last_message_time: conv.last_msg_time_ms,
+                        archived: conv.archived,
+                    },
+                    false,
+                );
+            }
+            if conv.archived {
+                let _ = store.set_chat_archived(&chat_jid, true);
+            }
+
+            let mut newest = 0i64;
+            for msg in conv.messages {
+                newest = newest.max(msg.timestamp_ms);
+                let sender_jid = self.lid_dir.canonical_str(&msg.raw_sender);
+                if let Some(ref biz_name) = msg.verified_biz_name {
+                    let _ = store.upsert_chat(
+                        &NewChat {
+                            jid: chat_jid.clone(),
+                            name: biz_name.clone(),
+                            muted: false,
+                            pinned: false,
+                            last_message_time: 0,
+                            archived: false,
+                        },
+                        false,
+                    );
+                }
+                let early = self.early_events.take_receipt(&chat_jid, &msg.id);
+                let kind_str = msg.kind.as_str().to_string();
+                let new_msg = NewMessage {
+                    id: msg.id,
+                    chat_jid: chat_jid.clone(),
+                    sender_jid,
+                    is_from_me: msg.is_from_me,
+                    is_delivered: msg.is_delivered,
+                    is_read: msg.is_read,
+                    text_content: msg.text_content,
+                    message_type: kind_str.clone(),
+                    media_type: kind_str,
+                    timestamp: msg.timestamp_ms,
+                    push_name: msg.push_name,
+                    edited_at: None,
+                    raw_proto: msg.raw_proto,
+                };
+                if store.save_message(&new_msg, early).unwrap_or(false) {
+                    saved_messages += 1;
+                }
+            }
+
+            if !on_demand || !chat_known {
+                match conv.unread_count {
+                    Some(0) => {
+                        let through = conv.read_through_hint_ms.max(newest);
+                        let _ = store.mark_read_through(&chat_jid, through);
+                    }
+                    Some(unread) => {
+                        let local = store.history_unread(&chat_jid, i64::from(unread));
+                        let _ = store.set_chat_unread_max(&chat_jid, local);
+                    }
+                    None => {}
+                }
+            }
+        }
+
         tracing::info!(
+            sync_type = chunk.sync_type,
             lid_mappings = learned,
             pushnames = saved_pushnames,
-            "Synced contacts from history chunk"
+            messages = saved_messages,
+            "Applied history sync chunk"
         );
+
         let chats = store.get_chat_list();
         if !chats.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
+            self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
         }
     }
 
@@ -658,10 +989,97 @@ impl Worker {
         let total = store.count_messages(&jid);
         let older_available = total > messages.len() as i64;
         self.emit(BackendEvent::MessagesLoaded {
-            jid,
+            jid: jid.clone(),
             generation,
             messages,
             older_available,
+        });
+
+        if let Ok((targets, max_ts)) = store.mark_chat_read_all(&jid) {
+            let chats = store.get_chat_list();
+            self.emit(BackendEvent::ChatsUpdated(chats));
+            self.spawn_mark_as_read(&jid, targets);
+            self.queue_read_sync(&jid, max_ts);
+        }
+    }
+
+    fn spawn_mark_as_read(&self, chat_jid: &str, targets: Vec<(String, String)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(chat) = chat_jid.parse::<Jid>() else {
+            return;
+        };
+        let is_group = chat_jid.ends_with("@g.us");
+        tokio::spawn(async move {
+            if !is_group {
+                let refs: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+                let _ = client.mark_as_read(&chat, None, &refs).await;
+                return;
+            }
+            let mut by_sender: HashMap<String, Vec<String>> = HashMap::new();
+            for (id, sender) in targets {
+                by_sender.entry(sender).or_default().push(id);
+            }
+            for (sender, ids) in by_sender {
+                let Ok(sender_jid) = sender.parse::<Jid>() else {
+                    continue;
+                };
+                let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let _ = client.mark_as_read(&chat, Some(&sender_jid), &refs).await;
+            }
+        });
+    }
+
+    fn queue_read_sync(&mut self, chat_jid: &str, through_ms: i64) {
+        self.pending_read_sync
+            .entry(chat_jid.to_string())
+            .and_modify(|ts| *ts = (*ts).max(through_ms))
+            .or_insert(through_ms);
+        self.flush_read_sync();
+    }
+
+    fn flush_read_sync(&mut self) {
+        if !self.connected || self.pending_read_sync.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.read_sync.ready(now) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(chat_jid) = self.pending_read_sync.keys().next().cloned() else {
+            return;
+        };
+        let Some(through) = self.pending_read_sync.remove(&chat_jid) else {
+            return;
+        };
+        let Ok(parsed) = chat_jid.parse::<Jid>() else {
+            return;
+        };
+        if !self.read_sync.start(&chat_jid, through, now) {
+            self.pending_read_sync.insert(chat_jid, through);
+            return;
+        }
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let ok = client
+                .chat_actions()
+                .mark_chat_as_read(&parsed, true, None)
+                .await
+                .is_ok();
+            let _ = cmd_tx.send(Command::ReadSyncFinished {
+                session,
+                chat: chat_jid,
+                through,
+                ok,
+            });
         });
     }
 
@@ -687,6 +1105,7 @@ impl Worker {
         if !self.connected {
             return;
         }
+        self.flush_read_sync();
         let frames = self
             .client
             .as_ref()

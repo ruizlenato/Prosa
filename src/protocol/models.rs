@@ -1,4 +1,3 @@
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageKind {
     Text,
@@ -12,7 +11,6 @@ pub enum MessageKind {
     Unknown,
 }
 
-#[allow(dead_code)]
 impl MessageKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -28,6 +26,7 @@ impl MessageKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_media_type(raw: &str) -> Self {
         let kind = raw.to_ascii_lowercase();
         if kind == "text" || kind.is_empty() {
@@ -52,7 +51,6 @@ impl MessageKind {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct NewMessage {
     pub id: String,
@@ -70,7 +68,6 @@ pub struct NewMessage {
     pub raw_proto: Option<Vec<u8>>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct NewChat {
     pub jid: String,

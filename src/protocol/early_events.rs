@@ -3,12 +3,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
 const MAX_AGE: Duration = Duration::from_secs(60 * 60);
-#[allow(dead_code)]
 const MAX_WAITING: usize = 512;
 
-#[allow(dead_code)]
 struct WaitingReceipt {
     chat: String,
     id: String,
@@ -22,7 +19,6 @@ pub struct EarlyEvents {
     receipts: VecDeque<WaitingReceipt>,
 }
 
-#[allow(dead_code)]
 impl EarlyEvents {
     pub fn wait_receipt(&mut self, chat: &str, id: &str, delivered: bool, read: bool) {
         let now = Instant::now();

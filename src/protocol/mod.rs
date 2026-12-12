@@ -1,9 +1,9 @@
 pub mod contacts;
 pub mod early_events;
+pub mod history;
 pub mod keyring;
 pub mod link_watch;
 pub mod models;
-#[allow(dead_code)]
 pub mod read_sync;
 pub mod store;
 pub mod worker;
