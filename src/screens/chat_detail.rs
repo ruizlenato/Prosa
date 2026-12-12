@@ -148,10 +148,13 @@ fn message_segments(raw: &str) -> Vec<(String, bool, bool)> {
 }
 
 fn sender_fallback(sender_jid: &str) -> String {
+    if !crate::protocol::contacts::is_pn_jid(sender_jid) {
+        return "Unknown contact".to_string();
+    }
     let local = sender_jid.split('@').next().unwrap_or(sender_jid);
     let digits: String = local.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
-        return local.to_string();
+        return "Unknown contact".to_string();
     }
     intl_phone(&digits)
 }

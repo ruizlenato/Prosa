@@ -9,10 +9,11 @@ use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::types::events::{Event, EventHandler};
 use whatsapp_rust::{Client, wacore::store::DevicePropsOverride};
 
+use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
-use super::models::{ChatListItem, MessageItem};
+use super::models::{ChatListItem, MessageItem, NewContact};
 use super::read_sync::ReadSync;
 use super::store::Store;
 use crate::diagnostics::protocol_summary;
@@ -51,6 +52,12 @@ pub enum Command {
     OpenChat { jid: String, generation: u64 },
     LoadOlderMessages { jid: String, before_ts: i64, generation: u64 },
     SendText { jid: String, text: String },
+    ContactsSyncCompleted { session: u64, ok: bool },
+    HistoryContactsDecoded {
+        session: u64,
+        lid_pairs: Vec<(String, String)>,
+        pushnames: Vec<(String, String)>,
+    },
     Logout,
     Shutdown,
 }
@@ -88,6 +95,7 @@ impl BackendHandle {
     pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let worker_cmd_tx = cmd_tx.clone();
 
         let thread = std::thread::Builder::new()
             .name("prosa-worker".to_string())
@@ -99,7 +107,7 @@ impl BackendHandle {
                     return;
                 };
                 rt.block_on(async move {
-                    let mut worker = Worker::new(event_tx, wake);
+                    let mut worker = Worker::new(worker_cmd_tx, event_tx, wake);
                     worker.run(cmd_rx).await;
                 });
             })
@@ -146,11 +154,14 @@ impl EventHandler for WorkerEventBridge {
 }
 
 struct Worker {
+    cmd_tx: tokio_mpsc::UnboundedSender<Command>,
     event_tx: mpsc::Sender<BackendEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     store: Option<Store>,
     bot_handle: Option<BotHandle>,
     client: Option<Arc<Client>>,
+    lid_dir: LidDirectory,
+    contacts_syncing: bool,
     session_gen: u64,
     qr_gen: u64,
     current_qr_path: Option<PathBuf>,
@@ -162,13 +173,20 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(event_tx: mpsc::Sender<BackendEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    fn new(
+        cmd_tx: tokio_mpsc::UnboundedSender<Command>,
+        event_tx: mpsc::Sender<BackendEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
+            cmd_tx,
             event_tx,
             wake,
             store: None,
             bot_handle: None,
             client: None,
+            lid_dir: LidDirectory::default(),
+            contacts_syncing: false,
             session_gen: 0,
             qr_gen: 0,
             current_qr_path: None,
@@ -216,6 +234,26 @@ impl Worker {
                             self.handle_load_older(jid, before_ts, generation);
                         }
                         Command::SendText { .. } => {}
+                        Command::ContactsSyncCompleted { session, ok } => {
+                            if session == self.session_gen {
+                                self.contacts_syncing = false;
+                                if ok {
+                                    if let Some(ref store) = self.store {
+                                        let _ = store.set_meta("contacts_synced_v1", "complete");
+                                    }
+                                    tracing::info!("Contact app-state sync completed");
+                                }
+                            }
+                        }
+                        Command::HistoryContactsDecoded {
+                            session,
+                            lid_pairs,
+                            pushnames,
+                        } => {
+                            if session == self.session_gen {
+                                self.apply_history_contacts(lid_pairs, pushnames);
+                            }
+                        }
                         Command::Logout => {
                             self.reset_session("Signed out.").await;
                         }
@@ -313,6 +351,8 @@ impl Worker {
                 let handle = bot.spawn();
                 self.client = Some(handle.client());
                 self.bot_handle = Some(handle);
+                self.lid_dir = LidDirectory::load(&store);
+                self.contacts_syncing = false;
                 self.store = Some(store);
                 self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connecting));
             }
@@ -351,6 +391,7 @@ impl Worker {
             Event::Connected(_) => {
                 self.connected = true;
                 self.clear_qr_file();
+                self.maybe_sync_contacts();
                 let chats = self
                     .store
                     .as_ref()
@@ -407,7 +448,204 @@ impl Worker {
                 }
                 self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
             }
+            Event::ContactUpdate(update) => {
+                self.handle_contact_update(update).await;
+            }
+            Event::ContactNumberChanged(changed) => {
+                self.handle_contact_number_changed(changed);
+            }
+            Event::HistorySync(lazy_sync) => {
+                let lazy = (**lazy_sync).clone();
+                let session = self.session_gen;
+                let cmd_tx = self.cmd_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let Ok(raw) = lazy.decompress() else {
+                        return;
+                    };
+                    let Ok(history) = whatsapp_rust::waproto::codec::history_sync_decode(&raw[..])
+                    else {
+                        return;
+                    };
+                    let lid_pairs: Vec<(String, String)> = history
+                        .phone_number_to_lid_mappings
+                        .iter()
+                        .filter_map(|m| Some((m.lid_jid.clone()?, m.pn_jid.clone()?)))
+                        .collect();
+                    let pushnames: Vec<(String, String)> = history
+                        .pushnames
+                        .iter()
+                        .filter_map(|p| Some((p.id.clone()?, p.pushname.clone()?)))
+                        .collect();
+                    if !lid_pairs.is_empty() || !pushnames.is_empty() {
+                        let _ = cmd_tx.send(Command::HistoryContactsDecoded {
+                            session,
+                            lid_pairs,
+                            pushnames,
+                        });
+                    }
+                });
+            }
             _ => {}
+        }
+    }
+
+    fn maybe_sync_contacts(&mut self) {
+        if self.contacts_syncing {
+            return;
+        }
+        let already_synced = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get_meta("contacts_synced_v1"))
+            .is_some();
+        if already_synced {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.contacts_syncing = true;
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            use whatsapp_rust::wacore::appstate::patch_decode::WAPatchName;
+            let ok = match client
+                .resync_app_state_collection(WAPatchName::CriticalUnblockLow)
+                .await
+            {
+                Ok(report) => report.synced.contains(&WAPatchName::CriticalUnblockLow),
+                Err(err) => {
+                    let summary = protocol_summary(&err.to_string());
+                    tracing::warn!(reason = %summary, "Contact app-state sync failed");
+                    false
+                }
+            };
+            let _ = cmd_tx.send(Command::ContactsSyncCompleted { session, ok });
+        });
+    }
+
+    async fn handle_contact_update(&mut self, update: &whatsapp_rust::types::events::ContactUpdate) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        if let (Some(lid), Some(pn)) = (
+            update.action.lid_jid.as_deref(),
+            update.action.pn_jid.as_deref(),
+        ) {
+            self.lid_dir
+                .learn_pair(store, &mut self.early_events, lid, pn);
+        }
+
+        let canonical = match self
+            .lid_dir
+            .fast_resolve(store, &mut self.early_events, &update.jid, None)
+        {
+            Ok(jid) => jid,
+            Err(lid_jid) => {
+                if let Some(client) = self.client.clone() {
+                    if let Some((lid, pn)) = lookup_lid_pn(&client, &lid_jid).await {
+                        if let Some(ref store) = self.store {
+                            self.lid_dir
+                                .learn_pair(store, &mut self.early_events, &lid, &pn);
+                        }
+                        pn
+                    } else {
+                        normalize_bare_jid(&lid_jid.to_string())
+                    }
+                } else {
+                    normalize_bare_jid(&lid_jid.to_string())
+                }
+            }
+        };
+
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let full_name = update
+            .action
+            .full_name
+            .clone()
+            .or_else(|| update.action.first_name.clone())
+            .filter(|name| !name.is_empty());
+        let first_name = update
+            .action
+            .first_name
+            .clone()
+            .filter(|first| !first.is_empty());
+
+        let _ = store.upsert_contact(&NewContact {
+            jid: canonical.clone(),
+            full_name,
+            first_name,
+            push_name: None,
+            phone_number: phone_digits_from_jid(&canonical),
+            saved: true,
+        });
+
+        let chats = store.get_chat_list();
+        if !chats.is_empty() {
+            self.emit(BackendEvent::ChatsUpdated(chats));
+        }
+    }
+
+    fn handle_contact_number_changed(
+        &mut self,
+        changed: &whatsapp_rust::types::events::ContactNumberChanged,
+    ) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let old_pn = changed.old_jid.to_non_ad().to_string();
+        let new_pn = changed.new_jid.to_non_ad().to_string();
+        if let Some(ref old_lid) = changed.old_lid {
+            let lid = old_lid.to_non_ad().to_string();
+            self.lid_dir
+                .learn_pair(store, &mut self.early_events, &lid, &old_pn);
+        }
+        if let Some(ref new_lid) = changed.new_lid {
+            let lid = new_lid.to_non_ad().to_string();
+            self.lid_dir
+                .learn_pair(store, &mut self.early_events, &lid, &new_pn);
+        }
+        let chats = store.get_chat_list();
+        if !chats.is_empty() {
+            self.emit(BackendEvent::ChatsUpdated(chats));
+        }
+    }
+
+    fn apply_history_contacts(
+        &mut self,
+        lid_pairs: Vec<(String, String)>,
+        pushnames: Vec<(String, String)>,
+    ) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let mut learned = 0usize;
+        for (lid, pn) in &lid_pairs {
+            if self
+                .lid_dir
+                .learn_pair(store, &mut self.early_events, lid, pn)
+                .is_some()
+            {
+                learned += 1;
+            }
+        }
+        let mut saved_pushnames = 0usize;
+        for (raw_jid, push_name) in &pushnames {
+            let canonical = self.lid_dir.canonical_str(raw_jid);
+            if store.upsert_push_name(&canonical, push_name).is_ok() {
+                saved_pushnames += 1;
+            }
+        }
+        tracing::info!(
+            lid_mappings = learned,
+            pushnames = saved_pushnames,
+            "Synced contacts from history chunk"
+        );
+        let chats = store.get_chat_list();
+        if !chats.is_empty() {
+            self.emit(BackendEvent::ChatsUpdated(chats));
         }
     }
 

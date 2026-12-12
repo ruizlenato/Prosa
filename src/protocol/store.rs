@@ -1,5 +1,6 @@
 // SQLCipher encrypted local store with key verification adapted from ZapFast (MIT License).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -7,7 +8,8 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
-use super::models::{ChatListItem, MessageItem};
+use super::contacts::phone_digits_from_jid;
+use super::models::{ChatListItem, ContactItem, MessageItem, NewContact};
 use crate::safety::sanitize_display_name;
 
 #[derive(Debug)]
@@ -357,7 +359,6 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
-    #[allow(dead_code)]
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -367,7 +368,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn get_meta(&self, key: &str) -> Option<String> {
         self.conn
             .query_row(
@@ -378,6 +378,178 @@ impl Store {
             .optional()
             .ok()
             .flatten()
+    }
+
+    pub fn upsert_contact(&self, contact: &NewContact) -> Result<(), StoreError> {
+        let full_name = contact
+            .full_name
+            .as_deref()
+            .map(sanitize_display_name)
+            .filter(|s| !s.is_empty());
+        let first_name = contact
+            .first_name
+            .as_deref()
+            .map(sanitize_display_name)
+            .filter(|s| !s.is_empty());
+        let push_name = contact
+            .push_name
+            .as_deref()
+            .map(sanitize_display_name)
+            .filter(|s| !s.is_empty());
+        let phone_number = contact
+            .phone_number
+            .clone()
+            .filter(|_| phone_digits_from_jid(&contact.jid).is_some())
+            .or_else(|| phone_digits_from_jid(&contact.jid));
+
+        self.conn.execute(
+            "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, saved)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(jid) DO UPDATE SET
+                 full_name = COALESCE(excluded.full_name, contacts.full_name),
+                 first_name = COALESCE(excluded.first_name, contacts.first_name),
+                 push_name = COALESCE(excluded.push_name, contacts.push_name),
+                 phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
+                 saved = MAX(contacts.saved, excluded.saved)",
+            params![
+                contact.jid,
+                full_name,
+                first_name,
+                push_name,
+                phone_number,
+                i32::from(contact.saved),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_push_name(&self, jid: &str, push_name: &str) -> Result<(), StoreError> {
+        let clean = sanitize_display_name(push_name);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let phone_number = phone_digits_from_jid(jid);
+        self.conn.execute(
+            "INSERT INTO contacts (jid, push_name, phone_number, saved)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(jid) DO UPDATE SET
+                 push_name = excluded.push_name,
+                 phone_number = COALESCE(contacts.phone_number, excluded.phone_number)",
+            params![jid, clean, phone_number],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_contacts(&self) -> Vec<ContactItem> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT jid, full_name, first_name, push_name, phone_number, saved
+             FROM contacts
+             ORDER BY COALESCE(NULLIF(full_name, ''), NULLIF(push_name, ''), jid) ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok(ContactItem {
+                jid: row.get(0)?,
+                full_name: row.get(1)?,
+                first_name: row.get(2)?,
+                push_name: row.get(3)?,
+                phone_number: row.get(4)?,
+                saved: row.get::<_, i64>(5)? != 0,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn upsert_lid_mapping(&self, lid: &str, pn: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO lid_mappings (lid, pn) VALUES (?1, ?2)
+             ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn",
+            params![lid, pn],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_lid_mappings(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare("SELECT lid, pn FROM lid_mappings") else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+            for row in rows.flatten() {
+                map.insert(row.0, row.1);
+            }
+        }
+        map
+    }
+
+    pub fn reconcile_lid_to_pn(&self, lid: &str, pn: &str) -> Result<(), StoreError> {
+        if lid == pn {
+            return Ok(());
+        }
+        let phone = phone_digits_from_jid(pn);
+        self.conn.execute_batch("SAVEPOINT reconcile_lid")?;
+        let res = (|| -> Result<(), StoreError> {
+            self.conn.execute(
+                "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, saved)
+                 SELECT ?2, full_name, first_name, push_name, ?3, saved
+                 FROM contacts WHERE jid = ?1
+                 ON CONFLICT(jid) DO UPDATE SET
+                     full_name = COALESCE(NULLIF(contacts.full_name, ''), excluded.full_name),
+                     first_name = COALESCE(NULLIF(contacts.first_name, ''), excluded.first_name),
+                     push_name = COALESCE(NULLIF(contacts.push_name, ''), excluded.push_name),
+                     phone_number = COALESCE(contacts.phone_number, excluded.phone_number),
+                     saved = MAX(contacts.saved, excluded.saved)",
+                params![lid, pn, phone],
+            )?;
+            self.conn.execute("DELETE FROM contacts WHERE jid = ?1", params![lid])?;
+
+            self.conn.execute(
+                "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived, unread_count, read_through)
+                 SELECT ?2, name, muted, pinned, last_message_time, archived, unread_count, read_through
+                 FROM chats WHERE jid = ?1
+                 ON CONFLICT(jid) DO UPDATE SET
+                     name = CASE WHEN chats.name = '' THEN excluded.name ELSE chats.name END,
+                     muted = MAX(chats.muted, excluded.muted),
+                     pinned = MAX(chats.pinned, excluded.pinned),
+                     last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
+                     archived = MAX(chats.archived, excluded.archived),
+                     unread_count = chats.unread_count + excluded.unread_count,
+                     read_through = CASE
+                         WHEN chats.read_through IS NULL THEN excluded.read_through
+                         WHEN excluded.read_through IS NULL THEN chats.read_through
+                         ELSE MAX(chats.read_through, excluded.read_through)
+                     END",
+                params![lid, pn],
+            )?;
+            self.conn.execute("DELETE FROM chats WHERE jid = ?1", params![lid])?;
+
+            self.conn.execute(
+                "UPDATE OR IGNORE messages SET chat_jid = ?2 WHERE chat_jid = ?1",
+                params![lid, pn],
+            )?;
+            self.conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![lid])?;
+            self.conn.execute(
+                "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
+                params![lid, pn],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("RELEASE reconcile_lid")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO reconcile_lid; RELEASE reconcile_lid");
+                Err(err)
+            }
+        }
     }
 }
 
@@ -410,5 +582,90 @@ mod tests {
         let reopened = Store::open(&path, &key).unwrap();
         assert_eq!(reopened.get_meta("version").as_deref(), Some("1"));
         assert_eq!(reopened.chat_count(), 0);
+    }
+
+    #[test]
+    fn upsert_contact_sanitizes_and_excludes_lid_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x11u8; 32]).unwrap();
+
+        store
+            .upsert_contact(&NewContact {
+                jid: "12345678901234@lid".to_string(),
+                full_name: Some("Alice\u{202E}Bob\n".to_string()),
+                first_name: Some("Alice".to_string()),
+                push_name: None,
+                phone_number: Some("12345678901234".to_string()),
+                saved: true,
+            })
+            .unwrap();
+
+        let contacts = store.get_contacts();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].full_name.as_deref(), Some("AliceBob"));
+        assert_eq!(contacts[0].phone_number, None);
+    }
+
+    #[test]
+    fn reconcile_lid_to_pn_merges_contacts_chats_and_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x22u8; 32]).unwrap();
+        let lid = "9988776655@lid";
+        let pn = "5511999887766@s.whatsapp.net";
+
+        store
+            .upsert_contact(&NewContact {
+                jid: lid.to_string(),
+                full_name: None,
+                first_name: None,
+                push_name: Some("Ana".to_string()),
+                phone_number: None,
+                saved: false,
+            })
+            .unwrap();
+        store
+            .upsert_contact(&NewContact {
+                jid: pn.to_string(),
+                full_name: Some("Ana Silva".to_string()),
+                first_name: Some("Ana".to_string()),
+                push_name: None,
+                phone_number: None,
+                saved: true,
+            })
+            .unwrap();
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO chats (jid, name, unread_count) VALUES (?1, '', 2)",
+                params![lid],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (id, chat_jid, sender_jid, text_content, message_type, media_type, timestamp)
+                 VALUES ('m1', ?1, ?1, 'hi', 'text', 'text', 1000)",
+                params![lid],
+            )
+            .unwrap();
+
+        store.reconcile_lid_to_pn(lid, pn).unwrap();
+
+        let contacts = store.get_contacts();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].jid, pn);
+        assert_eq!(contacts[0].full_name.as_deref(), Some("Ana Silva"));
+        assert_eq!(contacts[0].push_name.as_deref(), Some("Ana"));
+        assert_eq!(contacts[0].phone_number.as_deref(), Some("5511999887766"));
+
+        let chats = store.get_chat_list();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].jid, pn);
+        assert_eq!(chats[0].unread_count, 2);
+
+        let msgs = store.get_recent_messages(pn, 10);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].sender_jid, pn);
     }
 }

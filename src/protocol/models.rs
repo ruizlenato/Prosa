@@ -81,9 +81,19 @@ pub struct NewChat {
     pub archived: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct NewContact {
+    pub jid: String,
+    pub full_name: Option<String>,
+    pub first_name: Option<String>,
+    pub push_name: Option<String>,
+    pub phone_number: Option<String>,
+    pub saved: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContactItem {
     pub jid: String,
     pub full_name: Option<String>,
     pub first_name: Option<String>,

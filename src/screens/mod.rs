@@ -116,10 +116,13 @@ pub(crate) fn intl_phone(digits: &str) -> String {
 }
 
 fn jid_phone(jid: &str) -> String {
+    if !crate::protocol::contacts::is_pn_jid(jid) {
+        return String::new();
+    }
     let local = jid.split('@').next().unwrap_or(jid);
     let digits: String = local.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
-        return local.to_string();
+        return String::new();
     }
     intl_phone(&digits)
 }
@@ -133,6 +136,17 @@ pub(crate) fn contact_display_title(
     display_name: &str,
     contact_saved: bool,
 ) -> String {
+    if crate::protocol::contacts::is_lid_jid(jid) {
+        if contact_saved && !display_name.is_empty() {
+            return display_name.to_string();
+        }
+        return if display_name.is_empty() {
+            "Unknown contact".to_string()
+        } else {
+            format!("~ {display_name}")
+        };
+    }
+
     let is_contact_chat = !(jid.ends_with("@g.us")
         || jid.ends_with("@newsletter")
         || jid.ends_with("@broadcast")
@@ -142,7 +156,14 @@ pub(crate) fn contact_display_title(
     }
     let phone = jid_phone(jid);
     if phone.is_empty() {
-        return display_name.to_string();
+        return if display_name.is_empty() {
+            "Unknown contact".to_string()
+        } else {
+            display_name.to_string()
+        };
+    }
+    if display_name.is_empty() {
+        return phone;
     }
     let display_digits = digits_only(display_name);
     if !display_digits.is_empty() && display_digits == digits_only(&phone) {
@@ -170,4 +191,31 @@ fn encode_uri(uri: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contact_display_title;
+
+    #[test]
+    fn lid_is_never_formatted_as_phone_number() {
+        assert_eq!(
+            contact_display_title("123456789012345@lid", "", false),
+            "Unknown contact"
+        );
+        assert_eq!(
+            contact_display_title("123456789012345@lid", "Maria", false),
+            "~ Maria"
+        );
+        assert_eq!(
+            contact_display_title("123456789012345@hosted.lid", "Maria", true),
+            "Maria"
+        );
+    }
+
+    #[test]
+    fn pn_formats_internationally_when_unsaved() {
+        let title = contact_display_title("5511999887766@s.whatsapp.net", "Maria", false);
+        assert_eq!(title, "~ Maria (+55 11 99988-7766)");
+    }
 }

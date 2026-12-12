@@ -1,4 +1,4 @@
-#[allow(dead_code)]
+pub mod contacts;
 pub mod early_events;
 pub mod keyring;
 pub mod link_watch;
