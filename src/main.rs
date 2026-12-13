@@ -87,7 +87,13 @@ impl ProsaApp {
                         self.messages.clear();
                         self.selected_chat_jid = None;
                     }
-                    LinkStatus::Starting | LinkStatus::Connecting | LinkStatus::Syncing => {
+                    LinkStatus::Starting | LinkStatus::Connecting => {
+                        self.error = None;
+                        if self.screen != AppScreen::QrLogin {
+                            self.screen = AppScreen::Loading;
+                        }
+                    }
+                    LinkStatus::Syncing => {
                         self.error = None;
                         self.screen = AppScreen::Loading;
                     }

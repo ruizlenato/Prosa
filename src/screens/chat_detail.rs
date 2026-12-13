@@ -25,6 +25,9 @@ pub(crate) fn media_label(media_type: &str) -> &'static str {
 }
 
 fn format_time(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
     let dt = match chrono::DateTime::from_timestamp_millis(ts_ms) {
         Some(dt) => dt.with_timezone(&chrono::Local),
         None => return String::new(),

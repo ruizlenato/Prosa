@@ -13,7 +13,8 @@ use whatsapp_rust::{Client, Jid, wacore::store::DevicePropsOverride};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::history::{
-    ParsedHistoryChunk, extract_message_content, is_on_demand_sync, parse_history_sync,
+    ParsedHistoryChunk, extract_message_content, is_initial_messages_sync, is_on_demand_sync,
+    parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -200,6 +201,7 @@ struct Worker {
     read_sync: ReadSync,
     pending_read_sync: HashMap<String, i64>,
     connected: bool,
+    awaiting_initial_history: bool,
     open_chat: Option<OpenChatState>,
 }
 
@@ -226,6 +228,7 @@ impl Worker {
             read_sync: ReadSync::default(),
             pending_read_sync: HashMap::new(),
             connected: false,
+            awaiting_initial_history: false,
             open_chat: None,
         }
     }
@@ -333,6 +336,7 @@ impl Worker {
         }
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
+        self.awaiting_initial_history = false;
         self.link_watch = LinkWatch::default();
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
@@ -432,7 +436,9 @@ impl Worker {
             }
             Event::PairSuccess(_) => {
                 self.clear_qr_file();
+                self.awaiting_initial_history = true;
                 tracing::info!("Device paired");
+                self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Syncing));
             }
             Event::PairError(err) => {
                 let summary = protocol_summary(&err.error);
@@ -449,7 +455,7 @@ impl Worker {
                     .as_ref()
                     .map(Store::get_chat_list)
                     .unwrap_or_default();
-                if chats.is_empty() {
+                if self.awaiting_initial_history || chats.is_empty() {
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Syncing));
                 } else {
                     self.emit(BackendEvent::ChatsUpdated(chats));
@@ -496,9 +502,13 @@ impl Worker {
                 tracing::info!(count = done.count, "Offline sync completed");
                 if let Some(ref store) = self.store {
                     let chats = store.get_chat_list();
-                    self.emit(BackendEvent::ChatsUpdated(chats));
+                    if !chats.is_empty() {
+                        self.emit(BackendEvent::ChatsUpdated(chats));
+                    }
                 }
-                self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
+                if !self.awaiting_initial_history {
+                    self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
+                }
             }
             Event::Messages(batch) => {
                 self.handle_messages_batch(batch).await;
@@ -1019,7 +1029,15 @@ impl Worker {
         );
 
         let chats = store.get_chat_list();
-        if !chats.is_empty() {
+        if self.awaiting_initial_history {
+            if saved_messages > 0 || is_initial_messages_sync(chunk.sync_type) {
+                self.awaiting_initial_history = false;
+                if !chats.is_empty() {
+                    self.emit(BackendEvent::ChatsUpdated(chats));
+                    self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
+                }
+            }
+        } else if !chats.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
             self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
         }
@@ -1240,6 +1258,7 @@ impl Worker {
     async fn reset_session(&mut self, message: &str) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
+        self.awaiting_initial_history = false;
         self.open_chat = None;
         self.clear_qr_file();
 

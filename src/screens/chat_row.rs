@@ -5,6 +5,9 @@ use crate::screens::{contact_display_title, image, secondary_text, subtle_fill};
 use windows_reactor::*;
 
 fn format_timestamp(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
     let dt = match chrono::DateTime::from_timestamp_millis(ts_ms) {
         Some(dt) => dt.with_timezone(&chrono::Local),
         None => return String::new(),
@@ -389,4 +392,15 @@ pub fn chat_row(
         })
         .content(Grid::new().children((background, content)))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_timestamp_handles_non_positive_values() {
+        assert_eq!(format_timestamp(0), "");
+        assert_eq!(format_timestamp(-1), "");
+    }
 }

@@ -260,6 +260,11 @@ pub fn is_on_demand_sync(sync_type: i32) -> bool {
     sync_type == wa::history_sync::HistorySyncType::ON_DEMAND as i32
 }
 
+pub fn is_initial_messages_sync(sync_type: i32) -> bool {
+    sync_type == wa::history_sync::HistorySyncType::RECENT as i32
+        || sync_type == wa::history_sync::HistorySyncType::FULL as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
