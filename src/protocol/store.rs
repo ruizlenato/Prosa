@@ -120,10 +120,20 @@ impl Store {
                 timestamp INTEGER NOT NULL,
                 push_name TEXT NOT NULL DEFAULT '',
                 edited_at INTEGER,
-                raw_proto BLOB
+                raw_proto BLOB,
+                is_deleted INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
                 ON messages (chat_jid, timestamp DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS reactions (
+                message_id TEXT NOT NULL,
+                sender_jid TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                timestamp INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (message_id, sender_jid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_reactions_message_id
+                ON reactions (message_id);
             CREATE TABLE IF NOT EXISTS contacts (
                 jid TEXT PRIMARY KEY,
                 full_name TEXT,
@@ -142,6 +152,23 @@ impl Store {
             );
             ",
         )?;
+        self.ensure_column_is_deleted()?;
+        Ok(())
+    }
+
+    fn ensure_column_is_deleted(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(messages)")?;
+        let has_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "is_deleted");
+        drop(stmt);
+        if !has_col {
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -200,7 +227,8 @@ impl Store {
                 COALESCE(m.is_from_me, 0),
                 COALESCE(m.is_delivered, 0),
                 COALESCE(m.is_read, 0),
-                c.unread_count
+                c.unread_count,
+                COALESCE(m.is_deleted, 0)
             FROM chats c
             LEFT JOIN contacts ct ON ct.jid = c.jid
             LEFT JOIN messages m ON m.id = (
@@ -226,6 +254,17 @@ impl Store {
             let raw_display: String = row.get(1)?;
             let contact_saved: bool = row.get::<_, i64>(2)? != 0;
             let raw_sender_name: String = row.get(8)?;
+            let is_deleted = row.get::<_, i64>(15)? != 0;
+            let last_message: Option<String> = if is_deleted {
+                Some("This message was deleted".to_string())
+            } else {
+                row.get(6)?
+            };
+            let last_media_type: String = if is_deleted {
+                String::new()
+            } else {
+                row.get(7)?
+            };
             let avatar_uri = super::avatars::avatar_uri(&jid);
             Ok(ChatListItem {
                 jid,
@@ -234,8 +273,8 @@ impl Store {
                 muted: row.get::<_, i64>(3)? != 0,
                 pinned: row.get::<_, i64>(4)? != 0,
                 last_message_timestamp: row.get(5)?,
-                last_message: row.get(6)?,
-                last_media_type: row.get(7)?,
+                last_message,
+                last_media_type,
                 last_sender_name: sanitize_display_name(&raw_sender_name),
                 last_sender_jid: row.get(9)?,
                 last_sender_saved: row.get::<_, i64>(10)? != 0,
@@ -330,7 +369,9 @@ impl Store {
                     NULLIF(ct.push_name, ''),
                     ''
                 ) AS sender_name,
-                COALESCE(ct.saved, 0) AS sender_saved
+                COALESCE(ct.saved, 0) AS sender_saved,
+                m.edited_at,
+                COALESCE(m.is_deleted, 0) AS is_deleted
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             WHERE m.chat_jid = ?1
@@ -357,7 +398,9 @@ impl Store {
                     NULLIF(ct.push_name, ''),
                     ''
                 ) AS sender_name,
-                COALESCE(ct.saved, 0) AS sender_saved
+                COALESCE(ct.saved, 0) AS sender_saved,
+                m.edited_at,
+                COALESCE(m.is_deleted, 0) AS is_deleted
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             WHERE m.chat_jid = ?1
@@ -384,6 +427,9 @@ impl Store {
                 media_type: row.get(8)?,
                 sender_name: sanitize_display_name(&sender_name),
                 sender_saved: row.get::<_, i64>(10)? != 0,
+                edited_at: row.get(11)?,
+                is_deleted: row.get::<_, i64>(12)? != 0,
+                reactions: Vec::new(),
             })
         };
 
@@ -394,7 +440,49 @@ impl Store {
         let Ok(rows) = mapped else {
             return Vec::new();
         };
-        rows.filter_map(Result::ok).collect()
+        let mut items: Vec<MessageItem> = rows.filter_map(Result::ok).collect();
+        let mut reactions = self.load_reactions_map(&items);
+        for item in &mut items {
+            if let Some(rxns) = reactions.remove(&item.id) {
+                item.reactions = rxns;
+            }
+        }
+        items
+    }
+
+    fn load_reactions_map(&self, items: &[MessageItem]) -> HashMap<String, Vec<(String, usize)>> {
+        let mut out: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        if items.is_empty() {
+            return out;
+        }
+        let placeholders: String = (1..=items.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, emoji, COUNT(*) AS cnt
+             FROM reactions
+             WHERE message_id IN ({placeholders})
+             GROUP BY message_id, emoji
+             ORDER BY cnt DESC, emoji ASC"
+        );
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return out;
+        };
+        let params = rusqlite::params_from_iter(items.iter().map(|m| m.id.as_str()));
+        let Ok(rows) = stmt.query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as usize,
+            ))
+        }) else {
+            return out;
+        };
+        for (msg_id, emoji, count) in rows.flatten() {
+            out.entry(msg_id).or_default().push((emoji, count));
+        }
+        out
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
@@ -574,6 +662,11 @@ impl Store {
                 "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
                 params![lid, pn],
             )?;
+            self.conn.execute(
+                "UPDATE OR IGNORE reactions SET sender_jid = ?2 WHERE sender_jid = ?1",
+                params![lid, pn],
+            )?;
+            self.conn.execute("DELETE FROM reactions WHERE sender_jid = ?1", params![lid])?;
             Ok(())
         })();
         match res {
@@ -866,9 +959,67 @@ impl Store {
     }
 
     pub fn delete_chat(&self, chat_jid: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_jid = ?1)",
+            params![chat_jid],
+        )?;
         self.conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![chat_jid])?;
         self.conn.execute("DELETE FROM chats WHERE jid = ?1", params![chat_jid])?;
         Ok(())
+    }
+
+    pub fn apply_message_edit(
+        &self,
+        chat_jid: &str,
+        target_id: &str,
+        new_text: &str,
+        edited_at: i64,
+    ) -> Result<bool, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE messages SET text_content = ?3, edited_at = ?4
+             WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
+            params![target_id, chat_jid, new_text, edited_at],
+        )? > 0;
+        Ok(updated)
+    }
+
+    pub fn apply_message_revoke(&self, chat_jid: &str, target_id: &str) -> Result<bool, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE messages SET is_deleted = 1, text_content = NULL, raw_proto = NULL
+             WHERE id = ?1 AND chat_jid = ?2",
+            params![target_id, chat_jid],
+        )? > 0;
+        if updated {
+            self.conn
+                .execute("DELETE FROM reactions WHERE message_id = ?1", params![target_id])?;
+        }
+        Ok(updated)
+    }
+
+    pub fn apply_reaction(
+        &self,
+        message_id: &str,
+        sender_jid: &str,
+        emoji: &str,
+        timestamp: i64,
+    ) -> Result<bool, StoreError> {
+        let clean = sanitize_display_name(emoji);
+        if clean.is_empty() {
+            let deleted = self.conn.execute(
+                "DELETE FROM reactions WHERE message_id = ?1 AND sender_jid = ?2",
+                params![message_id, sender_jid],
+            )? > 0;
+            return Ok(deleted);
+        }
+        self.conn.execute(
+            "INSERT INTO reactions (message_id, sender_jid, emoji, timestamp)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(message_id, sender_jid) DO UPDATE SET
+                 emoji = excluded.emoji,
+                 timestamp = excluded.timestamp",
+            params![message_id, sender_jid, clean, timestamp],
+        )?;
+        Ok(true)
     }
 
     pub fn mark_message_receipt(
@@ -1279,5 +1430,58 @@ mod tests {
             store.get_oldest_message_anchor(chat),
             Some(("m_a".to_string(), true, 1000))
         );
+    }
+
+    #[test]
+    fn applies_edits_revokes_and_reactions_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x88u8; 32]).unwrap();
+        let chat = "551166665555@s.whatsapp.net";
+        let peer_a = "551100000011@s.whatsapp.net";
+        let peer_b = "551100000022@s.whatsapp.net";
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "msg_1".to_string(),
+                    chat_jid: chat.to_string(),
+                    sender_jid: chat.to_string(),
+                    is_from_me: false,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("original".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 1000,
+                    push_name: "Ana".to_string(),
+                    edited_at: None,
+                    raw_proto: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(store.apply_message_edit(chat, "msg_1", "edited", 1500).unwrap());
+        let msgs = store.get_recent_messages(chat, 10);
+        assert_eq!(msgs[0].text_content.as_deref(), Some("edited"));
+        assert_eq!(msgs[0].edited_at, Some(1500));
+
+        assert!(store.apply_reaction("msg_1", peer_a, "👍", 1600).unwrap());
+        assert!(store.apply_reaction("msg_1", peer_b, "👍", 1601).unwrap());
+        assert!(store.apply_reaction("msg_1", peer_b, "❤️", 1602).unwrap());
+        let msgs = store.get_recent_messages(chat, 10);
+        assert_eq!(msgs[0].reactions.len(), 2);
+        assert!(store.apply_reaction("msg_1", peer_a, "", 1603).unwrap());
+        let msgs = store.get_recent_messages(chat, 10);
+        assert_eq!(msgs[0].reactions, vec![("❤️".to_string(), 1)]);
+
+        assert!(store.apply_message_revoke(chat, "msg_1").unwrap());
+        let msgs = store.get_recent_messages(chat, 10);
+        assert!(msgs[0].is_deleted);
+        assert_eq!(msgs[0].text_content, None);
+        assert!(msgs[0].reactions.is_empty());
+
+        let chats = store.get_chat_list();
+        assert_eq!(chats[0].last_message.as_deref(), Some("This message was deleted"));
     }
 }

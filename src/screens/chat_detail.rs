@@ -449,6 +449,19 @@ impl Component for MessageList {
                         .vertical_alignment(VerticalAlignment::Center)
                         .into();
 
+                    let edited_el: Option<View> = if msg.edited_at.is_some() && !msg.is_deleted {
+                        Some(
+                            TextBlock::new()
+                                .text("Edited")
+                                .font_size(11.0)
+                                .foreground(bubble_meta_color(scheme))
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .into(),
+                        )
+                    } else {
+                        None
+                    };
+
                     let meta: View = if msg.is_from_me {
                         let tick_uri = if msg.is_read {
                             read_tick_uri()
@@ -457,79 +470,99 @@ impl Component for MessageList {
                         } else {
                             sent_tick_uri()
                         };
+                        let tick_view: View = image(tick_uri)
+                            .width(14.0)
+                            .height(14.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into();
+                        let mut meta_items: Vec<KeyedView> = Vec::new();
+                        if let Some(ed) = edited_el {
+                            meta_items.push(KeyedView::new("edited", ed));
+                        }
+                        meta_items.push(KeyedView::new("time", time_el));
+                        meta_items.push(KeyedView::new("tick", tick_view));
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(4.0)
                             .horizontal_alignment(HorizontalAlignment::Right)
                             .margin(Thickness::new(8.0, 4.0, 0.0, 0.0))
-                            .children((
-                                time_el,
-                                image(tick_uri)
-                                    .width(14.0)
-                                    .height(14.0)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                            ))
+                            .keyed_children(meta_items)
                             .into()
                     } else {
+                        let mut meta_items: Vec<KeyedView> = Vec::new();
+                        if let Some(ed) = edited_el {
+                            meta_items.push(KeyedView::new("edited", ed));
+                        }
+                        meta_items.push(KeyedView::new("time", time_el));
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(4.0)
                             .horizontal_alignment(HorizontalAlignment::Right)
                             .margin(Thickness::new(8.0, 4.0, 0.0, 0.0))
-                            .children((time_el,))
+                            .keyed_children(meta_items)
                             .into()
                     };
 
-                    let mut segment_views: Vec<View> = Vec::new();
-                    for (segment_text, bold, is_link) in &segments {
-                        let foreground = if *is_link {
-                            link_text_color(scheme)
-                        } else {
-                            bubble_text_color(scheme)
-                        };
-                        let weight = if *bold {
-                            FontWeight::SEMI_BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        };
-                        let label: View = TextBlock::new()
-                            .text(segment_text)
+                    let text_el: View = if msg.is_deleted {
+                        TextBlock::new()
+                            .text("🚫 This message was deleted")
                             .font_size(14.0)
-                            .font_weight(weight)
-                            .foreground(foreground)
+                            .foreground(secondary_text(scheme))
                             .text_wrapping(TextWrapping::Wrap)
                             .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-                            .into();
-                        if *is_link {
-                            let url = segment_text.clone();
-                            let clickable: View = Border::new()
-                                .background(Color::transparent())
-                                .horizontal_alignment(HorizontalAlignment::Left)
-                                .on_pointer_released(move |_| {
-                                    let _ = Command::new("rundll32.exe")
-                                        .args(["url.dll,FileProtocolHandler", &url])
-                                        .spawn();
-                                })
-                                .content(label)
-                                .into();
-                            segment_views.push(clickable);
-                        } else {
-                            segment_views.push(label);
-                        }
-                    }
-
-                    let text_el: View = if segment_views.len() == 1 {
-                        segment_views.pop().unwrap()
-                    } else {
-                        let keyed: Vec<KeyedView> = segment_views
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, view)| KeyedView::new(format!("segment-{index}"), view))
-                            .collect();
-                        StackPanel::new()
-                            .spacing(0.0)
-                            .keyed_children(keyed)
                             .into()
+                    } else {
+                        let mut segment_views: Vec<View> = Vec::new();
+                        for (segment_text, bold, is_link) in &segments {
+                            let foreground = if *is_link {
+                                link_text_color(scheme)
+                            } else {
+                                bubble_text_color(scheme)
+                            };
+                            let weight = if *bold {
+                                FontWeight::SEMI_BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            };
+                            let label: View = TextBlock::new()
+                                .text(segment_text)
+                                .font_size(14.0)
+                                .font_weight(weight)
+                                .foreground(foreground)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                                .into();
+                            if *is_link {
+                                let url = segment_text.clone();
+                                let clickable: View = Border::new()
+                                    .background(Color::transparent())
+                                    .horizontal_alignment(HorizontalAlignment::Left)
+                                    .on_pointer_released(move |_| {
+                                        let _ = Command::new("rundll32.exe")
+                                            .args(["url.dll,FileProtocolHandler", &url])
+                                            .spawn();
+                                    })
+                                    .content(label)
+                                    .into();
+                                segment_views.push(clickable);
+                            } else {
+                                segment_views.push(label);
+                            }
+                        }
+
+                        if segment_views.len() == 1 {
+                            segment_views.pop().unwrap()
+                        } else {
+                            let keyed: Vec<KeyedView> = segment_views
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, view)| KeyedView::new(format!("segment-{index}"), view))
+                                .collect();
+                            StackPanel::new()
+                                .spacing(0.0)
+                                .keyed_children(keyed)
+                                .into()
+                        }
                     };
 
                     let mut bubble_children: Vec<KeyedView> = Vec::new();
@@ -557,8 +590,50 @@ impl Component for MessageList {
                         HorizontalAlignment::Left
                     };
 
-                    KeyedView::new(
-                        msg.id.clone(),
+                    let row_content: View = if !msg.is_deleted && !msg.reactions.is_empty() {
+                        let pills: Vec<KeyedView> = msg
+                            .reactions
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (emoji, count))| {
+                                let pill_text = if *count > 1 {
+                                    format!("{emoji} {count}")
+                                } else {
+                                    emoji.clone()
+                                };
+                                KeyedView::new(
+                                    format!("rxn-{idx}"),
+                                    Border::new()
+                                        .background(chat_list_background(scheme))
+                                        .corner_radius(10.0)
+                                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                                        .content(
+                                            TextBlock::new()
+                                                .text(&pill_text)
+                                                .font_size(11.0)
+                                                .foreground(ThemeBrush::PrimaryText),
+                                        ),
+                                )
+                            })
+                            .collect();
+                        let rxn_bar = StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(4.0)
+                            .horizontal_alignment(alignment)
+                            .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+                            .keyed_children(pills);
+                        StackPanel::new()
+                            .spacing(0.0)
+                            .horizontal_alignment(alignment)
+                            .margin(Thickness::new(
+                                0.0,
+                                if has_older || message_index > 0 { 4.0 } else { 0.0 },
+                                0.0,
+                                0.0,
+                            ))
+                            .children((bubble, rxn_bar))
+                            .into()
+                    } else {
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .horizontal_alignment(alignment)
@@ -568,8 +643,11 @@ impl Component for MessageList {
                                 0.0,
                                 0.0,
                             ))
-                            .children((bubble,)),
-                    )
+                            .children((bubble,))
+                            .into()
+                    };
+
+                    KeyedView::new(msg.id.clone(), row_content)
                 }));
 
             Border::new()

@@ -15,8 +15,8 @@ use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::history::{
-    ParsedHistoryChunk, extract_message_content, is_initial_messages_sync, is_on_demand_sync,
-    parse_history_sync,
+    MessageMutation, ParsedHistoryChunk, extract_message_content, extract_message_mutation,
+    is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -840,6 +840,7 @@ impl Worker {
     async fn handle_messages_batch(&mut self, batch: &whatsapp_rust::types::events::MessageBatch) {
         let mut changed_chats = false;
         let mut open_chat_added: i64 = 0;
+        let mut open_chat_mutated = false;
 
         for inbound in batch.messages.iter() {
             let info = &inbound.info;
@@ -861,14 +862,34 @@ impl Worker {
                 .resolve_jid_async(&info.source.sender, info.source.sender_alt.as_ref())
                 .await;
 
+            let is_open_chat = self
+                .open_chat
+                .as_ref()
+                .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
+            let ts_ms = info.timestamp.as_millis();
+
             let Some((text_content, kind, raw_proto)) =
                 extract_message_content(Some(&inbound.message))
             else {
+                if let Some(mutation) = extract_message_mutation(Some(&inbound.message), ts_ms)
+                    && let Some(ref store) = self.store
+                {
+                    let rxn_sender = if info.source.is_from_me && !raw_chat.ends_with("@g.us") {
+                        "me"
+                    } else {
+                        sender_jid.as_str()
+                    };
+                    if apply_mutation(store, &chat_jid, rxn_sender, mutation) {
+                        changed_chats = true;
+                        if is_open_chat {
+                            open_chat_mutated = true;
+                        }
+                    }
+                }
                 continue;
             };
 
             let msg_id = info.id.to_string();
-            let ts_ms = info.timestamp.as_millis();
             let kind_str = kind.as_str().to_string();
             let new_msg = NewMessage {
                 id: msg_id.clone(),
@@ -886,10 +907,6 @@ impl Worker {
                 raw_proto,
             };
 
-            let is_open_chat = self
-                .open_chat
-                .as_ref()
-                .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
             let early_receipt = self.early_events.take_receipt(&chat_jid, &msg_id);
             let open_read = {
                 let Some(ref store) = self.store else {
@@ -927,8 +944,10 @@ impl Worker {
             if let Some(ref store) = self.store {
                 self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
             }
-            if open_chat_added > 0 {
-                if let Some(ref mut open) = self.open_chat {
+            if open_chat_added > 0 || open_chat_mutated {
+                if open_chat_added > 0
+                    && let Some(ref mut open) = self.open_chat
+                {
                     open.loaded_limit = open.loaded_limit.saturating_add(open_chat_added);
                 }
                 self.emit_open_chat_refresh();
@@ -1067,6 +1086,7 @@ impl Worker {
                         }
                         let early = early_events.take_receipt(&chat_jid, &msg.id);
                         let kind_str = msg.kind.as_str().to_string();
+                        let msg_id = msg.id.clone();
                         let new_msg = NewMessage {
                             id: msg.id,
                             chat_jid: chat_jid.clone(),
@@ -1088,6 +1108,31 @@ impl Worker {
                             if is_open_conv {
                                 open_chat_affected = true;
                             }
+                        }
+                        for (r_sender, r_emoji, r_ts) in msg.reactions {
+                            let canon = if r_sender == "me" {
+                                r_sender
+                            } else {
+                                lid_dir.canonical_str(&r_sender)
+                            };
+                            if store
+                                .apply_reaction(&msg_id, &canon, &r_emoji, r_ts)
+                                .unwrap_or(false)
+                                && is_open_conv
+                            {
+                                open_chat_affected = true;
+                            }
+                        }
+                    }
+
+                    for (m_sender, mutation) in conv.mutations {
+                        let canon = if m_sender == "me" {
+                            m_sender
+                        } else {
+                            lid_dir.canonical_str(&m_sender)
+                        };
+                        if apply_mutation(store, &chat_jid, &canon, mutation) && is_open_conv {
+                            open_chat_affected = true;
                         }
                     }
 
@@ -1509,6 +1554,33 @@ impl Worker {
         if let Some(path) = self.current_qr_path.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+fn apply_mutation(
+    store: &Store,
+    chat_jid: &str,
+    sender_jid: &str,
+    mutation: MessageMutation,
+) -> bool {
+    match mutation {
+        MessageMutation::Edit {
+            target_id,
+            new_text,
+            edited_at,
+        } => store
+            .apply_message_edit(chat_jid, &target_id, &new_text, edited_at)
+            .unwrap_or(false),
+        MessageMutation::Revoke { target_id } => {
+            store.apply_message_revoke(chat_jid, &target_id).unwrap_or(false)
+        }
+        MessageMutation::Reaction {
+            target_id,
+            emoji,
+            timestamp_ms,
+        } => store
+            .apply_reaction(&target_id, sender_jid, &emoji, timestamp_ms)
+            .unwrap_or(false),
     }
 }
 

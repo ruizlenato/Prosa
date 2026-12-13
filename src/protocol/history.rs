@@ -22,6 +22,7 @@ pub struct ParsedHistoryConversation {
     pub unread_count: Option<u32>,
     pub read_through_hint_ms: i64,
     pub messages: Vec<ParsedHistoryMessage>,
+    pub mutations: Vec<(String, MessageMutation)>,
 }
 
 #[derive(Debug)]
@@ -37,6 +38,24 @@ pub struct ParsedHistoryMessage {
     pub verified_biz_name: Option<String>,
     pub is_delivered: bool,
     pub is_read: bool,
+    pub reactions: Vec<(String, String, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageMutation {
+    Edit {
+        target_id: String,
+        new_text: String,
+        edited_at: i64,
+    },
+    Revoke {
+        target_id: String,
+    },
+    Reaction {
+        target_id: String,
+        emoji: String,
+        timestamp_ms: i64,
+    },
 }
 
 pub fn outgoing_delivery_state(
@@ -93,13 +112,9 @@ fn unwrap_container<'a>(mut msg: &'a Message) -> &'a Message {
     msg
 }
 
-pub fn extract_message_content(
-    msg: Option<&Message>,
-) -> Option<(Option<String>, MessageKind, Option<Vec<u8>>)> {
-    let msg = unwrap_container(msg?);
-
-    let text = msg
-        .conversation
+fn extract_plain_text(msg: &Message) -> Option<String> {
+    let msg = unwrap_container(msg);
+    msg.conversation
         .as_deref()
         .filter(|t| !t.is_empty())
         .or_else(|| {
@@ -107,10 +122,17 @@ pub fn extract_message_content(
                 .as_option()
                 .and_then(|etm| etm.text.as_deref())
                 .filter(|t| !t.is_empty())
-        });
+        })
+        .map(str::to_string)
+}
 
-    if let Some(text) = text {
-        return Some((Some(text.to_string()), MessageKind::Text, None));
+pub fn extract_message_content(
+    msg: Option<&Message>,
+) -> Option<(Option<String>, MessageKind, Option<Vec<u8>>)> {
+    let msg = unwrap_container(msg?);
+
+    if let Some(text) = extract_plain_text(msg) {
+        return Some((Some(text), MessageKind::Text, None));
     }
 
     let kind = if msg.image_message.is_set() {
@@ -138,6 +160,60 @@ pub fn extract_message_content(
 
     let raw_proto = msg.try_encode_to_vec().ok();
     Some((None, kind, raw_proto))
+}
+
+pub fn extract_message_mutation(
+    msg: Option<&Message>,
+    fallback_ts_ms: i64,
+) -> Option<MessageMutation> {
+    let msg = unwrap_container(msg?);
+    let msg = msg
+        .edited_message
+        .as_option()
+        .and_then(|e| e.message.as_option())
+        .map(unwrap_container)
+        .unwrap_or(msg);
+
+    if let Some(proto) = msg.protocol_message.as_option() {
+        use wa::message::protocol_message::Type;
+        let target_id = proto
+            .key
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        match proto.r#type {
+            Some(Type::REVOKE) => return Some(MessageMutation::Revoke { target_id }),
+            Some(Type::MESSAGE_EDIT) => {
+                let new_text = proto.edited_message.as_option().and_then(extract_plain_text)?;
+                let edited_at = proto.timestamp_ms.unwrap_or(fallback_ts_ms);
+                return Some(MessageMutation::Edit {
+                    target_id,
+                    new_text,
+                    edited_at,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(rxn) = msg.reaction_message.as_option() {
+        let target_id = rxn
+            .key
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let emoji = rxn.text.clone().unwrap_or_default();
+        let timestamp_ms = rxn.sender_timestamp_ms.unwrap_or(fallback_ts_ms);
+        return Some(MessageMutation::Reaction {
+            target_id,
+            emoji,
+            timestamp_ms,
+        });
+    }
+
+    None
 }
 
 pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
@@ -184,6 +260,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
 
         let is_group = raw_jid.ends_with("@g.us");
         let mut messages = Vec::new();
+        let mut mutations = Vec::new();
         for hs_msg in &conv.messages {
             let Some(wmi) = hs_msg.message.as_option() else {
                 continue;
@@ -217,8 +294,33 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             let Some((text_content, kind, raw_proto)) =
                 extract_message_content(wmi.message.as_option())
             else {
+                if let Some(mutation) = extract_message_mutation(wmi.message.as_option(), timestamp_ms) {
+                    mutations.push((raw_sender, mutation));
+                }
                 continue;
             };
+
+            let reactions = wmi
+                .reactions
+                .iter()
+                .filter_map(|r| {
+                    let sender = if let Some(p) = r.key.participant.as_deref().filter(|s| !s.is_empty()) {
+                        p.to_string()
+                    } else if r.key.from_me.unwrap_or(false) {
+                        "me".to_string()
+                    } else {
+                        r.key
+                            .remote_jid
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&raw_jid)
+                            .to_string()
+                    };
+                    let emoji = r.text.clone().unwrap_or_default();
+                    let ts = r.sender_timestamp_ms.unwrap_or(timestamp_ms);
+                    Some((sender, emoji, ts))
+                })
+                .collect();
 
             messages.push(ParsedHistoryMessage {
                 id,
@@ -232,6 +334,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
                 verified_biz_name,
                 is_delivered,
                 is_read,
+                reactions,
             });
         }
 
@@ -245,6 +348,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             unread_count: conv.unread_count,
             read_through_hint_ms,
             messages,
+            mutations,
         });
     }
 
@@ -304,6 +408,60 @@ mod tests {
         assert_eq!(
             outgoing_delivery_state(false, false, Some(Status::Read), &[]),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn extracts_edit_revoke_and_reaction_mutations() {
+        let mut edited_body = wa::Message::default();
+        edited_body.conversation = Some("edited text".to_string());
+        let mut edit_proto = wa::message::ProtocolMessage::default();
+        edit_proto.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        edit_proto.timestamp_ms = Some(9999);
+        let mut key = wa::MessageKey::default();
+        key.id = Some("target_1".to_string());
+        edit_proto.key = Some(key).into();
+        edit_proto.edited_message = Some(edited_body).into();
+        let mut edit_msg = wa::Message::default();
+        edit_msg.protocol_message = Some(edit_proto).into();
+        assert_eq!(
+            extract_message_mutation(Some(&edit_msg), 1000),
+            Some(MessageMutation::Edit {
+                target_id: "target_1".to_string(),
+                new_text: "edited text".to_string(),
+                edited_at: 9999,
+            })
+        );
+
+        let mut revoke_proto = wa::message::ProtocolMessage::default();
+        revoke_proto.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+        let mut rkey = wa::MessageKey::default();
+        rkey.id = Some("target_2".to_string());
+        revoke_proto.key = Some(rkey).into();
+        let mut revoke_msg = wa::Message::default();
+        revoke_msg.protocol_message = Some(revoke_proto).into();
+        assert_eq!(
+            extract_message_mutation(Some(&revoke_msg), 1000),
+            Some(MessageMutation::Revoke {
+                target_id: "target_2".to_string(),
+            })
+        );
+
+        let mut rxn = wa::message::ReactionMessage::default();
+        let mut rxn_key = wa::MessageKey::default();
+        rxn_key.id = Some("target_3".to_string());
+        rxn.key = Some(rxn_key).into();
+        rxn.text = Some("👍".to_string());
+        rxn.sender_timestamp_ms = Some(4321);
+        let mut rxn_msg = wa::Message::default();
+        rxn_msg.reaction_message = Some(rxn).into();
+        assert_eq!(
+            extract_message_mutation(Some(&rxn_msg), 1000),
+            Some(MessageMutation::Reaction {
+                target_id: "target_3".to_string(),
+                emoji: "👍".to_string(),
+                timestamp_ms: 4321,
+            })
         );
     }
 }

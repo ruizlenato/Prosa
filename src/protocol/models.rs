@@ -131,4 +131,7 @@ pub struct MessageItem {
     pub media_type: String,
     pub sender_name: String,
     pub sender_saved: bool,
+    pub edited_at: Option<i64>,
+    pub is_deleted: bool,
+    pub reactions: Vec<(String, usize)>,
 }
