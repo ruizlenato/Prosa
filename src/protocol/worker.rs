@@ -212,6 +212,7 @@ struct Worker {
     pending_read_sync: HashMap<String, i64>,
     connected: bool,
     awaiting_initial_history: bool,
+    chats_dirty: bool,
     open_chat: Option<OpenChatState>,
 }
 
@@ -241,6 +242,7 @@ impl Worker {
             pending_read_sync: HashMap::new(),
             connected: false,
             awaiting_initial_history: false,
+            chats_dirty: false,
             open_chat: None,
         }
     }
@@ -265,9 +267,12 @@ impl Worker {
 
         let mut tick = tokio::time::interval(CHECK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ui_flush = tokio::time::interval(Duration::from_millis(150));
+        ui_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
+                biased;
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     match cmd {
@@ -332,11 +337,7 @@ impl Worker {
                                             avatars::avatar_uri(&jid),
                                         ));
                                     }
-                                    if let Some(ref store) = self.store {
-                                        self.emit(BackendEvent::ChatsUpdated(
-                                            store.get_chat_list(),
-                                        ));
-                                    }
+                                    self.chats_dirty = true;
                                 }
                                 self.pump_avatars();
                             }
@@ -357,6 +358,9 @@ impl Worker {
                         }
                     }
                 }
+                _ = ui_flush.tick(), if self.chats_dirty => {
+                    self.flush_dirty_chats();
+                }
                 _ = tick.tick() => {
                     self.check_link_health().await;
                 }
@@ -371,6 +375,7 @@ impl Worker {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
         self.awaiting_initial_history = false;
+        self.chats_dirty = false;
         self.link_watch = LinkWatch::default();
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
@@ -782,10 +787,7 @@ impl Worker {
             saved: true,
         });
 
-        let chats = store.get_chat_list();
-        if !chats.is_empty() {
-            self.emit(BackendEvent::ChatsUpdated(chats));
-        }
+        self.chats_dirty = true;
         self.emit_open_chat_refresh();
     }
 
@@ -808,10 +810,7 @@ impl Worker {
             self.lid_dir
                 .learn_pair(store, &mut self.early_events, &lid, &new_pn);
         }
-        let chats = store.get_chat_list();
-        if !chats.is_empty() {
-            self.emit(BackendEvent::ChatsUpdated(chats));
-        }
+        self.chats_dirty = true;
         self.emit_open_chat_refresh();
     }
 
@@ -962,103 +961,121 @@ impl Worker {
         }
     }
 
+    fn flush_dirty_chats(&mut self) {
+        self.chats_dirty = false;
+        if let Some(ref store) = self.store {
+            self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+        }
+    }
+
     fn apply_history_chunk(&mut self, chunk: ParsedHistoryChunk) {
         let Some(ref store) = self.store else {
             return;
         };
-        let mut learned = 0usize;
-        for (lid, pn) in &chunk.lid_pairs {
-            if self
-                .lid_dir
-                .learn_pair(store, &mut self.early_events, lid, pn)
-                .is_some()
-            {
-                learned += 1;
-            }
-        }
-        let mut saved_pushnames = 0usize;
-        for (raw_jid, push_name) in &chunk.pushnames {
-            let canonical = self.lid_dir.canonical_str(raw_jid);
-            if store.upsert_push_name(&canonical, push_name).is_ok() {
-                saved_pushnames += 1;
-            }
-        }
-
+        let lid_dir = &mut self.lid_dir;
+        let early_events = &mut self.early_events;
         let open_canonical = self
             .open_chat
             .as_ref()
-            .map(|open| self.lid_dir.canonical_str(&open.jid));
+            .map(|open| lid_dir.canonical_str(&open.jid));
         let on_demand = is_on_demand_sync(chunk.sync_type);
-        let mut saved_messages = 0usize;
-        let mut open_chat_affected = false;
-        for conv in chunk.conversations {
-            let chat_jid = self.lid_dir.canonical_str(&conv.raw_jid);
-            let chat_known = store.chat_exists(&chat_jid);
-            let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
 
-            if !conv.name.is_empty() || conv.pinned || conv.archived || conv.muted || conv.last_msg_time_ms > 0 {
-                let _ = store.upsert_chat(
-                    &NewChat {
-                        jid: chat_jid.clone(),
-                        name: conv.name.clone(),
-                        muted: conv.muted,
-                        pinned: conv.pinned,
-                        last_message_time: conv.last_msg_time_ms,
-                        archived: conv.archived,
-                    },
-                    false,
-                );
-            }
-            if conv.archived {
-                let _ = store.set_chat_archived(&chat_jid, true);
-            }
-
-            let mut newest = 0i64;
-            for msg in conv.messages {
-                newest = newest.max(msg.timestamp_ms);
-                let sender_jid = self.lid_dir.canonical_str(&msg.raw_sender);
-                if let Some(ref biz_name) = msg.verified_biz_name {
-                    let _ = store.set_chat_name(&chat_jid, biz_name, false);
-                }
-                let early = self.early_events.take_receipt(&chat_jid, &msg.id);
-                let kind_str = msg.kind.as_str().to_string();
-                let new_msg = NewMessage {
-                    id: msg.id,
-                    chat_jid: chat_jid.clone(),
-                    sender_jid,
-                    is_from_me: msg.is_from_me,
-                    is_delivered: msg.is_delivered,
-                    is_read: msg.is_read,
-                    text_content: msg.text_content,
-                    message_type: kind_str.clone(),
-                    media_type: kind_str,
-                    timestamp: msg.timestamp_ms,
-                    push_name: msg.push_name,
-                    edited_at: None,
-                    raw_proto: msg.raw_proto,
-                };
-                if store.save_message(&new_msg, early).unwrap_or(false) {
-                    saved_messages += 1;
-                    if is_open_conv {
-                        open_chat_affected = true;
+        let Ok((learned, saved_pushnames, saved_messages, open_chat_affected)) =
+            store.in_transaction(|store| {
+                let mut learned = 0usize;
+                for (lid, pn) in &chunk.lid_pairs {
+                    if lid_dir.learn_pair(store, early_events, lid, pn).is_some() {
+                        learned += 1;
                     }
                 }
-            }
-
-            if !on_demand || !chat_known {
-                match conv.unread_count {
-                    Some(0) => {
-                        let through = conv.read_through_hint_ms.max(newest);
-                        let _ = store.mark_read_through(&chat_jid, through);
+                let mut saved_pushnames = 0usize;
+                for (raw_jid, push_name) in &chunk.pushnames {
+                    let canonical = lid_dir.canonical_str(raw_jid);
+                    if store.upsert_push_name(&canonical, push_name).is_ok() {
+                        saved_pushnames += 1;
                     }
-                    Some(unread) => {
-                        let local = store.history_unread(&chat_jid, i64::from(unread));
-                        let _ = store.set_chat_unread_max(&chat_jid, local);
-                    }
-                    None => {}
                 }
-            }
-        }
+
+                let mut saved_messages = 0usize;
+                let mut open_chat_affected = false;
+                for conv in chunk.conversations {
+                    let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
+                    let chat_known = store.chat_exists(&chat_jid);
+                    let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
+
+                    if !conv.name.is_empty()
+                        || conv.pinned
+                        || conv.archived
+                        || conv.muted
+                        || conv.last_msg_time_ms > 0
+                    {
+                        let _ = store.upsert_chat(
+                            &NewChat {
+                                jid: chat_jid.clone(),
+                                name: conv.name.clone(),
+                                muted: conv.muted,
+                                pinned: conv.pinned,
+                                last_message_time: conv.last_msg_time_ms,
+                                archived: conv.archived,
+                            },
+                            false,
+                        );
+                    }
+                    if conv.archived {
+                        let _ = store.set_chat_archived(&chat_jid, true);
+                    }
+
+                    let mut newest = 0i64;
+                    for msg in conv.messages {
+                        newest = newest.max(msg.timestamp_ms);
+                        let sender_jid = lid_dir.canonical_str(&msg.raw_sender);
+                        if let Some(ref biz_name) = msg.verified_biz_name {
+                            let _ = store.set_chat_name(&chat_jid, biz_name, false);
+                        }
+                        let early = early_events.take_receipt(&chat_jid, &msg.id);
+                        let kind_str = msg.kind.as_str().to_string();
+                        let new_msg = NewMessage {
+                            id: msg.id,
+                            chat_jid: chat_jid.clone(),
+                            sender_jid,
+                            is_from_me: msg.is_from_me,
+                            is_delivered: msg.is_delivered,
+                            is_read: msg.is_read,
+                            text_content: msg.text_content,
+                            message_type: kind_str.clone(),
+                            media_type: kind_str,
+                            timestamp: msg.timestamp_ms,
+                            push_name: msg.push_name,
+                            edited_at: None,
+                            raw_proto: msg.raw_proto,
+                        };
+                        if store.save_message(&new_msg, early).unwrap_or(false) {
+                            saved_messages += 1;
+                            if is_open_conv {
+                                open_chat_affected = true;
+                            }
+                        }
+                    }
+
+                    if !on_demand || !chat_known {
+                        match conv.unread_count {
+                            Some(0) => {
+                                let through = conv.read_through_hint_ms.max(newest);
+                                let _ = store.mark_read_through(&chat_jid, through);
+                            }
+                            Some(unread) => {
+                                let local = store.history_unread(&chat_jid, i64::from(unread));
+                                let _ = store.set_chat_unread_max(&chat_jid, local);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                (learned, saved_pushnames, saved_messages, open_chat_affected)
+            })
+        else {
+            return;
+        };
 
         tracing::info!(
             sync_type = chunk.sync_type,
@@ -1341,6 +1358,7 @@ impl Worker {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
         self.awaiting_initial_history = false;
+        self.chats_dirty = false;
         self.open_chat = None;
         self.avatars.clear();
         self.clear_qr_file();

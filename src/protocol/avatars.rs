@@ -127,7 +127,8 @@ pub fn avatar_uri(jid: &str) -> Option<String> {
     if metadata.len() == 0 {
         return None;
     }
-    Some(crate::components::assets::path_to_file_uri(&path))
+    let forward = path.to_string_lossy().replace('\\', "/");
+    Some(format!("file:///{forward}"))
 }
 
 pub fn avatar_is_fresh(jid: &str) -> bool {

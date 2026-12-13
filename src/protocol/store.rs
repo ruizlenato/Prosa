@@ -153,6 +153,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn in_transaction<T, F: FnOnce(&Store) -> T>(&self, f: F) -> Result<T, StoreError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = f(self);
+        if let Err(err) = self.conn.execute_batch("COMMIT") {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(StoreError::Sql(err));
+        }
+        Ok(res)
+    }
+
     #[allow(dead_code)]
     pub fn chat_count(&self) -> i64 {
         self.conn
