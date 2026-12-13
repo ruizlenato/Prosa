@@ -140,7 +140,7 @@ fn preview_view(preview: &str, prefix: Option<String>, scheme: ColorScheme) -> V
         .into()
 }
 
-fn preview_text(item: &ChatListItem, max_chars: usize) -> String {
+fn preview_text(item: &ChatListItem) -> String {
     let body = item.last_message.as_deref().unwrap_or("");
     if body.is_empty() {
         let media_type = item.last_media_type.as_str();
@@ -154,7 +154,7 @@ fn preview_text(item: &ChatListItem, max_chars: usize) -> String {
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
     let squeezed = flat.split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-    truncate(&squeezed, max_chars)
+    truncate(&squeezed, 160)
 }
 
 fn timestamp_unread(scheme: ColorScheme) -> Color {
@@ -201,18 +201,12 @@ pub(crate) fn avatar_placeholder(
 pub fn chat_row(
     item: ChatListItem,
     fallback_uri: &str,
-    name_max_chars: usize,
-    preview_max_chars: usize,
     is_selected: bool,
     scheme: ColorScheme,
     set_selected_chat: &Callback<String>,
 ) -> View {
-    let display_name = contact_display_title(
-        &item.jid,
-        &truncate(&item.display_name, name_max_chars),
-        item.contact_saved,
-    );
-    let preview = preview_text(&item, preview_max_chars);
+    let display_name = contact_display_title(&item.jid, &item.display_name, item.contact_saved);
+    let preview = preview_text(&item);
     let sender_prefix = if item.jid.ends_with("@g.us")
         && !item.last_is_from_me
         && !item.last_sender_name.is_empty()
@@ -237,6 +231,7 @@ pub fn chat_row(
         TextBlock::new()
             .text(&badge_text)
             .font_size(10.78)
+            .font_weight(FontWeight::SEMI_BOLD)
             .foreground(badge_text_color(scheme))
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
@@ -285,7 +280,7 @@ pub fn chat_row(
 
     let flags_strip = StackPanel::new()
         .orientation(Orientation::Horizontal)
-        .height(20.0)
+        .height(18.0)
         .min_width(14.0)
         .vertical_alignment(VerticalAlignment::Top)
         .grid_column(1)
@@ -352,7 +347,7 @@ pub fn chat_row(
     let preview_row = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .grid_row(1)
-        .height(20.0)
+        .height(18.0)
         .vertical_alignment(VerticalAlignment::Top)
         .margin(Thickness::new(0.0, -1.0, 0.0, 0.0))
         .children((preview_left, flags_strip));
@@ -370,7 +365,7 @@ pub fn chat_row(
         .content(avatar_placeholder(avatar_uri, 48.0, 24.0, scheme));
 
     let background = Border::new()
-        .margin(Thickness::new(15.0, 2.0, 10.0, 2.0))
+        .margin(Thickness::new(10.0, 2.0, 10.0, 2.0))
         .corner_radius(5.0);
     let background = if is_selected {
         background.background(selected_fill(scheme))

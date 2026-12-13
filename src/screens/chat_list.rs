@@ -39,6 +39,7 @@ pub fn chat_list_panel(
     let search_box = TextBox::new()
         .text(search_text)
         .placeholder_text("Search or start new chat")
+        .height(32.0)
         .on_text_changed({
             let set_search_text = set_search_text.clone();
             move |text: std::rc::Rc<str>| {
@@ -46,7 +47,7 @@ pub fn chat_list_panel(
             }
         })
         .grid_row(1)
-        .margin(Thickness::new(3.0, 6.0, 3.0, 10.0));
+        .margin(Thickness::new(8.0, 12.0, 8.0, 12.0));
 
     let list_content: View = if filtered_chats.is_empty() {
         let empty_message = if search_text.is_empty() {
@@ -72,9 +73,6 @@ pub fn chat_list_panel(
             )
             .into()
     } else {
-        let name_max_chars: usize = 28;
-        let preview_max_chars: usize = 42;
-
         let items: Vec<DataItem> = filtered_chats
             .into_iter()
             .map(|item| {
@@ -83,8 +81,6 @@ pub fn chat_list_panel(
                 let cell = chat_row::chat_row(
                     item,
                     fallback_uri,
-                    name_max_chars,
-                    preview_max_chars,
                     is_selected,
                     scheme,
                     set_selected_chat,
