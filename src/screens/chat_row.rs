@@ -97,7 +97,7 @@ fn preview_block(text: &str, bold: bool, scheme: ColorScheme) -> TextBlock {
         .text_trimming(TextTrimming::CharacterEllipsis)
         .max_lines(1)
         .grid_column(0)
-        .vertical_alignment(VerticalAlignment::Top)
+        .vertical_alignment(VerticalAlignment::Center)
 }
 
 fn preview_view(preview: &str, prefix: Option<String>, scheme: ColorScheme) -> View {
@@ -135,7 +135,7 @@ fn preview_view(preview: &str, prefix: Option<String>, scheme: ColorScheme) -> V
     Grid::new()
         .columns(columns)
         .grid_column(0)
-        .vertical_alignment(VerticalAlignment::Top)
+        .vertical_alignment(VerticalAlignment::Center)
         .keyed_children(blocks)
         .into()
 }
@@ -260,8 +260,10 @@ pub fn chat_row(
     };
 
     let muted_icon: View = if item.muted {
-        SymbolIcon::new()
-            .symbol(Symbol::Mute)
+        FontIcon::new()
+            .glyph("\u{E74F}")
+            .font_size(14.0)
+            .foreground(secondary_text(scheme))
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .into()
@@ -270,8 +272,10 @@ pub fn chat_row(
     };
 
     let pin_icon: View = if item.pinned {
-        SymbolIcon::new()
-            .symbol(Symbol::Pin)
+        FontIcon::new()
+            .glyph("\u{E718}")
+            .font_size(14.0)
+            .foreground(secondary_text(scheme))
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .into()
@@ -329,14 +333,15 @@ pub fn chat_row(
         };
         StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(2.0)
+            .spacing(4.0)
             .grid_column(0)
-            .vertical_alignment(VerticalAlignment::Top)
+            .vertical_alignment(VerticalAlignment::Center)
             .children((
                 image(tick_uri)
-                    .width(16.0)
-                    .height(16.0)
-                    .vertical_alignment(VerticalAlignment::Top),
+                    .width(14.0)
+                    .height(14.0)
+                    .margin(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                    .vertical_alignment(VerticalAlignment::Center),
                 preview_view(&preview, sender_prefix, scheme),
             ))
             .into()
@@ -347,6 +352,7 @@ pub fn chat_row(
     let preview_row = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .grid_row(1)
+        .height(20.0)
         .vertical_alignment(VerticalAlignment::Top)
         .margin(Thickness::new(0.0, -1.0, 0.0, 0.0))
         .children((preview_left, flags_strip));
