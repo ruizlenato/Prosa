@@ -6,10 +6,12 @@ use std::time::{Duration, Instant, SystemTime};
 use rusqlite::{Connection, OpenFlags};
 use tokio::sync::mpsc as tokio_mpsc;
 use whatsapp_rust::bot::{Bot, BotHandle};
+use whatsapp_rust::http::{HttpClient, UreqHttpClient};
 use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::types::events::{Event, EventHandler};
 use whatsapp_rust::{Client, Jid, wacore::store::DevicePropsOverride};
 
+use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::history::{
@@ -73,6 +75,11 @@ pub enum Command {
         through: i64,
         ok: bool,
     },
+    AvatarFetched {
+        session: u64,
+        jid: String,
+        outcome: AvatarOutcome,
+    },
     Logout,
     Shutdown,
 }
@@ -81,6 +88,7 @@ pub enum Command {
 pub enum BackendEvent {
     LinkStatusChanged(LinkStatus),
     ChatsUpdated(Vec<ChatListItem>),
+    ProfilePictureUpdated(Option<String>),
     MessagesLoaded {
         jid: String,
         generation: u64,
@@ -191,7 +199,9 @@ struct Worker {
     store: Option<Store>,
     bot_handle: Option<BotHandle>,
     client: Option<Arc<Client>>,
+    http_client: Arc<dyn HttpClient>,
     lid_dir: LidDirectory,
+    avatars: AvatarQueue,
     contacts_syncing: bool,
     session_gen: u64,
     qr_gen: u64,
@@ -218,7 +228,9 @@ impl Worker {
             store: None,
             bot_handle: None,
             client: None,
+            http_client: Arc::new(UreqHttpClient::new()),
             lid_dir: LidDirectory::default(),
+            avatars: AvatarQueue::default(),
             contacts_syncing: false,
             session_gen: 0,
             qr_gen: 0,
@@ -307,6 +319,28 @@ impl Worker {
                                 self.flush_read_sync();
                             }
                         }
+                        Command::AvatarFetched {
+                            session,
+                            jid,
+                            outcome,
+                        } => {
+                            if session == self.session_gen {
+                                self.avatars.finish(&jid, outcome);
+                                if matches!(outcome, AvatarOutcome::Saved | AvatarOutcome::Missing) {
+                                    if self.own_jid_str().as_deref() == Some(jid.as_str()) {
+                                        self.emit(BackendEvent::ProfilePictureUpdated(
+                                            avatars::avatar_uri(&jid),
+                                        ));
+                                    }
+                                    if let Some(ref store) = self.store {
+                                        self.emit(BackendEvent::ChatsUpdated(
+                                            store.get_chat_list(),
+                                        ));
+                                    }
+                                }
+                                self.pump_avatars();
+                            }
+                        }
                         Command::Logout => {
                             self.reset_session("Signed out.").await;
                         }
@@ -341,6 +375,7 @@ impl Worker {
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
         self.pending_read_sync.clear();
+        self.avatars.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
         let msg_path = messages_db_path();
@@ -450,17 +485,28 @@ impl Worker {
                 self.clear_qr_file();
                 self.maybe_sync_contacts();
                 self.flush_read_sync();
+                if let Some(own) = self.own_jid_str() {
+                    if let Some(uri) = avatars::avatar_uri(&own) {
+                        self.emit(BackendEvent::ProfilePictureUpdated(Some(uri)));
+                    }
+                    if !avatars::avatar_is_fresh(&own) {
+                        self.avatars.enqueue(&own);
+                    }
+                }
                 let chats = self
                     .store
                     .as_ref()
                     .map(Store::get_chat_list)
                     .unwrap_or_default();
+                let chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
                 if self.awaiting_initial_history || chats.is_empty() {
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Syncing));
                 } else {
                     self.emit(BackendEvent::ChatsUpdated(chats));
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
                 }
+                self.avatars.enqueue_stale(chat_jids);
+                self.pump_avatars();
             }
             Event::Disconnected(_) => {
                 self.connected = false;
@@ -582,6 +628,20 @@ impl Worker {
             }
             Event::ContactNumberChanged(changed) => {
                 self.handle_contact_number_changed(changed);
+            }
+            Event::PictureUpdate(update) => {
+                let chat_jid = self.resolve_jid_async(&update.jid, None).await;
+                avatars::remove_cached_avatar(&chat_jid);
+                if self.own_jid_str().as_deref() == Some(chat_jid.as_str()) {
+                    self.emit(BackendEvent::ProfilePictureUpdated(None));
+                }
+                if !update.removed {
+                    self.avatars.invalidate(&chat_jid);
+                    self.pump_avatars();
+                }
+                if let Some(ref store) = self.store {
+                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                }
             }
             Event::HistorySync(lazy_sync) => {
                 let lazy = (**lazy_sync).clone();
@@ -1009,6 +1069,7 @@ impl Worker {
         );
 
         let chats = store.get_chat_list();
+        let chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
         if self.awaiting_initial_history {
             if saved_messages > 0 || is_initial_messages_sync(chunk.sync_type) {
                 self.awaiting_initial_history = false;
@@ -1023,6 +1084,47 @@ impl Worker {
         }
         if open_chat_affected || learned > 0 || saved_pushnames > 0 {
             self.emit_open_chat_refresh();
+        }
+        if !chat_jids.is_empty() {
+            self.avatars.enqueue_stale(chat_jids);
+            self.pump_avatars();
+        }
+    }
+
+    fn own_jid_str(&self) -> Option<String> {
+        self.client
+            .as_ref()
+            .and_then(|c| c.pn())
+            .map(|j| j.to_non_ad().to_string())
+    }
+
+    fn pump_avatars(&mut self) {
+        if !self.connected {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        while let Some(jid) = self.avatars.pop_next(MAX_CONCURRENT_AVATARS) {
+            if avatars::avatar_is_fresh(&jid) {
+                self.avatars.finish(&jid, AvatarOutcome::Unchanged);
+                if self.own_jid_str().as_deref() == Some(jid.as_str()) {
+                    self.emit(BackendEvent::ProfilePictureUpdated(avatars::avatar_uri(&jid)));
+                }
+                continue;
+            }
+            let client = Arc::clone(&client);
+            let http = self.http_client.clone();
+            let session = self.session_gen;
+            let cmd_tx = self.cmd_tx.clone();
+            tokio::spawn(async move {
+                let outcome = avatars::fetch_avatar_to_cache(&client, &http, &jid).await;
+                let _ = cmd_tx.send(Command::AvatarFetched {
+                    session,
+                    jid,
+                    outcome,
+                });
+            });
         }
     }
 
@@ -1240,6 +1342,7 @@ impl Worker {
         self.connected = false;
         self.awaiting_initial_history = false;
         self.open_chat = None;
+        self.avatars.clear();
         self.clear_qr_file();
 
         if let Some(client) = self.client.take() {
@@ -1253,6 +1356,7 @@ impl Worker {
         }
 
         remove_session_files_with_retry().await;
+        avatars::clear_avatar_cache();
         let _ = keyring::delete_key();
         tracing::info!("Session and databases cleared");
 

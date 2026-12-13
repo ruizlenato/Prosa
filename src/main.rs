@@ -83,6 +83,7 @@ impl ProsaApp {
                     LinkStatus::Welcome => {
                         self.screen = AppScreen::Welcome;
                         self.qr_image_path = None;
+                        self.profile_picture_url = None;
                         self.chat_list.clear();
                         self.messages.clear();
                         self.selected_chat_jid = None;
@@ -113,11 +114,15 @@ impl ProsaApp {
                     LinkStatus::Failed(msg) => {
                         self.error = Some(msg);
                         self.qr_image_path = None;
+                        self.profile_picture_url = None;
                         self.screen = AppScreen::Welcome;
                     }
                 },
                 BackendEvent::ChatsUpdated(chats) => {
                     self.chat_list = chats;
+                }
+                BackendEvent::ProfilePictureUpdated(uri) => {
+                    self.profile_picture_url = uri;
                 }
                 BackendEvent::MessagesLoaded {
                     jid,

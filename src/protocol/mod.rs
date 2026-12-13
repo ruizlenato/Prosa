@@ -1,3 +1,4 @@
+pub mod avatars;
 pub mod contacts;
 pub mod early_events;
 pub mod history;

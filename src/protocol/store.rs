@@ -216,6 +216,7 @@ impl Store {
             let raw_display: String = row.get(1)?;
             let contact_saved: bool = row.get::<_, i64>(2)? != 0;
             let raw_sender_name: String = row.get(8)?;
+            let avatar_uri = super::avatars::avatar_uri(&jid);
             Ok(ChatListItem {
                 jid,
                 display_name: sanitize_display_name(&raw_display),
@@ -232,7 +233,7 @@ impl Store {
                 last_is_delivered: row.get::<_, i64>(12)? != 0,
                 last_is_read: row.get::<_, i64>(13)? != 0,
                 unread_count: row.get(14)?,
-                avatar_uri: None,
+                avatar_uri,
             })
         }) else {
             return Vec::new();
