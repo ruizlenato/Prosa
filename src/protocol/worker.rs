@@ -571,17 +571,7 @@ impl Worker {
                     if !subject.is_empty() {
                         if let Some(ref store) = self.store {
                             let chat_jid = normalize_bare_jid(&update.group_jid.to_non_ad().to_string());
-                            let _ = store.upsert_chat(
-                                &NewChat {
-                                    jid: chat_jid,
-                                    name: subject.clone(),
-                                    muted: false,
-                                    pinned: false,
-                                    last_message_time: 0,
-                                    archived: false,
-                                },
-                                true,
-                            );
+                            let _ = store.set_chat_name(&chat_jid, subject, true);
                             self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
                         }
                     }
@@ -968,17 +958,7 @@ impl Worker {
                 newest = newest.max(msg.timestamp_ms);
                 let sender_jid = self.lid_dir.canonical_str(&msg.raw_sender);
                 if let Some(ref biz_name) = msg.verified_biz_name {
-                    let _ = store.upsert_chat(
-                        &NewChat {
-                            jid: chat_jid.clone(),
-                            name: biz_name.clone(),
-                            muted: false,
-                            pinned: false,
-                            last_message_time: 0,
-                            archived: false,
-                        },
-                        false,
-                    );
+                    let _ = store.set_chat_name(&chat_jid, biz_name, false);
                 }
                 let early = self.early_events.take_receipt(&chat_jid, &msg.id);
                 let kind_str = msg.kind.as_str().to_string();

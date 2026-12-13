@@ -580,10 +580,10 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(jid) DO UPDATE SET
                      name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
-                     muted = excluded.muted,
-                     pinned = excluded.pinned,
+                     muted = MAX(chats.muted, excluded.muted),
+                     pinned = MAX(chats.pinned, excluded.pinned),
                      last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
-                     archived = excluded.archived",
+                     archived = MAX(chats.archived, excluded.archived)",
                 params![
                     chat.jid,
                     name,
@@ -600,9 +600,9 @@ impl Store {
                  ON CONFLICT(jid) DO UPDATE SET
                      name = CASE WHEN chats.name = '' THEN excluded.name ELSE chats.name END,
                      muted = MAX(chats.muted, excluded.muted),
-                     pinned = excluded.pinned,
+                     pinned = MAX(chats.pinned, excluded.pinned),
                      last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
-                     archived = excluded.archived",
+                     archived = MAX(chats.archived, excluded.archived)",
                 params![
                     chat.jid,
                     name,
@@ -613,6 +613,28 @@ impl Store {
                 ],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn set_chat_name(
+        &self,
+        chat_jid: &str,
+        name: &str,
+        overwrite: bool,
+    ) -> Result<(), StoreError> {
+        let clean = sanitize_display_name(name);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let sql = if overwrite {
+            "INSERT INTO chats (jid, name) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET name = excluded.name"
+        } else {
+            "INSERT INTO chats (jid, name) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET
+                 name = CASE WHEN chats.name = '' THEN excluded.name ELSE chats.name END"
+        };
+        self.conn.execute(sql, params![chat_jid, clean])?;
         Ok(())
     }
 
@@ -1133,5 +1155,62 @@ mod tests {
         let after_read = store.get_recent_messages(chat, 10);
         assert!(after_read[0].is_delivered);
         assert!(after_read[0].is_read);
+    }
+
+    #[test]
+    fn pinned_and_muted_flags_survive_subsequent_history_upserts_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.db");
+        let key = [0x66u8; 32];
+        let jid = "120363000000001@g.us";
+
+        {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .upsert_chat(
+                    &NewChat {
+                        jid: jid.to_string(),
+                        name: "Grupo Teste".to_string(),
+                        muted: true,
+                        pinned: true,
+                        last_message_time: 1000,
+                        archived: false,
+                    },
+                    false,
+                )
+                .unwrap();
+
+            store
+                .upsert_chat(
+                    &NewChat {
+                        jid: jid.to_string(),
+                        name: "Grupo Teste".to_string(),
+                        muted: false,
+                        pinned: false,
+                        last_message_time: 2000,
+                        archived: false,
+                    },
+                    false,
+                )
+                .unwrap();
+
+            store.set_chat_name(jid, "Grupo Renomeado", true).unwrap();
+
+            let list = store.get_chat_list();
+            assert_eq!(list.len(), 1);
+            assert!(list[0].pinned);
+            assert!(list[0].muted);
+            assert_eq!(list[0].display_name, "Grupo Renomeado");
+            store.close().unwrap();
+        }
+
+        let reopened = Store::open(&path, &key).unwrap();
+        let list = reopened.get_chat_list();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].pinned);
+        assert!(list[0].muted);
+
+        reopened.set_chat_pinned(jid, false).unwrap();
+        assert!(!reopened.get_chat_list()[0].pinned);
     }
 }
