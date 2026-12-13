@@ -285,6 +285,26 @@ impl Store {
             .unwrap_or(false)
     }
 
+    pub fn get_oldest_message_anchor(&self, chat_jid: &str) -> Option<(String, bool, i64)> {
+        self.conn
+            .query_row(
+                "SELECT id, is_from_me, timestamp FROM messages
+                 WHERE chat_jid = ?1
+                 ORDER BY timestamp ASC, id ASC
+                 LIMIT 1",
+                params![chat_jid],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let from_me: i64 = row.get(1)?;
+                    let ts: i64 = row.get(2)?;
+                    Ok((id, from_me != 0, ts))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     fn query_messages_desc(
         &self,
         chat_jid: &str,
@@ -1223,5 +1243,41 @@ mod tests {
 
         reopened.set_chat_pinned(jid, false).unwrap();
         assert!(!reopened.get_chat_list()[0].pinned);
+    }
+
+    #[test]
+    fn oldest_message_anchor_uses_timestamp_and_id_tiebreaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x77u8; 32]).unwrap();
+        let chat = "551177776666@s.whatsapp.net";
+        assert_eq!(store.get_oldest_message_anchor(chat), None);
+
+        for (id, from_me, ts) in [("m_b", false, 1000i64), ("m_a", true, 1000), ("m_c", false, 2000)] {
+            store
+                .save_message(
+                    &NewMessage {
+                        id: id.to_string(),
+                        chat_jid: chat.to_string(),
+                        sender_jid: chat.to_string(),
+                        is_from_me: from_me,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some(id.to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp: ts,
+                        push_name: String::new(),
+                        edited_at: None,
+                        raw_proto: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.get_oldest_message_anchor(chat),
+            Some(("m_a".to_string(), true, 1000))
+        );
     }
 }

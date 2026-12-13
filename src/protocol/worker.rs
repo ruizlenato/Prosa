@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -79,6 +79,11 @@ pub enum Command {
         session: u64,
         jid: String,
         outcome: AvatarOutcome,
+    },
+    OnDemandHistoryRequested {
+        session: u64,
+        jid: String,
+        ok: bool,
     },
     Logout,
     Shutdown,
@@ -210,6 +215,8 @@ struct Worker {
     early_events: EarlyEvents,
     read_sync: ReadSync,
     pending_read_sync: HashMap<String, i64>,
+    on_demand_in_flight: HashSet<String>,
+    on_demand_exhausted: HashSet<String>,
     connected: bool,
     awaiting_initial_history: bool,
     chats_dirty: bool,
@@ -240,6 +247,8 @@ impl Worker {
             early_events: EarlyEvents::default(),
             read_sync: ReadSync::default(),
             pending_read_sync: HashMap::new(),
+            on_demand_in_flight: HashSet::new(),
+            on_demand_exhausted: HashSet::new(),
             connected: false,
             awaiting_initial_history: false,
             chats_dirty: false,
@@ -342,6 +351,18 @@ impl Worker {
                                 self.pump_avatars();
                             }
                         }
+                        Command::OnDemandHistoryRequested { session, jid, ok } => {
+                            if session == self.session_gen && !ok {
+                                self.on_demand_in_flight.remove(&jid);
+                                if self
+                                    .open_chat
+                                    .as_ref()
+                                    .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == jid)
+                                {
+                                    self.emit_open_chat_refresh();
+                                }
+                            }
+                        }
                         Command::Logout => {
                             self.reset_session("Signed out.").await;
                         }
@@ -380,6 +401,8 @@ impl Worker {
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
         self.pending_read_sync.clear();
+        self.on_demand_in_flight.clear();
+        self.on_demand_exhausted.clear();
         self.avatars.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
@@ -980,7 +1003,14 @@ impl Worker {
             .map(|open| lid_dir.canonical_str(&open.jid));
         let on_demand = is_on_demand_sync(chunk.sync_type);
 
-        let Ok((learned, saved_pushnames, saved_messages, open_chat_affected)) =
+        let Ok((
+            learned,
+            saved_pushnames,
+            saved_messages,
+            mut open_chat_affected,
+            open_conv_saved,
+            on_demand_outcomes,
+        )) =
             store.in_transaction(|store| {
                 let mut learned = 0usize;
                 for (lid, pn) in &chunk.lid_pairs {
@@ -998,6 +1028,8 @@ impl Worker {
 
                 let mut saved_messages = 0usize;
                 let mut open_chat_affected = false;
+                let mut open_conv_saved: i64 = 0;
+                let mut on_demand_outcomes: Vec<(String, usize)> = Vec::new();
                 for conv in chunk.conversations {
                     let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
                     let chat_known = store.chat_exists(&chat_jid);
@@ -1026,6 +1058,7 @@ impl Worker {
                     }
 
                     let mut newest = 0i64;
+                    let mut conv_saved = 0usize;
                     for msg in conv.messages {
                         newest = newest.max(msg.timestamp_ms);
                         let sender_jid = lid_dir.canonical_str(&msg.raw_sender);
@@ -1051,9 +1084,17 @@ impl Worker {
                         };
                         if store.save_message(&new_msg, early).unwrap_or(false) {
                             saved_messages += 1;
+                            conv_saved += 1;
                             if is_open_conv {
                                 open_chat_affected = true;
                             }
+                        }
+                    }
+
+                    if on_demand {
+                        on_demand_outcomes.push((chat_jid.clone(), conv_saved));
+                        if is_open_conv && conv_saved > 0 {
+                            open_conv_saved = open_conv_saved.saturating_add(conv_saved as i64);
                         }
                     }
 
@@ -1071,7 +1112,14 @@ impl Worker {
                         }
                     }
                 }
-                (learned, saved_pushnames, saved_messages, open_chat_affected)
+                (
+                    learned,
+                    saved_pushnames,
+                    saved_messages,
+                    open_chat_affected,
+                    open_conv_saved,
+                    on_demand_outcomes,
+                )
             })
         else {
             return;
@@ -1098,6 +1146,26 @@ impl Worker {
         } else if !chats.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
             self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
+        }
+
+        if on_demand {
+            if open_conv_saved > 0
+                && let Some(ref mut open) = self.open_chat
+            {
+                open.loaded_limit = open.loaded_limit.saturating_add(open_conv_saved);
+            }
+            if on_demand_outcomes.is_empty() {
+                self.on_demand_in_flight.clear();
+                open_chat_affected = true;
+            } else {
+                for (chat_jid, conv_saved) in on_demand_outcomes {
+                    self.on_demand_in_flight.remove(&chat_jid);
+                    if conv_saved == 0 {
+                        self.on_demand_exhausted.insert(chat_jid);
+                    }
+                    open_chat_affected = true;
+                }
+            }
         }
         if open_chat_affected || learned > 0 || saved_pushnames > 0 {
             self.emit_open_chat_refresh();
@@ -1145,6 +1213,15 @@ impl Worker {
         }
     }
 
+    fn compute_older_available(&self, store: &Store, jid: &str, messages: &[MessageItem]) -> bool {
+        let local_older = messages
+            .first()
+            .is_some_and(|oldest| store.has_messages_before(jid, oldest.timestamp, &oldest.id));
+        let can_fetch_remote =
+            self.connected && !messages.is_empty() && !self.on_demand_exhausted.contains(jid);
+        local_older || can_fetch_remote
+    }
+
     fn handle_open_chat(&mut self, jid: String, generation: u64) {
         self.open_chat = Some(OpenChatState {
             jid: jid.clone(),
@@ -1155,9 +1232,7 @@ impl Worker {
             return;
         };
         let messages = store.get_recent_messages(&jid, INITIAL_MESSAGE_PAGE);
-        let older_available = messages
-            .first()
-            .is_some_and(|oldest| store.has_messages_before(&jid, oldest.timestamp, &oldest.id));
+        let older_available = self.compute_older_available(store, &jid, &messages);
         self.emit(BackendEvent::MessagesLoaded {
             jid: jid.clone(),
             generation,
@@ -1196,9 +1271,7 @@ impl Worker {
             });
         }
         let messages = store.get_recent_messages(&canonical, loaded_limit);
-        let older_available = messages.first().is_some_and(|oldest| {
-            store.has_messages_before(&canonical, oldest.timestamp, &oldest.id)
-        });
+        let older_available = self.compute_older_available(store, &canonical, &messages);
         self.emit(BackendEvent::MessagesUpdated {
             jid: canonical,
             generation,
@@ -1298,9 +1371,40 @@ impl Worker {
             return;
         };
         let messages = store.get_messages_before(&jid, before_ts, &before_id, OLDER_MESSAGE_PAGE);
-        let older_available = messages
-            .first()
-            .is_some_and(|oldest| store.has_messages_before(&jid, oldest.timestamp, &oldest.id));
+        if messages.is_empty() {
+            if self.connected
+                && !self.on_demand_in_flight.contains(&jid)
+                && !self.on_demand_exhausted.contains(&jid)
+                && let Some((oldest_id, oldest_from_me, oldest_ts_ms)) =
+                    store.get_oldest_message_anchor(&jid)
+                && let Ok(parsed_jid) = jid.parse::<Jid>()
+                && let Some(client) = self.client.clone()
+            {
+                self.on_demand_in_flight.insert(jid.clone());
+                let session = self.session_gen;
+                let cmd_tx = self.cmd_tx.clone();
+                let chat = jid.clone();
+                tokio::spawn(async move {
+                    let ok = client
+                        .fetch_message_history(
+                            &parsed_jid,
+                            &oldest_id,
+                            oldest_from_me,
+                            oldest_ts_ms,
+                            50,
+                        )
+                        .await
+                        .is_ok();
+                    let _ = cmd_tx.send(Command::OnDemandHistoryRequested {
+                        session,
+                        jid: chat,
+                        ok,
+                    });
+                });
+            }
+            return;
+        }
+        let older_available = self.compute_older_available(store, &jid, &messages);
         if let Some(ref mut open) = self.open_chat
             && open.jid == jid
             && open.generation == generation
@@ -1360,6 +1464,8 @@ impl Worker {
         self.awaiting_initial_history = false;
         self.chats_dirty = false;
         self.open_chat = None;
+        self.on_demand_in_flight.clear();
+        self.on_demand_exhausted.clear();
         self.avatars.clear();
         self.clear_qr_file();
 
