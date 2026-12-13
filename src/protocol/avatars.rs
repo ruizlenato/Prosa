@@ -12,7 +12,7 @@ use whatsapp_rust::{
 const AVATAR_FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const AVATAR_MAX_ATTEMPTS: u32 = 3;
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
-pub const MAX_CONCURRENT_AVATARS: usize = 2;
+pub const MAX_CONCURRENT_AVATARS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarOutcome {
