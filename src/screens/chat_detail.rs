@@ -1,8 +1,9 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
-use crate::protocol::models::{MessageItem, MessageKind};
-use crate::screens::chat_row::avatar_placeholder;
+use crate::protocol::models::{MessageItem, MessageKind, TypingKind, TypingParticipant};
+use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
 use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, layer_fill, secondary_text, sender_color};
 use std::process::Command;
+use std::time::Duration;
 use windows_reactor::*;
 
 pub(crate) fn media_label(media_type: &str) -> &'static str {
@@ -259,12 +260,147 @@ fn reaction_pill_colors(scheme: ColorScheme) -> (Color, Color) {
     }
 }
 
+fn dot_bounce_state(phase: u8, dot_index: u8) -> (f64, f64) {
+    let step = (phase + 12 - dot_index * 2) % 12;
+    match step {
+        0 => (0.0, 0.45),
+        1 => (2.0, 0.72),
+        2 => (5.0, 1.0),
+        3 => (3.0, 0.85),
+        4 => (1.0, 0.60),
+        _ => (0.0, 0.45),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct TypingBubbleProps {
+    is_group: bool,
+    participants: Vec<TypingParticipant>,
+    scheme: ColorScheme,
+}
+
+#[derive(Clone)]
+enum TypingBubbleMessage {
+    Tick,
+}
+
+struct TypingBubble {
+    phase: u8,
+    _timer: Option<ComponentTimer>,
+}
+
+impl Component for TypingBubble {
+    type Input = TypingBubbleProps;
+    type Message = TypingBubbleMessage;
+
+    fn create(_input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let timer = context.set_timeout(Duration::from_millis(90), TypingBubbleMessage::Tick);
+        Self {
+            phase: 0,
+            _timer: Some(timer),
+        }
+    }
+
+    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
+        match message {
+            TypingBubbleMessage::Tick => {
+                self.phase = (self.phase + 1) % 12;
+                self._timer = Some(
+                    context.set_timeout(Duration::from_millis(90), TypingBubbleMessage::Tick),
+                );
+            }
+        }
+    }
+
+    fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
+        let scheme = input.scheme;
+        let is_recording = input
+            .participants
+            .iter()
+            .any(|p| p.kind == TypingKind::RecordingAudio);
+        let dot_color = bubble_meta_color(scheme);
+
+        let mut dots_items: Vec<KeyedView> = Vec::with_capacity(4);
+        if is_recording {
+            let pulse = match self.phase % 6 {
+                0 | 5 => 0.65,
+                1 | 4 => 0.82,
+                _ => 1.0,
+            };
+            let mic = FontIcon::new()
+                .glyph("\u{E720}")
+                .font_size(14.0)
+                .foreground(typing_status_color(scheme))
+                .opacity(pulse)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness::new(0.0, 0.0, 2.0, 0.0));
+            dots_items.push(KeyedView::new("mic", mic));
+        }
+
+        for dot_index in 0..3u8 {
+            let (lift, opacity) = dot_bounce_state(self.phase, dot_index);
+            let dot = Border::new()
+                .width(7.0)
+                .height(7.0)
+                .corner_radius(3.5)
+                .background(dot_color)
+                .opacity(opacity)
+                .margin(Thickness::new(0.0, 6.0 - lift, 0.0, lift));
+            dots_items.push(KeyedView::new(format!("dot-{dot_index}"), dot));
+        }
+
+        let bubble: View = Border::new()
+            .background(bubble_fill(false, scheme))
+            .border_brush(bubble_border_color(false, scheme))
+            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+            .corner_radius(8.0)
+            .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .height(18.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .keyed_children(dots_items),
+            )
+            .into();
+
+        if input.is_group {
+            let default_avatar = crate::components::assets::default_avatar_uri();
+            let avatar_uri = input
+                .participants
+                .first()
+                .and_then(|p| p.avatar_uri.as_deref())
+                .unwrap_or(default_avatar);
+            let avatar_slot = Border::new()
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                .content(avatar_placeholder(avatar_uri, 32.0, 16.0, scheme));
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                .children((avatar_slot, bubble))
+                .into()
+        } else {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                .children((bubble,))
+                .into()
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MessageListProps {
     chat_jid: String,
     messages: Vec<MessageItem>,
     open_generation: u64,
     has_older: bool,
+    typing: Vec<TypingParticipant>,
     on_load_older: Callback<String>,
     scheme: ColorScheme,
 }
@@ -275,6 +411,7 @@ impl PartialEq for MessageListProps {
             && self.messages == other.messages
             && self.open_generation == other.open_generation
             && self.has_older == other.has_older
+            && self.typing == other.typing
             && self.scheme == other.scheme
     }
 }
@@ -425,7 +562,7 @@ impl Component for MessageList {
         let has_older = input.has_older;
         let chat_jid = input.chat_jid.as_str();
         let scheme = input.scheme;
-        if messages.is_empty() {
+        if messages.is_empty() && input.typing.is_empty() {
             Border::new()
                 .background(ThemeBrush::SolidBackground)
                 .grid_row(1)
@@ -815,6 +952,17 @@ impl Component for MessageList {
                 bubbles.push(KeyedView::new(msg.id.clone(), row_content));
             }
 
+            if !input.typing.is_empty() {
+                bubbles.push(KeyedView::new(
+                    "typing-indicator",
+                    View::component::<TypingBubble>(TypingBubbleProps {
+                        is_group,
+                        participants: input.typing.clone(),
+                        scheme,
+                    }),
+                ));
+            }
+
             Border::new()
                 .background(ThemeBrush::SolidBackground)
                 .grid_row(1)
@@ -864,6 +1012,7 @@ pub fn chat_detail(
     messages: &[MessageItem],
     messages_open_generation: u64,
     has_older: bool,
+    typing: &[TypingParticipant],
     on_load_older: &Callback<String>,
     chat_jid: &str,
     contact_saved: bool,
@@ -872,6 +1021,38 @@ pub fn chat_detail(
     if let Some(name) = selected_chat_name {
         let fallback = crate::components::assets::default_avatar_uri();
         let pic_uri = selected_chat_avatar.as_deref().unwrap_or(fallback);
+        let title_text = contact_display_title(chat_jid, name, contact_saved);
+        let header_title: View = if let Some(status) = typing_preview_text(chat_jid, typing) {
+            StackPanel::new()
+                .spacing(1.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    TextBlock::new()
+                        .text(&title_text)
+                        .font_size(16.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .foreground(ThemeBrush::PrimaryText)
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .max_lines(1),
+                    TextBlock::new()
+                        .text(&status)
+                        .font_size(12.0)
+                        .foreground(typing_status_color(scheme))
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .max_lines(1),
+                ))
+                .into()
+        } else {
+            TextBlock::new()
+                .text(&title_text)
+                .font_size(16.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(ThemeBrush::PrimaryText)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
+        };
 
         let header = Border::new()
             .height(63.0)
@@ -889,12 +1070,7 @@ pub fn chat_detail(
                         Border::new()
                             .vertical_alignment(VerticalAlignment::Center)
                             .content(avatar_placeholder(&pic_uri, 41.0, 20.5, scheme)),
-                        TextBlock::new()
-                            .text(contact_display_title(chat_jid, name, contact_saved))
-                            .font_size(16.0)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .foreground(ThemeBrush::PrimaryText)
-                            .vertical_alignment(VerticalAlignment::Center),
+                        header_title,
                     )),
             );
 
@@ -903,6 +1079,7 @@ pub fn chat_detail(
             messages: messages.to_vec(),
             open_generation: messages_open_generation,
             has_older,
+            typing: typing.to_vec(),
             on_load_older: on_load_older.clone(),
             scheme,
         });
@@ -1121,5 +1298,14 @@ mod tests {
         let group_in = compute_bubble_max_width(700.0, true);
         assert!(group_in < dm);
         assert!((group_in - (612.0 * 0.72)).abs() < 0.01);
+    }
+
+    #[test]
+    fn dot_bounce_wave_staggers_peaks_across_dots() {
+        assert!((dot_bounce_state(2, 0).0 - 5.0).abs() < 0.01);
+        assert!((dot_bounce_state(4, 1).0 - 5.0).abs() < 0.01);
+        assert!((dot_bounce_state(6, 2).0 - 5.0).abs() < 0.01);
+        assert!((dot_bounce_state(2, 0).1 - 1.0).abs() < 0.01);
+        assert!((dot_bounce_state(11, 0).0 - 0.0).abs() < 0.01);
     }
 }

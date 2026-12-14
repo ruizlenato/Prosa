@@ -1,5 +1,6 @@
 use crate::components::assets::default_avatar_uri;
-use crate::protocol::models::{ChatListItem, MessageItem};
+use crate::protocol::models::{ChatListItem, MessageItem, TypingParticipant};
+use std::collections::HashMap;
 use crate::screens::chat_detail;
 use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
@@ -16,6 +17,7 @@ const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
 pub struct HomeProps {
     pub chat_list: Vec<ChatListItem>,
     pub channel_list: Vec<ChatListItem>,
+    pub typing_by_chat: HashMap<String, Vec<TypingParticipant>>,
     pub profile_picture_url: Option<String>,
     pub render_gen: u64,
     pub messages: Vec<MessageItem>,
@@ -33,6 +35,7 @@ impl PartialEq for HomeProps {
     fn eq(&self, other: &Self) -> bool {
         self.chat_list == other.chat_list
             && self.channel_list == other.channel_list
+            && self.typing_by_chat == other.typing_by_chat
             && self.profile_picture_url == other.profile_picture_url
             && self.render_gen == other.render_gen
             && self.messages == other.messages
@@ -214,6 +217,7 @@ impl Component for HomeScreen {
             let channel_list_panel = chat_list::chat_list_panel(
                 "Canais",
                 &input.channel_list,
+                &input.typing_by_chat,
                 &self.search_text,
                 &set_search_text,
                 &self.selected_chat,
@@ -221,12 +225,20 @@ impl Component for HomeScreen {
                 scheme,
             );
 
+            let selected_typing = self
+                .selected_chat
+                .as_ref()
+                .and_then(|jid| input.typing_by_chat.get(jid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
             let channel_detail = chat_detail::chat_detail(
                 selected_chat_name.as_deref(),
                 selected_chat_avatar.as_deref(),
                 &input.messages,
                 input.messages_open_generation,
                 input.has_older,
+                selected_typing,
                 &input.on_load_older,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
@@ -271,6 +283,7 @@ impl Component for HomeScreen {
             let chat_list_panel = chat_list::chat_list_panel(
                 "Chats",
                 &input.chat_list,
+                &input.typing_by_chat,
                 &self.search_text,
                 &set_search_text,
                 &self.selected_chat,
@@ -278,12 +291,20 @@ impl Component for HomeScreen {
                 scheme,
             );
 
+            let selected_typing = self
+                .selected_chat
+                .as_ref()
+                .and_then(|jid| input.typing_by_chat.get(jid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
             let chat_detail = chat_detail::chat_detail(
                 selected_chat_name.as_deref(),
                 selected_chat_avatar.as_deref(),
                 &input.messages,
                 input.messages_open_generation,
                 input.has_older,
+                selected_typing,
                 &input.on_load_older,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,

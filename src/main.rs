@@ -7,10 +7,11 @@ mod safety;
 mod screens;
 mod single_instance;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use protocol::models::{ChatListItem, MessageItem};
+use protocol::models::{ChatListItem, MessageItem, TypingParticipant};
 use protocol::{BackendEvent, BackendHandle, Command, LinkStatus};
 use windows_reactor::*;
 
@@ -56,6 +57,7 @@ struct ProsaApp {
     sync_completed_count: i32,
     chat_list: Vec<ChatListItem>,
     channel_list: Vec<ChatListItem>,
+    typing_by_chat: HashMap<String, Vec<TypingParticipant>>,
     profile_picture_url: Option<String>,
     messages: Vec<MessageItem>,
     selected_chat_jid: Option<String>,
@@ -87,6 +89,7 @@ impl ProsaApp {
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
                         self.chat_list.clear();
+                        self.typing_by_chat.clear();
                         self.messages.clear();
                         self.selected_chat_jid = None;
                     }
@@ -117,6 +120,7 @@ impl ProsaApp {
                         self.error = Some(msg);
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
+                        self.typing_by_chat.clear();
                         self.screen = AppScreen::Welcome;
                     }
                 },
@@ -184,6 +188,9 @@ impl ProsaApp {
                     self.sync_total = total;
                     self.sync_completed_count = completed;
                 }
+                BackendEvent::ChatPresenceChanged(typing) => {
+                    self.typing_by_chat = typing;
+                }
                 BackendEvent::LeftPanelRatioLoaded(ratio) => {
                     self.left_panel_ratio = ratio;
                 }
@@ -219,6 +226,7 @@ impl Component for ProsaApp {
             sync_completed_count: 0,
             chat_list: Vec::new(),
             channel_list: Vec::new(),
+            typing_by_chat: HashMap::new(),
             profile_picture_url: None,
             messages: Vec::new(),
             selected_chat_jid: None,
@@ -340,6 +348,7 @@ impl Component for ProsaApp {
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: self.chat_list.clone(),
                     channel_list: self.channel_list.clone(),
+                    typing_by_chat: self.typing_by_chat.clone(),
                     profile_picture_url: self.profile_picture_url.clone(),
                     render_gen: self.render_gen,
                     messages: self.messages.clone(),

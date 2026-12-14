@@ -136,3 +136,18 @@ pub struct MessageItem {
     pub is_deleted: bool,
     pub reactions: Vec<(String, usize)>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypingKind {
+    Typing,
+    RecordingAudio,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypingParticipant {
+    pub sender_jid: String,
+    pub display_name: String,
+    pub saved: bool,
+    pub avatar_uri: Option<String>,
+    pub kind: TypingKind,
+}

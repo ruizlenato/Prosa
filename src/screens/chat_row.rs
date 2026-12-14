@@ -1,5 +1,5 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
-use crate::protocol::models::ChatListItem;
+use crate::protocol::models::{ChatListItem, TypingKind, TypingParticipant};
 use crate::screens::chat_detail::media_label;
 use crate::screens::{contact_display_title, image, jid_phone, secondary_text, subtle_fill};
 use windows_reactor::*;
@@ -198,6 +198,47 @@ pub(crate) fn avatar_placeholder(
         .into()
 }
 
+pub(crate) fn typing_status_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
+        ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
+    }
+}
+
+pub(crate) fn typing_preview_text(chat_jid: &str, participants: &[TypingParticipant]) -> Option<String> {
+    let first = participants.first()?;
+    let verb = if participants
+        .iter()
+        .any(|p| p.kind == TypingKind::RecordingAudio)
+    {
+        "recording audio..."
+    } else {
+        "typing..."
+    };
+    if !chat_jid.ends_with("@g.us") {
+        return Some(verb.to_string());
+    }
+    let label = if !first.display_name.is_empty() {
+        if first.saved {
+            first.display_name.clone()
+        } else {
+            format!("~ {}", first.display_name)
+        }
+    } else {
+        let phone = jid_phone(&first.sender_jid);
+        if phone.is_empty() {
+            "Someone".to_string()
+        } else {
+            phone
+        }
+    };
+    if participants.len() == 1 {
+        Some(format!("{label} is {verb}"))
+    } else {
+        Some(format!("{label} and {} others are {verb}", participants.len() - 1))
+    }
+}
+
 fn group_sender_prefix(item: &ChatListItem) -> Option<String> {
     if !item.jid.ends_with("@g.us") || item.last_is_from_me {
         return None;
@@ -219,12 +260,14 @@ fn group_sender_prefix(item: &ChatListItem) -> Option<String> {
 
 pub fn chat_row(
     item: ChatListItem,
+    typing: &[TypingParticipant],
     fallback_uri: &str,
     is_selected: bool,
     scheme: ColorScheme,
     set_selected_chat: &Callback<String>,
 ) -> View {
     let display_name = contact_display_title(&item.jid, &item.display_name, item.contact_saved);
+    let typing_text = typing_preview_text(&item.jid, typing);
     let preview = preview_text(&item);
     let sender_prefix = group_sender_prefix(&item);
     let timestamp = format_timestamp(item.last_message_timestamp);
@@ -326,7 +369,18 @@ pub fn chat_row(
                 .vertical_alignment(VerticalAlignment::Center),
         ));
 
-    let preview_left: View = if item.last_is_from_me {
+    let preview_left: View = if let Some(ref status) = typing_text {
+        TextBlock::new()
+            .text(status)
+            .font_size(13.0)
+            .foreground(typing_status_color(scheme))
+            .text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .max_lines(1)
+            .grid_column(0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+    } else if item.last_is_from_me {
         let tick_uri = if item.last_is_read {
             read_tick_uri()
         } else if item.last_is_delivered {
@@ -464,5 +518,72 @@ mod tests {
         dm.last_sender_name = "Ana".to_string();
         dm.last_sender_jid = "5511999887766@s.whatsapp.net".to_string();
         assert_eq!(group_sender_prefix(&dm), None);
+    }
+
+    #[test]
+    fn typing_preview_text_formats_dm_and_group_states_without_lid() {
+        let saved = TypingParticipant {
+            sender_jid: "5511999887766@s.whatsapp.net".to_string(),
+            display_name: "Ana".to_string(),
+            saved: true,
+            avatar_uri: None,
+            kind: TypingKind::Typing,
+        };
+        assert_eq!(typing_preview_text("5511999887766@s.whatsapp.net", &[]), None);
+        assert_eq!(
+            typing_preview_text("5511999887766@s.whatsapp.net", std::slice::from_ref(&saved)).as_deref(),
+            Some("typing...")
+        );
+
+        let recording = TypingParticipant {
+            kind: TypingKind::RecordingAudio,
+            ..saved.clone()
+        };
+        assert_eq!(
+            typing_preview_text("5511999887766@s.whatsapp.net", std::slice::from_ref(&recording)).as_deref(),
+            Some("recording audio...")
+        );
+
+        let group = "120363000000000001@g.us";
+        assert_eq!(
+            typing_preview_text(group, std::slice::from_ref(&saved)).as_deref(),
+            Some("Ana is typing...")
+        );
+
+        let unsaved = TypingParticipant {
+            saved: false,
+            ..saved.clone()
+        };
+        assert_eq!(
+            typing_preview_text(group, std::slice::from_ref(&unsaved)).as_deref(),
+            Some("~ Ana is typing...")
+        );
+
+        let nameless_pn = TypingParticipant {
+            display_name: String::new(),
+            saved: false,
+            ..saved.clone()
+        };
+        assert_eq!(
+            typing_preview_text(group, std::slice::from_ref(&nameless_pn)).as_deref(),
+            Some("+55 11 99988-7766 is typing...")
+        );
+
+        let nameless_lid = TypingParticipant {
+            sender_jid: "123456789012345@lid".to_string(),
+            display_name: String::new(),
+            saved: false,
+            avatar_uri: None,
+            kind: TypingKind::Typing,
+        };
+        assert_eq!(
+            typing_preview_text(group, std::slice::from_ref(&nameless_lid)).as_deref(),
+            Some("Someone is typing...")
+        );
+
+        assert_eq!(
+            typing_preview_text(group, &[saved, recording]).as_deref(),
+            Some("Ana and 1 others are recording audio...")
+        );
     }
 }

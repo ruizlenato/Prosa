@@ -1,13 +1,15 @@
 use crate::components::assets::default_avatar_uri;
-use crate::protocol::models::ChatListItem;
+use crate::protocol::models::{ChatListItem, TypingParticipant};
 use crate::screens::chat_row;
 use crate::screens::secondary_text;
 use crate::screens::chat_list_background;
+use std::collections::HashMap;
 use windows_reactor::*;
 
 pub fn chat_list_panel(
     title: &str,
     chats: &[ChatListItem],
+    typing_by_chat: &HashMap<String, Vec<TypingParticipant>>,
     search_text: &str,
     set_search_text: &Callback<String>,
     selected_chat: &Option<String>,
@@ -78,8 +80,10 @@ pub fn chat_list_panel(
             .map(|item| {
                 let is_selected = selected_chat.as_ref() == Some(&item.jid);
                 let jid = item.jid.clone();
+                let typing = typing_by_chat.get(&jid).map(Vec::as_slice).unwrap_or(&[]);
                 let cell = chat_row::chat_row(
                     item,
+                    typing,
                     fallback_uri,
                     is_selected,
                     scheme,

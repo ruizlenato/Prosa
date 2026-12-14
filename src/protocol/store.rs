@@ -611,6 +611,55 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
+    pub fn resolve_contact_display(&self, jid: &str) -> (String, bool) {
+        let row: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT
+                    COALESCE(
+                        NULLIF(first_name, ''),
+                        NULLIF(full_name, ''),
+                        NULLIF(push_name, ''),
+                        ''
+                    ),
+                    COALESCE(saved, 0)
+                 FROM contacts
+                 WHERE jid = ?1",
+                params![jid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        let (name, saved) = row.unwrap_or_default();
+        let clean = sanitize_display_name(&name);
+        if !clean.is_empty() {
+            return (clean, saved);
+        }
+
+        let fallback: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT push_name FROM messages
+                 WHERE sender_jid = ?1 AND push_name != ''
+                 ORDER BY timestamp DESC
+                 LIMIT 1",
+                params![jid],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        (
+            fallback
+                .as_deref()
+                .map(sanitize_display_name)
+                .unwrap_or_default(),
+            saved,
+        )
+    }
+
     pub fn upsert_lid_mapping(&self, lid: &str, pn: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO lid_mappings (lid, pn) VALUES (?1, ?2)

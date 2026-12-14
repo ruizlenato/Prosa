@@ -20,7 +20,9 @@ use super::history::{
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
-use super::models::{ChatListItem, MessageItem, NewChat, NewContact, NewMessage};
+use super::models::{
+    ChatListItem, MessageItem, NewChat, NewContact, NewMessage, TypingKind, TypingParticipant,
+};
 use super::read_sync::ReadSync;
 use super::store::Store;
 use crate::diagnostics::protocol_summary;
@@ -28,6 +30,23 @@ use crate::diagnostics::protocol_summary;
 const INITIAL_MESSAGE_PAGE: i64 = 14;
 const OLDER_MESSAGE_PAGE: i64 = 40;
 const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
+const TYPING_TTL: Duration = Duration::from_secs(25);
+
+fn prune_typing_map(
+    states: &mut HashMap<String, HashMap<String, (TypingKind, Instant)>>,
+    now: Instant,
+) -> bool {
+    let mut removed = false;
+    states.retain(|_, senders| {
+        let before = senders.len();
+        senders.retain(|_, (_, updated_at)| now.saturating_duration_since(*updated_at) < TYPING_TTL);
+        if senders.len() != before {
+            removed = true;
+        }
+        !senders.is_empty()
+    });
+    removed
+}
 
 fn parse_panel_ratio(raw: &str) -> Option<f64> {
     let parsed = raw.trim().parse::<f64>().ok()?;
@@ -131,6 +150,7 @@ pub enum BackendEvent {
         total: i32,
         completed: i32,
     },
+    ChatPresenceChanged(HashMap<String, Vec<TypingParticipant>>),
     LeftPanelRatioLoaded(f64),
     Error(String),
 }
@@ -227,6 +247,7 @@ struct Worker {
     early_events: EarlyEvents,
     read_sync: ReadSync,
     pending_read_sync: HashMap<String, i64>,
+    typing_states: HashMap<String, HashMap<String, (TypingKind, Instant)>>,
     on_demand_in_flight: HashSet<String>,
     on_demand_exhausted: HashSet<String>,
     connected: bool,
@@ -260,6 +281,7 @@ impl Worker {
             early_events: EarlyEvents::default(),
             read_sync: ReadSync::default(),
             pending_read_sync: HashMap::new(),
+            typing_states: HashMap::new(),
             on_demand_in_flight: HashSet::new(),
             on_demand_exhausted: HashSet::new(),
             connected: false,
@@ -292,6 +314,8 @@ impl Worker {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ui_flush = tokio::time::interval(Duration::from_millis(150));
         ui_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut typing_tick = tokio::time::interval(Duration::from_secs(2));
+        typing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -410,6 +434,11 @@ impl Worker {
                 }
                 _ = ui_flush.tick(), if self.chats_dirty || self.open_chat_dirty => {
                     self.flush_dirty_ui();
+                }
+                _ = typing_tick.tick(), if !self.typing_states.is_empty() => {
+                    if prune_typing_map(&mut self.typing_states, Instant::now()) {
+                        self.emit(BackendEvent::ChatPresenceChanged(self.build_typing_snapshot()));
+                    }
                 }
                 _ = tick.tick() => {
                     self.check_link_health().await;
@@ -575,6 +604,10 @@ impl Worker {
             }
             Event::Disconnected(_) => {
                 self.connected = false;
+                if !self.typing_states.is_empty() {
+                    self.typing_states.clear();
+                    self.emit(BackendEvent::ChatPresenceChanged(HashMap::new()));
+                }
                 tracing::warn!("Connection dropped; automatic reconnect active");
                 self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Disconnected {
                     reason: "Connection lost. Reconnecting...".to_string(),
@@ -707,6 +740,9 @@ impl Worker {
                 if let Some(ref store) = self.store {
                     self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
                 }
+            }
+            Event::ChatPresence(update) => {
+                self.handle_chat_presence(update).await;
             }
             Event::HistorySync(lazy_sync) => {
                 let lazy = (**lazy_sync).clone();
@@ -878,6 +914,7 @@ impl Worker {
         let mut changed_chats = false;
         let mut open_chat_added: i64 = 0;
         let mut open_chat_mutated = false;
+        let mut typing_changed = false;
 
         for inbound in batch.messages.iter() {
             let info = &inbound.info;
@@ -971,10 +1008,17 @@ impl Worker {
                     None
                 }
             };
+            if !info.source.is_from_me && self.clear_sender_typing(&chat_jid, &sender_jid) {
+                typing_changed = true;
+            }
             if let Some((targets, max_ts)) = open_read {
                 self.spawn_mark_as_read(&chat_jid, targets);
                 self.queue_read_sync(&chat_jid, max_ts);
             }
+        }
+
+        if typing_changed {
+            self.emit(BackendEvent::ChatPresenceChanged(self.build_typing_snapshot()));
         }
 
         if changed_chats {
@@ -1570,6 +1614,8 @@ impl Worker {
         self.chats_dirty = false;
         self.open_chat_dirty = false;
         self.open_chat = None;
+        self.typing_states.clear();
+        self.emit(BackendEvent::ChatPresenceChanged(HashMap::new()));
         self.on_demand_in_flight.clear();
         self.on_demand_exhausted.clear();
         self.avatars.clear();
@@ -1601,6 +1647,7 @@ impl Worker {
 
     async fn shutdown_session(&mut self) {
         self.connected = false;
+        self.typing_states.clear();
         self.clear_qr_file();
         self.client.take();
         if let Some(handle) = self.bot_handle.take() {
@@ -1615,6 +1662,99 @@ impl Worker {
         if let Some(path) = self.current_qr_path.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    async fn handle_chat_presence(
+        &mut self,
+        update: &whatsapp_rust::types::events::ChatPresenceUpdate,
+    ) {
+        use whatsapp_rust::wacore::types::presence::ChatActivity;
+        if update.source.is_from_me {
+            return;
+        }
+        let raw_chat = update.source.chat.to_non_ad().to_string();
+        if raw_chat.ends_with("@broadcast")
+            || raw_chat.ends_with("@status")
+            || raw_chat.ends_with("@newsletter")
+        {
+            return;
+        }
+
+        let chat_alt = update
+            .source
+            .recipient_alt
+            .as_ref()
+            .or(update.source.sender_alt.as_ref());
+        let chat_jid = self.resolve_jid_async(&update.source.chat, chat_alt).await;
+        let sender_jid = self
+            .resolve_jid_async(&update.source.sender, update.source.sender_alt.as_ref())
+            .await;
+
+        let changed = match update.state {
+            ChatActivity::Typing => {
+                self.set_sender_typing(&chat_jid, &sender_jid, TypingKind::Typing)
+            }
+            ChatActivity::RecordingAudio => {
+                self.set_sender_typing(&chat_jid, &sender_jid, TypingKind::RecordingAudio)
+            }
+            ChatActivity::Idle => self.clear_sender_typing(&chat_jid, &sender_jid),
+            _ => false,
+        };
+        if changed {
+            self.emit(BackendEvent::ChatPresenceChanged(self.build_typing_snapshot()));
+        }
+    }
+
+    fn set_sender_typing(&mut self, chat_jid: &str, sender_jid: &str, kind: TypingKind) -> bool {
+        if chat_jid.is_empty() || sender_jid.is_empty() {
+            return false;
+        }
+        if !avatars::avatar_is_fresh(sender_jid) {
+            self.avatars.enqueue(sender_jid);
+            self.pump_avatars();
+        }
+        let entry = self.typing_states.entry(chat_jid.to_string()).or_default();
+        let prev = entry.insert(sender_jid.to_string(), (kind, Instant::now()));
+        prev.is_none_or(|(prev_kind, _)| prev_kind != kind)
+    }
+
+    fn clear_sender_typing(&mut self, chat_jid: &str, sender_jid: &str) -> bool {
+        let Some(senders) = self.typing_states.get_mut(chat_jid) else {
+            return false;
+        };
+        let removed = senders.remove(sender_jid).is_some();
+        if senders.is_empty() {
+            self.typing_states.remove(chat_jid);
+        }
+        removed
+    }
+
+    fn build_typing_snapshot(&self) -> HashMap<String, Vec<TypingParticipant>> {
+        let mut snapshot = HashMap::new();
+        for (chat_jid, senders) in &self.typing_states {
+            let mut participants: Vec<TypingParticipant> = senders
+                .iter()
+                .map(|(sender_jid, (kind, _))| {
+                    let (display_name, saved) = self
+                        .store
+                        .as_ref()
+                        .map(|store| store.resolve_contact_display(sender_jid))
+                        .unwrap_or_default();
+                    TypingParticipant {
+                        sender_jid: sender_jid.clone(),
+                        display_name,
+                        saved,
+                        avatar_uri: avatars::avatar_uri(sender_jid),
+                        kind: *kind,
+                    }
+                })
+                .collect();
+            participants.sort_by(|a, b| a.sender_jid.cmp(&b.sender_jid));
+            if !participants.is_empty() {
+                snapshot.insert(chat_jid.clone(), participants);
+            }
+        }
+        snapshot
     }
 }
 
@@ -1769,5 +1909,30 @@ mod tests {
             .as_deref()
             .and_then(parse_panel_ratio);
         assert_eq!(restored, Some(0.4321));
+    }
+
+    #[test]
+    fn prune_typing_map_removes_stale_entries_and_preserves_fresh() {
+        let base = Instant::now();
+        let mut states: HashMap<String, HashMap<String, (TypingKind, Instant)>> = HashMap::new();
+        let mut chat1 = HashMap::new();
+        chat1.insert("a@s.whatsapp.net".to_string(), (TypingKind::Typing, base));
+        chat1.insert(
+            "b@s.whatsapp.net".to_string(),
+            (TypingKind::RecordingAudio, base + Duration::from_secs(10)),
+        );
+        states.insert("group@g.us".to_string(), chat1);
+
+        let mut chat2 = HashMap::new();
+        chat2.insert("c@s.whatsapp.net".to_string(), (TypingKind::Typing, base));
+        states.insert("dm@s.whatsapp.net".to_string(), chat2);
+
+        let now = base + TYPING_TTL + Duration::from_secs(1);
+        assert!(prune_typing_map(&mut states, now));
+        assert!(!states.contains_key("dm@s.whatsapp.net"));
+        let remaining = states.get("group@g.us").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains_key("b@s.whatsapp.net"));
+        assert!(!prune_typing_map(&mut states, now));
     }
 }
