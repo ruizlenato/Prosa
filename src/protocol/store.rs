@@ -413,14 +413,22 @@ impl Store {
             return Vec::new();
         };
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MessageItem> {
+            let is_from_me = row.get::<_, i64>(1)? != 0;
+            let sender_jid: String = row.get(4)?;
             let push_name: String = row.get(7)?;
             let sender_name: String = row.get(9)?;
+            let sender_avatar_uri = if is_from_me || sender_jid.is_empty() {
+                None
+            } else {
+                super::avatars::avatar_uri(&sender_jid)
+            };
             Ok(MessageItem {
                 id: row.get(0)?,
-                is_from_me: row.get::<_, i64>(1)? != 0,
+                is_from_me,
                 is_delivered: row.get::<_, i64>(2)? != 0,
                 is_read: row.get::<_, i64>(3)? != 0,
-                sender_jid: row.get(4)?,
+                sender_jid,
+                sender_avatar_uri,
                 text_content: row.get(5)?,
                 timestamp: row.get(6)?,
                 push_name: sanitize_display_name(&push_name),

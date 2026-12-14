@@ -125,6 +125,7 @@ pub struct MessageItem {
     pub is_delivered: bool,
     pub is_read: bool,
     pub sender_jid: String,
+    pub sender_avatar_uri: Option<String>,
     pub text_content: Option<String>,
     pub timestamp: i64,
     pub push_name: String,

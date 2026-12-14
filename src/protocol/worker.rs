@@ -220,6 +220,7 @@ struct Worker {
     connected: bool,
     awaiting_initial_history: bool,
     chats_dirty: bool,
+    open_chat_dirty: bool,
     open_chat: Option<OpenChatState>,
 }
 
@@ -252,6 +253,7 @@ impl Worker {
             connected: false,
             awaiting_initial_history: false,
             chats_dirty: false,
+            open_chat_dirty: false,
             open_chat: None,
         }
     }
@@ -347,6 +349,13 @@ impl Worker {
                                         ));
                                     }
                                     self.chats_dirty = true;
+                                    if self
+                                        .open_chat
+                                        .as_ref()
+                                        .is_some_and(|open| open.jid.ends_with("@g.us"))
+                                    {
+                                        self.open_chat_dirty = true;
+                                    }
                                 }
                                 self.pump_avatars();
                             }
@@ -379,8 +388,8 @@ impl Worker {
                         }
                     }
                 }
-                _ = ui_flush.tick(), if self.chats_dirty => {
-                    self.flush_dirty_chats();
+                _ = ui_flush.tick(), if self.chats_dirty || self.open_chat_dirty => {
+                    self.flush_dirty_ui();
                 }
                 _ = tick.tick() => {
                     self.check_link_health().await;
@@ -397,6 +406,7 @@ impl Worker {
         self.connected = false;
         self.awaiting_initial_history = false;
         self.chats_dirty = false;
+        self.open_chat_dirty = false;
         self.link_watch = LinkWatch::default();
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
@@ -1003,10 +1013,16 @@ impl Worker {
         }
     }
 
-    fn flush_dirty_chats(&mut self) {
-        self.chats_dirty = false;
-        if let Some(ref store) = self.store {
-            self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+    fn flush_dirty_ui(&mut self) {
+        if self.chats_dirty {
+            self.chats_dirty = false;
+            if let Some(ref store) = self.store {
+                self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+            }
+        }
+        if self.open_chat_dirty {
+            self.open_chat_dirty = false;
+            self.emit_open_chat_refresh();
         }
     }
 
@@ -1267,6 +1283,14 @@ impl Worker {
         local_older || can_fetch_remote
     }
 
+    fn enqueue_group_sender_avatars(&mut self, senders: Vec<String>) {
+        if senders.is_empty() {
+            return;
+        }
+        self.avatars.enqueue_stale(senders);
+        self.pump_avatars();
+    }
+
     fn handle_open_chat(&mut self, jid: String, generation: u64) {
         self.open_chat = Some(OpenChatState {
             jid: jid.clone(),
@@ -1277,6 +1301,7 @@ impl Worker {
             return;
         };
         let messages = store.get_recent_messages(&jid, INITIAL_MESSAGE_PAGE);
+        let senders = collect_group_senders(&jid, &messages);
         let older_available = self.compute_older_available(store, &jid, &messages);
         self.emit(BackendEvent::MessagesLoaded {
             jid: jid.clone(),
@@ -1291,6 +1316,7 @@ impl Worker {
             self.spawn_mark_as_read(&jid, targets);
             self.queue_read_sync(&jid, max_ts);
         }
+        self.enqueue_group_sender_avatars(senders);
     }
 
     fn emit_open_chat_refresh(&mut self) {
@@ -1316,6 +1342,7 @@ impl Worker {
             });
         }
         let messages = store.get_recent_messages(&canonical, loaded_limit);
+        let senders = collect_group_senders(&canonical, &messages);
         let older_available = self.compute_older_available(store, &canonical, &messages);
         self.emit(BackendEvent::MessagesUpdated {
             jid: canonical,
@@ -1323,6 +1350,7 @@ impl Worker {
             messages,
             older_available,
         });
+        self.enqueue_group_sender_avatars(senders);
     }
 
     fn spawn_mark_as_read(&self, chat_jid: &str, targets: Vec<(String, String)>) {
@@ -1449,6 +1477,7 @@ impl Worker {
             }
             return;
         }
+        let senders = collect_group_senders(&jid, &messages);
         let older_available = self.compute_older_available(store, &jid, &messages);
         if let Some(ref mut open) = self.open_chat
             && open.jid == jid
@@ -1462,6 +1491,7 @@ impl Worker {
             messages,
             older_available,
         });
+        self.enqueue_group_sender_avatars(senders);
     }
 
     async fn check_link_health(&mut self) {
@@ -1508,6 +1538,7 @@ impl Worker {
         self.connected = false;
         self.awaiting_initial_history = false;
         self.chats_dirty = false;
+        self.open_chat_dirty = false;
         self.open_chat = None;
         self.on_demand_in_flight.clear();
         self.on_demand_exhausted.clear();
@@ -1555,6 +1586,19 @@ impl Worker {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn collect_group_senders(chat_jid: &str, messages: &[MessageItem]) -> Vec<String> {
+    if !chat_jid.ends_with("@g.us") {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    messages
+        .iter()
+        .filter(|m| !m.is_from_me && !m.sender_jid.is_empty())
+        .filter(|m| seen.insert(m.sender_jid.clone()))
+        .map(|m| m.sender_jid.clone())
+        .collect()
 }
 
 fn apply_mutation(

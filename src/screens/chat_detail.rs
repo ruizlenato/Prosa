@@ -159,6 +159,20 @@ fn sender_fallback(sender_jid: &str) -> String {
     intl_phone(&digits)
 }
 
+fn group_sender_header_parts(msg: &MessageItem) -> (String, Option<String>) {
+    if msg.sender_saved && !msg.sender_name.is_empty() {
+        return (msg.sender_name.clone(), None);
+    }
+    if !msg.sender_name.is_empty() {
+        let primary = format!("~ {}", msg.sender_name);
+        let secondary = crate::protocol::contacts::is_pn_jid(&msg.sender_jid)
+            .then(|| sender_fallback(&msg.sender_jid))
+            .filter(|s| s != "Unknown contact");
+        return (primary, secondary);
+    }
+    (sender_fallback(&msg.sender_jid), None)
+}
+
 fn link_text_color(scheme: ColorScheme) -> Color {
     match scheme {
         ColorScheme::Light => Color::rgb(0x00, 0x7B, 0xFC),
@@ -402,10 +416,25 @@ impl Component for MessageList {
             }
 
             let is_group = chat_jid.ends_with("@g.us");
+            let default_avatar = crate::components::assets::default_avatar_uri();
             bubbles.extend(messages
                 .iter()
                 .enumerate()
                 .map(|(message_index, msg)| {
+                    let is_first_in_group = if message_index == 0 {
+                        true
+                    } else {
+                        let prev = &messages[message_index - 1];
+                        prev.is_from_me != msg.is_from_me
+                            || (!msg.is_from_me && prev.sender_jid != msg.sender_jid)
+                    };
+                    let top_margin = if message_index == 0 {
+                        if has_older { 6.0 } else { 0.0 }
+                    } else if is_first_in_group {
+                        8.0
+                    } else {
+                        2.0
+                    };
                     let time = format_time(msg.timestamp);
                     let text_opt = msg
                         .text_content
@@ -417,28 +446,48 @@ impl Component for MessageList {
                     };
                     let segments = message_segments(raw);
 
-                    let sender_line: Option<View> = if is_group && !msg.is_from_me {
-                        let display = if msg.sender_name.is_empty() {
-                            sender_fallback(&msg.sender_jid)
-                        } else if msg.sender_saved {
-                            msg.sender_name.clone()
-                        } else {
-                            format!("~ {}", msg.sender_name)
-                        };
-                        Some(
-                            TextBlock::new()
-                                .text(&display)
-                                .font_size(14.0)
+                    let sender_line: Option<View> =
+                        if is_group && !msg.is_from_me && is_first_in_group {
+                            let (primary, secondary) = group_sender_header_parts(msg);
+                            let primary_view: View = TextBlock::new()
+                                .text(&primary)
+                                .font_size(13.0)
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .foreground(sender_color(&msg.sender_jid, scheme))
                                 .text_wrapping(TextWrapping::NoWrap)
                                 .max_lines(1)
                                 .text_trimming(TextTrimming::CharacterEllipsis)
-                                .into(),
-                        )
-                    } else {
-                        None
-                    };
+                                .grid_column(0)
+                                .into();
+                            let header_view: View = if let Some(phone) = secondary {
+                                let phone_view: View = TextBlock::new()
+                                    .text(&phone)
+                                    .font_size(12.0)
+                                    .foreground(secondary_text(scheme))
+                                    .margin(Thickness::new(10.0, 0.0, 0.0, 0.0))
+                                    .horizontal_alignment(HorizontalAlignment::Right)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .text_wrapping(TextWrapping::NoWrap)
+                                    .max_lines(1)
+                                    .text_trimming(TextTrimming::CharacterEllipsis)
+                                    .grid_column(1)
+                                    .into();
+                                Grid::new()
+                                    .columns([GridLength::Auto, GridLength::STAR])
+                                    .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
+                                    .children((primary_view, phone_view))
+                                    .into()
+                            } else {
+                                Grid::new()
+                                    .columns([GridLength::Auto, GridLength::STAR])
+                                    .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
+                                    .children((primary_view,))
+                                    .into()
+                            };
+                            Some(header_view)
+                        } else {
+                            None
+                        };
 
                     let bubble_bg = bubble_fill(msg.is_from_me, scheme);
 
@@ -574,9 +623,9 @@ impl Component for MessageList {
 
                     let bubble: View = Border::new()
                         .background(bubble_bg)
-                        .corner_radius(6.0)
-                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
-                        .max_width(400.0)
+                        .corner_radius(7.0)
+                        .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+                        .max_width(440.0)
                         .content(
                             StackPanel::new()
                                 .spacing(4.0)
@@ -590,7 +639,7 @@ impl Component for MessageList {
                         HorizontalAlignment::Left
                     };
 
-                    let row_content: View = if !msg.is_deleted && !msg.reactions.is_empty() {
+                    let bubble_block: View = if !msg.is_deleted && !msg.reactions.is_empty() {
                         let pills: Vec<KeyedView> = msg
                             .reactions
                             .iter()
@@ -625,25 +674,40 @@ impl Component for MessageList {
                         StackPanel::new()
                             .spacing(0.0)
                             .horizontal_alignment(alignment)
-                            .margin(Thickness::new(
-                                0.0,
-                                if has_older || message_index > 0 { 4.0 } else { 0.0 },
-                                0.0,
-                                0.0,
-                            ))
                             .children((bubble, rxn_bar))
+                            .into()
+                    } else {
+                        bubble
+                    };
+
+                    let row_content: View = if is_group && !msg.is_from_me {
+                        let avatar_slot: View = if is_first_in_group {
+                            let avatar_uri =
+                                msg.sender_avatar_uri.as_deref().unwrap_or(default_avatar);
+                            Border::new()
+                                .vertical_alignment(VerticalAlignment::Top)
+                                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                                .content(avatar_placeholder(avatar_uri, 32.0, 16.0, scheme))
+                                .into()
+                        } else {
+                            Border::new()
+                                .width(32.0)
+                                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                                .content(TextBlock::new())
+                                .into()
+                        };
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .margin(Thickness::new(0.0, top_margin, 0.0, 0.0))
+                            .children((avatar_slot, bubble_block))
                             .into()
                     } else {
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .horizontal_alignment(alignment)
-                            .margin(Thickness::new(
-                                0.0,
-                                if has_older || message_index > 0 { 4.0 } else { 0.0 },
-                                0.0,
-                                0.0,
-                            ))
-                            .children((bubble,))
+                            .margin(Thickness::new(0.0, top_margin, 0.0, 0.0))
+                            .children((bubble_block,))
                             .into()
                     };
 
@@ -829,5 +893,51 @@ mod tests {
         );
         let pn = sender_fallback("5511999887766@s.whatsapp.net");
         assert!(pn.starts_with("+55"));
+    }
+
+    fn make_test_msg(sender_jid: &str, sender_name: &str, sender_saved: bool) -> MessageItem {
+        MessageItem {
+            id: "m1".to_string(),
+            is_from_me: false,
+            is_delivered: false,
+            is_read: false,
+            sender_jid: sender_jid.to_string(),
+            sender_avatar_uri: None,
+            text_content: Some("hi".to_string()),
+            timestamp: 1000,
+            push_name: String::new(),
+            media_type: "text".to_string(),
+            sender_name: sender_name.to_string(),
+            sender_saved,
+            edited_at: None,
+            is_deleted: false,
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn group_sender_header_formats_saved_unsaved_pn_and_lid() {
+        let saved = make_test_msg("5511999887766@s.whatsapp.net", "Ana Silva", true);
+        assert_eq!(
+            group_sender_header_parts(&saved),
+            ("Ana Silva".to_string(), None)
+        );
+
+        let unsaved_pn = make_test_msg("5511999887766@s.whatsapp.net", "Joao", false);
+        let (primary, secondary) = group_sender_header_parts(&unsaved_pn);
+        assert_eq!(primary, "~ Joao");
+        assert!(secondary.as_deref().is_some_and(|s| s.starts_with("+55")));
+
+        let unsaved_lid = make_test_msg("12345678901234@lid", "Maria", false);
+        assert_eq!(
+            group_sender_header_parts(&unsaved_lid),
+            ("~ Maria".to_string(), None)
+        );
+
+        let unknown_lid = make_test_msg("12345678901234@lid", "", false);
+        assert_eq!(
+            group_sender_header_parts(&unknown_lid),
+            ("Unknown contact".to_string(), None)
+        );
     }
 }
