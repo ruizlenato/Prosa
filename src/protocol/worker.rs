@@ -27,6 +27,16 @@ use crate::diagnostics::protocol_summary;
 
 const INITIAL_MESSAGE_PAGE: i64 = 14;
 const OLDER_MESSAGE_PAGE: i64 = 40;
+const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
+
+fn parse_panel_ratio(raw: &str) -> Option<f64> {
+    let parsed = raw.trim().parse::<f64>().ok()?;
+    if parsed.is_finite() {
+        Some(parsed.clamp(0.18, 0.55))
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkStatus {
@@ -67,6 +77,7 @@ pub enum Command {
         generation: u64,
     },
     SendText { jid: String, text: String },
+    SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
     HistoryChunkDecoded { session: u64, chunk: ParsedHistoryChunk },
     ReadSyncFinished {
@@ -120,6 +131,7 @@ pub enum BackendEvent {
         total: i32,
         completed: i32,
     },
+    LeftPanelRatioLoaded(f64),
     Error(String),
 }
 
@@ -302,6 +314,14 @@ impl Worker {
                             self.handle_load_older(jid, before_ts, before_id, generation);
                         }
                         Command::SendText { .. } => {}
+                        Command::SetLeftPanelRatio(ratio) => {
+                            if ratio.is_finite()
+                                && let Some(ref store) = self.store
+                            {
+                                let clamped = ratio.clamp(0.18, 0.55);
+                                let _ = store.set_meta(META_LEFT_PANEL_RATIO, &format!("{clamped:.4}"));
+                            }
+                        }
                         Command::ContactsSyncCompleted { session, ok } => {
                             if session == self.session_gen {
                                 self.contacts_syncing = false;
@@ -481,7 +501,14 @@ impl Worker {
                 self.bot_handle = Some(handle);
                 self.lid_dir = LidDirectory::load(&store);
                 self.contacts_syncing = false;
+                let saved_ratio = store
+                    .get_meta(META_LEFT_PANEL_RATIO)
+                    .as_deref()
+                    .and_then(parse_panel_ratio);
                 self.store = Some(store);
+                if let Some(ratio) = saved_ratio {
+                    self.emit(BackendEvent::LeftPanelRatioLoaded(ratio));
+                }
                 self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connecting));
             }
             Err(err) => {
@@ -1714,4 +1741,33 @@ fn generate_qr_png(data: &str, qr_gen: u64) -> Option<PathBuf> {
     let path = std::env::temp_dir().join(format!("prosa_qr_{qr_gen}.png"));
     img.save(&path).ok()?;
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_panel_ratio_clamps_and_persists_in_store() {
+        assert_eq!(parse_panel_ratio("0.4250"), Some(0.425));
+        assert_eq!(parse_panel_ratio("0.05"), Some(0.18));
+        assert_eq!(parse_panel_ratio("0.99"), Some(0.55));
+        assert_eq!(parse_panel_ratio("NaN"), None);
+        assert_eq!(parse_panel_ratio("invalid"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("messages.db");
+        let key = [0x31u8; 32];
+        {
+            let store = Store::open(&db_path, &key).unwrap();
+            store.set_meta(META_LEFT_PANEL_RATIO, "0.4321").unwrap();
+            store.close().unwrap();
+        }
+        let reopened = Store::open(&db_path, &key).unwrap();
+        let restored = reopened
+            .get_meta(META_LEFT_PANEL_RATIO)
+            .as_deref()
+            .and_then(parse_panel_ratio);
+        assert_eq!(restored, Some(0.4321));
+    }
 }

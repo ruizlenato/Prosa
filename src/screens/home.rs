@@ -6,7 +6,7 @@ use crate::screens::chat_row::avatar_placeholder;
 use crate::screens::{badge_fill, badge_text, layer_fill, secondary_text};
 use windows_reactor::*;
 
-const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
+pub const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
 const MIN_LEFT_PANEL_RATIO: f64 = 0.18;
 const MAX_LEFT_PANEL_RATIO: f64 = 0.55;
 const MIN_LEFT_PANEL_WIDTH: f64 = 280.0;
@@ -21,10 +21,12 @@ pub struct HomeProps {
     pub messages: Vec<MessageItem>,
     pub messages_open_generation: u64,
     pub has_older: bool,
+    pub left_panel_ratio: f64,
     pub pane_open: bool,
     pub scheme: ColorScheme,
     pub on_chat_selected: Callback<String>,
     pub on_load_older: Callback<String>,
+    pub on_left_panel_ratio_changed: Callback<f64>,
 }
 
 impl PartialEq for HomeProps {
@@ -36,6 +38,7 @@ impl PartialEq for HomeProps {
             && self.messages == other.messages
             && self.messages_open_generation == other.messages_open_generation
             && self.has_older == other.has_older
+            && (self.left_panel_ratio - other.left_panel_ratio).abs() < 0.0001
             && self.pane_open == other.pane_open
             && self.scheme == other.scheme
     }
@@ -50,8 +53,9 @@ pub enum HomeMessage {
     PanelMetrics(ScrollViewMetrics),
     DragStart,
     DragEnter(bool),
+    SplitterExited,
     DragEnd,
-    DragMove(f64),
+    DragMove { x: f64, pressed: bool },
 }
 
 pub struct HomeScreen {
@@ -63,8 +67,10 @@ pub struct HomeScreen {
     panel_width: f64,
     panel_probe: ElementRef<ScrollView>,
     _panel_observation: ElementObservation,
+    splitter_hovered: bool,
     is_dragging: bool,
     on_chat_selected: Callback<String>,
+    on_left_panel_ratio_changed: Callback<f64>,
 }
 
 impl Component for HomeScreen {
@@ -80,17 +86,23 @@ impl Component for HomeScreen {
             selected_nav: "chats".to_string(),
             search_text: String::new(),
             selected_chat: None,
-            left_panel_ratio: DEFAULT_LEFT_PANEL_RATIO,
+            left_panel_ratio: input.left_panel_ratio,
             panel_width: 852.0,
             panel_probe,
             _panel_observation: panel_observation,
+            splitter_hovered: false,
             is_dragging: false,
             on_chat_selected: input.on_chat_selected.clone(),
+            on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
         self.on_chat_selected = input.on_chat_selected.clone();
+        self.on_left_panel_ratio_changed = input.on_left_panel_ratio_changed.clone();
+        if !self.is_dragging {
+            self.left_panel_ratio = input.left_panel_ratio;
+        }
     }
 
     fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
@@ -113,16 +125,31 @@ impl Component for HomeScreen {
                     self.panel_width = metrics.viewport_width;
                 }
             }
-            HomeMessage::DragStart => self.is_dragging = true,
+            HomeMessage::DragStart => {
+                self.is_dragging = true;
+                self.splitter_hovered = true;
+            }
             HomeMessage::DragEnter(pressed) => {
+                self.splitter_hovered = true;
                 if pressed {
                     self.is_dragging = true;
                 }
             }
-            HomeMessage::DragEnd => self.is_dragging = false,
-            HomeMessage::DragMove(x) => {
+            HomeMessage::SplitterExited => self.splitter_hovered = false,
+            HomeMessage::DragEnd => {
                 if self.is_dragging {
-                    self.left_panel_ratio = ratio_from_drag_x(self.panel_width, x);
+                    self.is_dragging = false;
+                    (self.on_left_panel_ratio_changed).call(self.left_panel_ratio);
+                }
+            }
+            HomeMessage::DragMove { x, pressed } => {
+                if self.is_dragging {
+                    if !pressed {
+                        self.is_dragging = false;
+                        (self.on_left_panel_ratio_changed).call(self.left_panel_ratio);
+                    } else {
+                        self.left_panel_ratio = ratio_from_drag_x(self.panel_width, x);
+                    }
                 }
             }
         }
@@ -206,7 +233,7 @@ impl Component for HomeScreen {
                 scheme,
             );
 
-            let splitter = panel_splitter(scheme, context);
+            let splitter = panel_splitter(scheme, self.splitter_hovered || self.is_dragging, context);
 
             split_grid(
                 left_width,
@@ -263,7 +290,7 @@ impl Component for HomeScreen {
                 scheme,
             );
 
-            let splitter = panel_splitter(scheme, context);
+            let splitter = panel_splitter(scheme, self.splitter_hovered || self.is_dragging, context);
 
             split_grid(
                 left_width,
@@ -394,10 +421,23 @@ fn ratio_from_drag_x(panel_width: f64, x: f64) -> f64 {
     (clamped_px / panel_width).clamp(MIN_LEFT_PANEL_RATIO, MAX_LEFT_PANEL_RATIO)
 }
 
-fn panel_splitter(scheme: ColorScheme, context: &ViewContext<HomeScreen>) -> View {
+fn splitter_active_fill(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x66, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x88, 0xFF, 0xFF, 0xFF),
+    }
+}
+
+fn panel_splitter(scheme: ColorScheme, active: bool, context: &ViewContext<HomeScreen>) -> View {
+    let (bar_width, bar_fill) = if active {
+        (3.0, splitter_active_fill(scheme))
+    } else {
+        (1.0, layer_fill(scheme))
+    };
+
     Border::new()
-        .width(8.0)
-        .margin(Thickness::new(0.0, 0.0, -7.0, 0.0))
+        .width(14.0)
+        .margin(Thickness::new(-6.0, 0.0, -7.0, 0.0))
         .background(Color::transparent())
         .grid_column(1)
         .vertical_alignment(VerticalAlignment::Stretch)
@@ -406,12 +446,13 @@ fn panel_splitter(scheme: ColorScheme, context: &ViewContext<HomeScreen>) -> Vie
         .on_pointer_entered(context.callback(|info: PointerEventInfo| {
             HomeMessage::DragEnter(info.is_left_button_pressed)
         }))
+        .on_pointer_exited(context.callback(|_| HomeMessage::SplitterExited))
         .content(
             Border::new()
-                .width(1.0)
-                .background(layer_fill(scheme))
+                .width(bar_width)
+                .background(bar_fill)
                 .vertical_alignment(VerticalAlignment::Stretch)
-                .horizontal_alignment(HorizontalAlignment::Left)
+                .horizontal_alignment(HorizontalAlignment::Center)
                 .content(TextBlock::new().text("")),
         )
         .into()
@@ -433,8 +474,9 @@ fn split_grid(
         .into();
 
     Border::new()
-        .on_pointer_moved(context.callback(|info: PointerEventInfo| {
-            HomeMessage::DragMove(info.x)
+        .on_pointer_moved(context.callback(|info: PointerEventInfo| HomeMessage::DragMove {
+            x: info.x,
+            pressed: info.is_left_button_pressed,
         }))
         .on_pointer_released(context.callback(|_| HomeMessage::DragEnd))
         .content(
@@ -444,7 +486,7 @@ fn split_grid(
                     GridLength::Auto,
                     GridLength::STAR,
                 ])
-                .children((probe, children.0, children.1, children.2)),
+                .children((probe, children.0, children.2, children.1)),
         )
         .into()
 }

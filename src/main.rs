@@ -41,6 +41,7 @@ enum Message {
     TogglePane,
     SelectChat(String),
     LoadOlder(String),
+    LeftPanelRatioChanged(f64),
 }
 
 struct ProsaApp {
@@ -61,6 +62,7 @@ struct ProsaApp {
     chat_open_generation: u64,
     messages_open_generation: u64,
     older_available: bool,
+    left_panel_ratio: f64,
     render_gen: u64,
 }
 
@@ -182,6 +184,9 @@ impl ProsaApp {
                     self.sync_total = total;
                     self.sync_completed_count = completed;
                 }
+                BackendEvent::LeftPanelRatioLoaded(ratio) => {
+                    self.left_panel_ratio = ratio;
+                }
                 BackendEvent::Error(msg) => {
                     self.error = Some(msg);
                 }
@@ -220,6 +225,7 @@ impl Component for ProsaApp {
             chat_open_generation: 0,
             messages_open_generation: 0,
             older_available: false,
+            left_panel_ratio: screens::home::DEFAULT_LEFT_PANEL_RATIO,
             render_gen: 0,
         }
     }
@@ -258,6 +264,10 @@ impl Component for ProsaApp {
                         generation: self.chat_open_generation,
                     });
                 }
+            }
+            Message::LeftPanelRatioChanged(ratio) => {
+                self.left_panel_ratio = ratio;
+                self.backend.send(Command::SetLeftPanelRatio(ratio));
             }
         }
     }
@@ -326,6 +336,7 @@ impl Component for ProsaApp {
             AppScreen::Main => {
                 let select_cb = context.callback(Message::SelectChat);
                 let older_cb = context.callback(Message::LoadOlder);
+                let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: self.chat_list.clone(),
                     channel_list: self.channel_list.clone(),
@@ -334,10 +345,12 @@ impl Component for ProsaApp {
                     messages: self.messages.clone(),
                     messages_open_generation: self.messages_open_generation,
                     has_older: self.older_available,
+                    left_panel_ratio: self.left_panel_ratio,
                     pane_open: self.pane_open,
                     scheme: self.scheme,
                     on_chat_selected: select_cb,
                     on_load_older: older_cb,
+                    on_left_panel_ratio_changed: ratio_cb,
                 })
             }
         };
