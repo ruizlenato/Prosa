@@ -676,22 +676,21 @@ impl Worker {
                     } else {
                         let _ = store.set_chat_unread_max(&chat_jid, 1);
                     }
-                    let chats = store.get_chat_list();
-                    self.emit(BackendEvent::ChatsUpdated(chats));
+                    self.chats_dirty = true;
                 }
             }
             Event::PinUpdate(update) => {
                 let chat_jid = self.resolve_jid_async(&update.jid, None).await;
                 if let Some(ref store) = self.store {
                     let _ = store.set_chat_pinned(&chat_jid, update.action.pinned.unwrap_or(false));
-                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                    self.chats_dirty = true;
                 }
             }
             Event::MuteUpdate(update) => {
                 let chat_jid = self.resolve_jid_async(&update.jid, None).await;
                 if let Some(ref store) = self.store {
                     let _ = store.set_chat_muted(&chat_jid, update.action.muted.unwrap_or(false));
-                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                    self.chats_dirty = true;
                 }
             }
             Event::ArchiveUpdate(update) => {
@@ -699,14 +698,14 @@ impl Worker {
                 if let Some(ref store) = self.store {
                     let _ =
                         store.set_chat_archived(&chat_jid, update.action.archived.unwrap_or(false));
-                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                    self.chats_dirty = true;
                 }
             }
             Event::DeleteChatUpdate(update) => {
                 let chat_jid = self.resolve_jid_async(&update.jid, None).await;
                 if let Some(ref store) = self.store {
                     let _ = store.delete_chat(&chat_jid);
-                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                    self.chats_dirty = true;
                 }
             }
             Event::GroupUpdate(update) => {
@@ -716,7 +715,7 @@ impl Worker {
                         if let Some(ref store) = self.store {
                             let chat_jid = normalize_bare_jid(&update.group_jid.to_non_ad().to_string());
                             let _ = store.set_chat_name(&chat_jid, subject, true);
-                            self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                            self.chats_dirty = true;
                         }
                     }
                 }
@@ -737,9 +736,7 @@ impl Worker {
                     self.avatars.invalidate(&chat_jid);
                     self.pump_avatars();
                 }
-                if let Some(ref store) = self.store {
-                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
-                }
+                self.chats_dirty = true;
             }
             Event::ChatPresence(update) => {
                 self.handle_chat_presence(update).await;
@@ -1054,7 +1051,7 @@ impl Worker {
                 let through_ms = receipt.timestamp.as_millis();
                 let _ = store.mark_read_through(&chat_jid, through_ms);
                 self.pending_read_sync.remove(&chat_jid);
-                self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                self.chats_dirty = true;
             }
             ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played => {
                 let is_read = matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played);
@@ -1070,13 +1067,13 @@ impl Worker {
                     }
                 }
                 if any_updated {
-                    self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                    self.chats_dirty = true;
                     let is_open = self
                         .open_chat
                         .as_ref()
                         .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
                     if is_open {
-                        self.emit_open_chat_refresh();
+                        self.open_chat_dirty = true;
                     }
                 }
             }

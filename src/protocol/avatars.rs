@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use whatsapp_rust::http::{HttpClient, HttpRequest};
@@ -97,12 +97,39 @@ impl AvatarQueue {
     }
 }
 
+static AVATAR_DIR: OnceLock<PathBuf> = OnceLock::new();
+static AVATAR_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+const MAX_AVATAR_URI_CACHE: usize = 4096;
+
+fn uri_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
+    AVATAR_URI_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn format_file_uri(path: &Path) -> String {
+    let forward = path.to_string_lossy().replace('\\', "/");
+    format!("file:///{forward}")
+}
+
+fn set_cached_avatar_uri(jid: &str, uri: Option<String>) {
+    let stem = safe_avatar_stem(jid);
+    if let Ok(mut cache) = uri_cache().write() {
+        if cache.len() >= MAX_AVATAR_URI_CACHE {
+            cache.clear();
+        }
+        cache.insert(stem, uri);
+    }
+}
+
 pub fn avatar_dir() -> PathBuf {
-    let dir = super::worker::base_dir()
-        .join("media")
-        .join("profile_photos");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    AVATAR_DIR
+        .get_or_init(|| {
+            let dir = super::worker::base_dir()
+                .join("media")
+                .join("profile_photos");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
 }
 
 fn safe_avatar_stem(jid: &str) -> String {
@@ -122,13 +149,24 @@ pub fn avatar_file_path(jid: &str) -> PathBuf {
 }
 
 pub fn avatar_uri(jid: &str) -> Option<String> {
-    let path = avatar_file_path(jid);
-    let metadata = std::fs::metadata(&path).ok()?;
-    if metadata.len() == 0 {
-        return None;
+    let stem = safe_avatar_stem(jid);
+    if let Ok(cache) = uri_cache().read()
+        && let Some(cached) = cache.get(&stem)
+    {
+        return cached.clone();
     }
-    let forward = path.to_string_lossy().replace('\\', "/");
-    Some(format!("file:///{forward}"))
+    let path = avatar_dir().join(format!("{stem}.jpg"));
+    let computed = std::fs::metadata(&path)
+        .ok()
+        .filter(|metadata| metadata.len() > 0)
+        .map(|_| format_file_uri(&path));
+    if let Ok(mut cache) = uri_cache().write() {
+        if cache.len() >= MAX_AVATAR_URI_CACHE {
+            cache.clear();
+        }
+        cache.insert(stem, computed.clone());
+    }
+    computed
 }
 
 pub fn avatar_is_fresh(jid: &str) -> bool {
@@ -147,10 +185,16 @@ pub fn avatar_is_fresh(jid: &str) -> bool {
 
 pub fn remove_cached_avatar(jid: &str) {
     let _ = std::fs::remove_file(avatar_file_path(jid));
+    set_cached_avatar_uri(jid, None);
 }
 
 pub fn clear_avatar_cache() {
-    let _ = std::fs::remove_dir_all(avatar_dir());
+    let dir = avatar_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut cache) = uri_cache().write() {
+        cache.clear();
+    }
 }
 
 pub async fn fetch_avatar_to_cache(
@@ -194,7 +238,11 @@ pub async fn fetch_avatar_to_cache(
                         && resp.body.len() <= MAX_AVATAR_BYTES =>
                 {
                     let path = avatar_file_path(&canonical);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                     if std::fs::write(&path, &resp.body).is_ok() {
+                        set_cached_avatar_uri(&canonical, Some(format_file_uri(&path)));
                         AvatarOutcome::Saved
                     } else {
                         AvatarOutcome::Failed
@@ -262,5 +310,22 @@ mod tests {
         q.finish(a, AvatarOutcome::Failed);
         q.enqueue(a);
         assert_eq!(q.pop_next(3), None);
+    }
+
+    #[test]
+    fn avatar_uri_caches_lookups_and_updates_on_removal() {
+        let jid = "cache_test_551199990000@s.whatsapp.net";
+        let path = avatar_file_path(jid);
+        remove_cached_avatar(jid);
+        assert_eq!(avatar_uri(jid), None);
+
+        std::fs::write(&path, b"fake-jpeg").unwrap();
+        assert_eq!(avatar_uri(jid), None);
+
+        set_cached_avatar_uri(jid, Some(format_file_uri(&path)));
+        assert!(avatar_uri(jid).is_some_and(|u| u.starts_with("file:///")));
+
+        remove_cached_avatar(jid);
+        assert_eq!(avatar_uri(jid), None);
     }
 }

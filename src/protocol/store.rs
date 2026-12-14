@@ -125,6 +125,10 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
                 ON messages (chat_jid, timestamp DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_sender_ts
+                ON messages (sender_jid, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_chats_list
+                ON chats (archived, pinned DESC, last_message_time DESC, jid ASC);
             CREATE TABLE IF NOT EXISTS reactions (
                 message_id TEXT NOT NULL,
                 sender_jid TEXT NOT NULL,
@@ -174,6 +178,9 @@ impl Store {
     }
 
     fn clean_group_sender_push_names(&self) -> Result<(), StoreError> {
+        if self.get_meta("cleanup_group_push_v1").is_some() {
+            return Ok(());
+        }
         self.conn.execute(
             "UPDATE messages
              SET push_name = ''
@@ -182,6 +189,7 @@ impl Store {
                AND push_name = (SELECT c.name FROM chats c WHERE c.jid = messages.chat_jid)",
             [],
         )?;
+        self.set_meta("cleanup_group_push_v1", "1")?;
         Ok(())
     }
 
@@ -1640,10 +1648,15 @@ mod tests {
                     None,
                 )
                 .unwrap();
+            store
+                .conn
+                .execute("DELETE FROM meta WHERE key = 'cleanup_group_push_v1'", [])
+                .unwrap();
             store.close().unwrap();
         }
 
         let reopened = Store::open(&db_path, &key).unwrap();
+        assert_eq!(reopened.get_meta("cleanup_group_push_v1").as_deref(), Some("1"));
         let msgs = reopened.get_recent_messages(group, 10);
         assert_eq!(msgs.len(), 3);
         let by_id = |id: &str| msgs.iter().find(|m| m.id == id).unwrap();
