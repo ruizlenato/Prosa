@@ -9,6 +9,7 @@ rust-version = "1.95"
 
 [dependencies]
 windows-reactor = "0.101"
+windows-composition = { version = "0.101", default-features = false, features = ["reactor"] }
 whatsapp-rust = { version = "0.8", default-features = false, features = [
     "tokio-runtime",
     "tokio-transport",

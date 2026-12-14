@@ -4,6 +4,9 @@ use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_s
 use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, layer_fill, secondary_text, sender_color};
 use std::process::Command;
 use std::time::Duration;
+use windows_composition::{
+    BorderMode, CompositionColor, CompositionColorBrush, Compositor, Vector2, Vector3,
+};
 use windows_reactor::*;
 
 pub(crate) fn media_label(media_type: &str) -> &'static str {
@@ -260,15 +263,23 @@ fn reaction_pill_colors(scheme: ColorScheme) -> (Color, Color) {
     }
 }
 
-fn dot_bounce_state(phase: u8, dot_index: u8) -> (f64, f64) {
-    let step = (phase + 12 - dot_index * 2) % 12;
-    match step {
-        0 => (0.0, 0.45),
-        1 => (2.0, 0.72),
-        2 => (5.0, 1.0),
-        3 => (3.0, 0.85),
-        4 => (1.0, 0.60),
-        _ => (0.0, 0.45),
+const TYPING_DOT_DIAMETER: f32 = 7.0;
+const TYPING_DOT_SPACING: f32 = 4.0;
+const TYPING_CYCLE_MS: u64 = 1080;
+const TYPING_STAGGER_MS: u64 = 160;
+
+fn typing_dot_offset_x(dot_index: usize) -> f32 {
+    (dot_index as f32) * (TYPING_DOT_DIAMETER + TYPING_DOT_SPACING)
+}
+
+fn typing_dot_delay_ms(dot_index: usize) -> u64 {
+    (dot_index as u64) * TYPING_STAGGER_MS
+}
+
+fn typing_dot_composition_color(scheme: ColorScheme) -> CompositionColor {
+    match scheme {
+        ColorScheme::Light => CompositionColor::rgb(0x88, 0x8C, 0x90),
+        ColorScheme::Dark => CompositionColor::rgb(0xA4, 0xA9, 0xAD),
     }
 }
 
@@ -281,35 +292,106 @@ struct TypingBubbleProps {
 
 #[derive(Clone)]
 enum TypingBubbleMessage {
-    Tick,
+    Host(CompositionHostEvent),
 }
 
 struct TypingBubble {
-    phase: u8,
-    _timer: Option<ComponentTimer>,
+    host_ref: ElementRef<Grid>,
+    _host_observation: ElementObservation,
+    brushes: Vec<CompositionColorBrush>,
+    scheme: ColorScheme,
 }
 
 impl Component for TypingBubble {
     type Input = TypingBubbleProps;
     type Message = TypingBubbleMessage;
 
-    fn create(_input: &Self::Input, context: &ComponentContext<Self>) -> Self {
-        let timer = context.set_timeout(Duration::from_millis(90), TypingBubbleMessage::Tick);
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let host_ref = ElementRef::new();
+        let observed = context.callback(TypingBubbleMessage::Host);
+        let host_observation =
+            host_ref.observe_composition_host(move |event| observed.call(event));
         Self {
-            phase: 0,
-            _timer: Some(timer),
+            host_ref,
+            _host_observation: host_observation,
+            brushes: Vec::new(),
+            scheme: input.scheme,
         }
     }
 
-    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
-        match message {
-            TypingBubbleMessage::Tick => {
-                self.phase = (self.phase + 1) % 12;
-                self._timer = Some(
-                    context.set_timeout(Duration::from_millis(90), TypingBubbleMessage::Tick),
-                );
+    fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
+        if self.scheme != input.scheme {
+            self.scheme = input.scheme;
+            let color = typing_dot_composition_color(self.scheme);
+            for brush in &self.brushes {
+                brush.set_color(color);
             }
         }
+    }
+
+    fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
+        let TypingBubbleMessage::Host(CompositionHostEvent::Ready { compositor, .. }) = message
+        else {
+            return;
+        };
+        let Ok(comp) = Compositor::from_host(compositor) else {
+            return;
+        };
+        let root = comp.create_container_visual();
+        root.set_size(29.0, 18.0);
+        let ease =
+            comp.create_cubic_bezier_easing_function(Vector2::new(0.42, 0.0), Vector2::new(0.58, 1.0));
+        let dot_color = typing_dot_composition_color(self.scheme);
+        self.brushes.clear();
+
+        for dot_index in 0..3usize {
+            let x = typing_dot_offset_x(dot_index);
+            let base_y = 8.0_f32;
+            let shape_visual = comp.create_shape_visual();
+            shape_visual.set_size(TYPING_DOT_DIAMETER, TYPING_DOT_DIAMETER);
+            shape_visual.set_offset(x, base_y, 0.0);
+            shape_visual.set_center_point(Vector3::new(3.5, 3.5, 0.0));
+            shape_visual.set_border_mode(BorderMode::Soft);
+
+            let ellipse = comp.create_ellipse_geometry();
+            ellipse.set_radius(Vector2::new(3.5, 3.5));
+            let sprite = comp.create_sprite_shape(&ellipse);
+            sprite.set_offset(Vector2::new(3.5, 3.5));
+            let brush = comp.create_color_brush(dot_color);
+            sprite.set_fill_brush(&brush);
+            shape_visual.shapes().append(&sprite);
+
+            let offset_anim = comp.create_vector3_key_frame_animation();
+            offset_anim.insert_key_frame_with_easing(0.0, Vector3::new(x, base_y, 0.0), &ease);
+            offset_anim.insert_key_frame_with_easing(
+                0.22,
+                Vector3::new(x, base_y - 5.0, 0.0),
+                &ease,
+            );
+            offset_anim.insert_key_frame_with_easing(0.48, Vector3::new(x, base_y, 0.0), &ease);
+            offset_anim.insert_key_frame_with_easing(1.0, Vector3::new(x, base_y, 0.0), &ease);
+            offset_anim.set_duration(Duration::from_millis(TYPING_CYCLE_MS));
+            offset_anim.set_delay(Duration::from_millis(typing_dot_delay_ms(dot_index)));
+            offset_anim.set_iterate_forever();
+
+            let scale_anim = comp.create_vector3_key_frame_animation();
+            scale_anim.insert_key_frame_with_easing(0.0, Vector3::new(0.85, 0.85, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(0.22, Vector3::new(1.12, 1.12, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(0.48, Vector3::new(0.85, 0.85, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(1.0, Vector3::new(0.85, 0.85, 1.0), &ease);
+            scale_anim.set_duration(Duration::from_millis(TYPING_CYCLE_MS));
+            scale_anim.set_delay(Duration::from_millis(typing_dot_delay_ms(dot_index)));
+            scale_anim.set_iterate_forever();
+
+            shape_visual.start_animation("Offset", &offset_anim);
+            shape_visual.start_animation("Scale", &scale_anim);
+            root.children().insert_at_top(&shape_visual);
+            self.brushes.push(brush);
+        }
+
+        let _ = self
+            .host_ref
+            .request_set_child_visual(Some(root.host_visual()), |_| {});
     }
 
     fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
@@ -318,36 +400,28 @@ impl Component for TypingBubble {
             .participants
             .iter()
             .any(|p| p.kind == TypingKind::RecordingAudio);
-        let dot_color = bubble_meta_color(scheme);
 
-        let mut dots_items: Vec<KeyedView> = Vec::with_capacity(4);
-        if is_recording {
-            let pulse = match self.phase % 6 {
-                0 | 5 => 0.65,
-                1 | 4 => 0.82,
-                _ => 1.0,
-            };
+        let dots_host = Grid::new()
+            .element_ref(&self.host_ref)
+            .width(29.0)
+            .height(18.0)
+            .vertical_alignment(VerticalAlignment::Center);
+
+        let inner: View = if is_recording {
             let mic = FontIcon::new()
                 .glyph("\u{E720}")
                 .font_size(14.0)
                 .foreground(typing_status_color(scheme))
-                .opacity(pulse)
+                .vertical_alignment(VerticalAlignment::Center);
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .margin(Thickness::new(0.0, 0.0, 2.0, 0.0));
-            dots_items.push(KeyedView::new("mic", mic));
-        }
-
-        for dot_index in 0..3u8 {
-            let (lift, opacity) = dot_bounce_state(self.phase, dot_index);
-            let dot = Border::new()
-                .width(7.0)
-                .height(7.0)
-                .corner_radius(3.5)
-                .background(dot_color)
-                .opacity(opacity)
-                .margin(Thickness::new(0.0, 6.0 - lift, 0.0, lift));
-            dots_items.push(KeyedView::new(format!("dot-{dot_index}"), dot));
-        }
+                .children((mic, dots_host))
+                .into()
+        } else {
+            dots_host.into()
+        };
 
         let bubble: View = Border::new()
             .background(bubble_fill(false, scheme))
@@ -356,14 +430,7 @@ impl Component for TypingBubble {
             .corner_radius(8.0)
             .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
             .horizontal_alignment(HorizontalAlignment::Left)
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(4.0)
-                    .height(18.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .keyed_children(dots_items),
-            )
+            .content(inner)
             .into();
 
         if input.is_group {
@@ -1301,11 +1368,12 @@ mod tests {
     }
 
     #[test]
-    fn dot_bounce_wave_staggers_peaks_across_dots() {
-        assert!((dot_bounce_state(2, 0).0 - 5.0).abs() < 0.01);
-        assert!((dot_bounce_state(4, 1).0 - 5.0).abs() < 0.01);
-        assert!((dot_bounce_state(6, 2).0 - 5.0).abs() < 0.01);
-        assert!((dot_bounce_state(2, 0).1 - 1.0).abs() < 0.01);
-        assert!((dot_bounce_state(11, 0).0 - 0.0).abs() < 0.01);
+    fn typing_dots_geometry_and_stagger_are_evenly_spaced() {
+        assert!((typing_dot_offset_x(0) - 0.0).abs() < 0.01);
+        assert!((typing_dot_offset_x(1) - 11.0).abs() < 0.01);
+        assert!((typing_dot_offset_x(2) - 22.0).abs() < 0.01);
+        assert_eq!(typing_dot_delay_ms(0), 0);
+        assert_eq!(typing_dot_delay_ms(1), TYPING_STAGGER_MS);
+        assert_eq!(typing_dot_delay_ms(2), TYPING_STAGGER_MS * 2);
     }
 }
