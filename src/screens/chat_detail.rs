@@ -1,7 +1,7 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
 use crate::protocol::models::{MessageItem, MessageKind};
 use crate::screens::chat_row::avatar_placeholder;
-use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, secondary_text, sender_color};
+use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, layer_fill, secondary_text, sender_color};
 use std::process::Command;
 use windows_reactor::*;
 
@@ -58,6 +58,15 @@ fn is_inline_meta_candidate(raw: &str, is_deleted: bool, segment_count: usize) -
         && !raw.contains('\n')
         && !raw.contains('\r')
         && raw.chars().count() <= 36
+}
+
+fn compute_bubble_max_width(viewport_width: f64, is_group_incoming: bool) -> f64 {
+    if viewport_width <= 0.0 {
+        return 520.0;
+    }
+    let gutter = 48.0 + if is_group_incoming { 40.0 } else { 0.0 };
+    let available = (viewport_width - gutter).max(160.0);
+    (available * 0.72).clamp(160.0, available.min(760.0))
 }
 
 fn bold_close(chars: &[char], open: usize) -> Option<usize> {
@@ -704,13 +713,17 @@ impl Component for MessageList {
                     bubble_children.push(KeyedView::new("meta", meta));
                 }
 
+                let bubble_max_width = compute_bubble_max_width(
+                    self.metrics.viewport_width,
+                    is_group && !msg.is_from_me,
+                );
                 let bubble: View = Border::new()
                     .background(bubble_bg)
                     .border_brush(bubble_border_color(msg.is_from_me, scheme))
                     .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
                     .corner_radius(8.0)
                     .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
-                    .max_width(520.0)
+                    .max_width(bubble_max_width)
                     .content(
                         StackPanel::new()
                             .spacing(2.0)
@@ -825,6 +838,26 @@ impl Component for MessageList {
     }
 }
 
+fn composer_icon_button(glyph: &str, col: i32, right_margin: f64, scheme: ColorScheme) -> View {
+    Border::new()
+        .width(38.0)
+        .height(38.0)
+        .corner_radius(4.0)
+        .background(Color::transparent())
+        .margin(Thickness::new(0.0, 0.0, right_margin, 0.0))
+        .grid_column(col)
+        .vertical_alignment(VerticalAlignment::Bottom)
+        .content(
+            FontIcon::new()
+                .glyph(glyph)
+                .font_size(16.0)
+                .foreground(secondary_text(scheme))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
+        .into()
+}
+
 pub fn chat_detail(
     selected_chat_name: Option<&str>,
     selected_chat_avatar: Option<&str>,
@@ -843,6 +876,8 @@ pub fn chat_detail(
         let header = Border::new()
             .height(63.0)
             .background(chrome_background(scheme))
+            .border_brush(layer_fill(scheme))
+            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .padding(Thickness::new(16.0, 0.0, 16.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .grid_row(0)
@@ -872,17 +907,8 @@ pub fn chat_detail(
             scheme,
         });
 
-        let emoji_icon = FontIcon::new()
-            .glyph("\u{E76E}")
-            .grid_column(0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .margin(Thickness::new(8.0, 0.0, 12.0, 0.0));
-
-        let attach_icon = FontIcon::new()
-            .glyph("\u{E723}")
-            .grid_column(1)
-            .vertical_alignment(VerticalAlignment::Center)
-            .margin(Thickness::new(0.0, 0.0, 12.0, 0.0));
+        let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
+        let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
 
         let message_input = TextBox::new()
             .text("")
@@ -892,20 +918,20 @@ pub fn chat_detail(
             .placeholder_text("Type a message")
             .text_wrapping(TextWrapping::Wrap)
             .accepts_return(true)
+            .min_height(36.0)
             .max_height(120.0)
+            .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Center);
 
-        let mic_icon = FontIcon::new()
-            .glyph("\u{E720}")
-            .grid_column(3)
-            .vertical_alignment(VerticalAlignment::Center)
-            .margin(Thickness::new(12.0, 0.0, 8.0, 0.0));
+        let mic_btn = composer_icon_button("\u{E720}", 3, 0.0, scheme);
 
         let input_bar = Border::new()
             .background(chrome_background(scheme))
-            .padding(Thickness::xy(16.0, 4.0))
-            .margin(Thickness::new(12.0, 6.0, 12.0, 6.0))
+            .border_brush(layer_fill(scheme))
+            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+            .min_height(50.0)
+            .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
             .grid_row(2)
             .content(
                 Grid::new()
@@ -915,7 +941,7 @@ pub fn chat_detail(
                         GridLength::STAR,
                         GridLength::Auto,
                     ])
-                    .children((emoji_icon, attach_icon, message_input, mic_icon)),
+                    .children((emoji_btn, attach_btn, message_input, mic_btn)),
             );
 
         Grid::new()
@@ -1082,5 +1108,18 @@ mod tests {
                 older.format("%d/%m/%Y").to_string()
             ))
         );
+    }
+
+    #[test]
+    fn bubble_max_width_scales_with_viewport() {
+        assert!((compute_bubble_max_width(0.0, false) - 520.0).abs() < 0.01);
+        assert!((compute_bubble_max_width(400.0, false) - (352.0 * 0.72)).abs() < 0.01);
+        assert!((compute_bubble_max_width(700.0, false) - (652.0 * 0.72)).abs() < 0.01);
+        assert!((compute_bubble_max_width(1000.0, false) - (952.0 * 0.72)).abs() < 0.01);
+        assert!((compute_bubble_max_width(1600.0, false) - 760.0).abs() < 0.01);
+        let dm = compute_bubble_max_width(700.0, false);
+        let group_in = compute_bubble_max_width(700.0, true);
+        assert!(group_in < dm);
+        assert!((group_in - (612.0 * 0.72)).abs() < 0.01);
     }
 }
