@@ -233,7 +233,7 @@ impl Component for HomeScreen {
                 scheme,
             );
 
-            let splitter = panel_splitter(scheme, self.splitter_hovered || self.is_dragging, context);
+            let splitter = panel_splitter(scheme, self.splitter_hovered, self.is_dragging, context);
 
             split_grid(
                 left_width,
@@ -290,7 +290,7 @@ impl Component for HomeScreen {
                 scheme,
             );
 
-            let splitter = panel_splitter(scheme, self.splitter_hovered || self.is_dragging, context);
+            let splitter = panel_splitter(scheme, self.splitter_hovered, self.is_dragging, context);
 
             split_grid(
                 left_width,
@@ -421,20 +421,28 @@ fn ratio_from_drag_x(panel_width: f64, x: f64) -> f64 {
     (clamped_px / panel_width).clamp(MIN_LEFT_PANEL_RATIO, MAX_LEFT_PANEL_RATIO)
 }
 
-fn splitter_active_fill(scheme: ColorScheme) -> Color {
-    match scheme {
-        ColorScheme::Light => Color::argb(0x66, 0x00, 0x00, 0x00),
-        ColorScheme::Dark => Color::argb(0x88, 0xFF, 0xFF, 0xFF),
-    }
+fn splitter_line_style(scheme: ColorScheme, hovered: bool, dragging: bool) -> (f64, Color) {
+    let alpha = if dragging {
+        0x44
+    } else if hovered {
+        0x28
+    } else {
+        return (1.0, layer_fill(scheme));
+    };
+    let color = match scheme {
+        ColorScheme::Light => Color::argb(alpha, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(alpha, 0xFF, 0xFF, 0xFF),
+    };
+    (2.0, color)
 }
 
-fn panel_splitter(scheme: ColorScheme, active: bool, context: &ViewContext<HomeScreen>) -> View {
-    let (bar_width, bar_fill) = if active {
-        (3.0, splitter_active_fill(scheme))
-    } else {
-        (1.0, layer_fill(scheme))
-    };
-
+fn panel_splitter(
+    scheme: ColorScheme,
+    hovered: bool,
+    dragging: bool,
+    context: &ViewContext<HomeScreen>,
+) -> View {
+    let (line_width, line_color) = splitter_line_style(scheme, hovered, dragging);
     Border::new()
         .width(14.0)
         .margin(Thickness::new(-6.0, 0.0, -7.0, 0.0))
@@ -449,8 +457,8 @@ fn panel_splitter(scheme: ColorScheme, active: bool, context: &ViewContext<HomeS
         .on_pointer_exited(context.callback(|_| HomeMessage::SplitterExited))
         .content(
             Border::new()
-                .width(bar_width)
-                .background(bar_fill)
+                .width(line_width)
+                .background(line_color)
                 .vertical_alignment(VerticalAlignment::Stretch)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .content(TextBlock::new().text("")),

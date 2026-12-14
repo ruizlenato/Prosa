@@ -35,6 +35,31 @@ fn format_time(ts_ms: i64) -> String {
     dt.format("%H:%M").to_string()
 }
 
+fn date_header_for_timestamp(ts_ms: i64, today: chrono::NaiveDate) -> Option<(String, String)> {
+    if ts_ms <= 0 {
+        return None;
+    }
+    let date = chrono::DateTime::from_timestamp_millis(ts_ms)?
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let key = date.format("%Y-%m-%d").to_string();
+    let diff_days = today.signed_duration_since(date).num_days();
+    let label = match diff_days {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        _ => date.format("%d/%m/%Y").to_string(),
+    };
+    Some((key, label))
+}
+
+fn is_inline_meta_candidate(raw: &str, is_deleted: bool, segment_count: usize) -> bool {
+    !is_deleted
+        && segment_count == 1
+        && !raw.contains('\n')
+        && !raw.contains('\r')
+        && raw.chars().count() <= 36
+}
+
 fn bold_close(chars: &[char], open: usize) -> Option<usize> {
     let mut index = open + 1;
     while index < chars.len() {
@@ -175,8 +200,8 @@ fn group_sender_header_parts(msg: &MessageItem) -> (String, Option<String>) {
 
 fn link_text_color(scheme: ColorScheme) -> Color {
     match scheme {
-        ColorScheme::Light => Color::rgb(0x00, 0x7B, 0xFC),
-        ColorScheme::Dark => Color::rgb(0x53, 0xBD, 0xEB),
+        ColorScheme::Light => Color::rgb(0x00, 0x3D, 0x92),
+        ColorScheme::Dark => Color::rgb(0x99, 0xEB, 0xFF),
     }
 }
 
@@ -189,17 +214,39 @@ fn bubble_fill(is_from_me: bool, scheme: ColorScheme) -> Color {
     }
 }
 
+fn bubble_border_color(is_from_me: bool, scheme: ColorScheme) -> Color {
+    match (is_from_me, scheme) {
+        (_, ColorScheme::Light) => Color::argb(0x12, 0x00, 0x00, 0x00),
+        (false, ColorScheme::Dark) => Color::argb(0x10, 0xFF, 0xFF, 0xFF),
+        (true, ColorScheme::Dark) => Color::argb(0x14, 0xFF, 0xFF, 0xFF),
+    }
+}
+
 fn bubble_text_color(scheme: ColorScheme) -> Color {
     match scheme {
-        ColorScheme::Light => Color::rgb(0x11, 0x1B, 0x21),
-        ColorScheme::Dark => Color::rgb(0xE9, 0xED, 0xEF),
+        ColorScheme::Light => Color::argb(0xE4, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::rgb(0xFF, 0xFF, 0xFF),
     }
 }
 
 fn bubble_meta_color(scheme: ColorScheme) -> Color {
     match scheme {
-        ColorScheme::Light => Color::rgb(0x66, 0x77, 0x81),
-        ColorScheme::Dark => Color::rgb(0x86, 0x96, 0xA8),
+        ColorScheme::Light => Color::argb(0x72, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x87, 0xFF, 0xFF, 0xFF),
+    }
+}
+
+fn date_header_background(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0xCD, 0xEA, 0xEA, 0xEA),
+        ColorScheme::Dark => Color::argb(0xCD, 0x16, 0x16, 0x16),
+    }
+}
+
+fn reaction_pill_colors(scheme: ColorScheme) -> (Color, Color) {
+    match scheme {
+        ColorScheme::Light => (Color::rgb(0xFF, 0xFF, 0xFF), Color::argb(0x0F, 0x00, 0x00, 0x00)),
+        ColorScheme::Dark => (Color::rgb(0x30, 0x30, 0x30), Color::argb(0x0F, 0xFF, 0xFF, 0xFF)),
     }
 }
 
@@ -417,101 +464,142 @@ impl Component for MessageList {
 
             let is_group = chat_jid.ends_with("@g.us");
             let default_avatar = crate::components::assets::default_avatar_uri();
-            bubbles.extend(messages
-                .iter()
-                .enumerate()
-                .map(|(message_index, msg)| {
-                    let is_first_in_group = if message_index == 0 {
+            let today = chrono::Local::now().date_naive();
+            let mut last_date_key: Option<String> = None;
+
+            for (message_index, msg) in messages.iter().enumerate() {
+                let new_day = if let Some((key, label)) = date_header_for_timestamp(msg.timestamp, today) {
+                    if last_date_key.as_deref() != Some(key.as_str()) {
+                        bubbles.push(KeyedView::new(
+                            format!("date-{key}"),
+                            Border::new()
+                                .background(date_header_background(scheme))
+                                .corner_radius(6.0)
+                                .padding(Thickness::new(10.0, 5.0, 10.0, 5.0))
+                                .margin(Thickness::new(0.0, 10.0, 0.0, 6.0))
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .content(
+                                    TextBlock::new()
+                                        .text(&label)
+                                        .font_size(12.0)
+                                        .foreground(secondary_text(scheme)),
+                                ),
+                        ));
+                        last_date_key = Some(key);
                         true
                     } else {
-                        let prev = &messages[message_index - 1];
-                        prev.is_from_me != msg.is_from_me
-                            || (!msg.is_from_me && prev.sender_jid != msg.sender_jid)
-                    };
-                    let top_margin = if message_index == 0 {
-                        if has_older { 6.0 } else { 0.0 }
-                    } else if is_first_in_group {
-                        8.0
-                    } else {
-                        2.0
-                    };
-                    let time = format_time(msg.timestamp);
-                    let text_opt = msg
-                        .text_content
-                        .as_deref()
-                        .filter(|content| !content.is_empty());
-                    let raw = match text_opt {
-                        Some(content) => content,
-                        None => media_label(&msg.media_type),
-                    };
-                    let segments = message_segments(raw);
+                        false
+                    }
+                } else {
+                    false
+                };
 
-                    let sender_line: Option<View> =
-                        if is_group && !msg.is_from_me && is_first_in_group {
-                            let (primary, secondary) = group_sender_header_parts(msg);
-                            let primary_view: View = TextBlock::new()
-                                .text(&primary)
-                                .font_size(13.0)
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .foreground(sender_color(&msg.sender_jid, scheme))
+                let is_first_in_group = if message_index == 0 || new_day {
+                    true
+                } else {
+                    let prev = &messages[message_index - 1];
+                    prev.is_from_me != msg.is_from_me
+                        || (!msg.is_from_me && prev.sender_jid != msg.sender_jid)
+                };
+                let top_margin = if new_day || (message_index == 0 && !has_older) {
+                    0.0
+                } else if message_index == 0 {
+                    6.0
+                } else if is_first_in_group {
+                    8.0
+                } else {
+                    2.0
+                };
+                let time = format_time(msg.timestamp);
+                let text_opt = msg
+                    .text_content
+                    .as_deref()
+                    .filter(|content| !content.is_empty());
+                let raw = match text_opt {
+                    Some(content) => content,
+                    None => media_label(&msg.media_type),
+                };
+                let segments = message_segments(raw);
+                let inline_meta = is_inline_meta_candidate(raw, msg.is_deleted, segments.len());
+
+                let sender_line: Option<View> =
+                    if is_group && !msg.is_from_me && is_first_in_group {
+                        let (primary, secondary) = group_sender_header_parts(msg);
+                        let primary_view: View = TextBlock::new()
+                            .text(&primary)
+                            .font_size(13.0)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .foreground(sender_color(&msg.sender_jid, scheme))
+                            .text_wrapping(TextWrapping::NoWrap)
+                            .max_lines(1)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .grid_column(0)
+                            .into();
+                        let header_view: View = if let Some(phone) = secondary {
+                            let phone_view: View = TextBlock::new()
+                                .text(&phone)
+                                .font_size(12.0)
+                                .foreground(secondary_text(scheme))
+                                .margin(Thickness::new(10.0, 0.0, 0.0, 0.0))
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .text_wrapping(TextWrapping::NoWrap)
                                 .max_lines(1)
                                 .text_trimming(TextTrimming::CharacterEllipsis)
-                                .grid_column(0)
+                                .grid_column(1)
                                 .into();
-                            let header_view: View = if let Some(phone) = secondary {
-                                let phone_view: View = TextBlock::new()
-                                    .text(&phone)
-                                    .font_size(12.0)
-                                    .foreground(secondary_text(scheme))
-                                    .margin(Thickness::new(10.0, 0.0, 0.0, 0.0))
-                                    .horizontal_alignment(HorizontalAlignment::Right)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .text_wrapping(TextWrapping::NoWrap)
-                                    .max_lines(1)
-                                    .text_trimming(TextTrimming::CharacterEllipsis)
-                                    .grid_column(1)
-                                    .into();
-                                Grid::new()
-                                    .columns([GridLength::Auto, GridLength::STAR])
-                                    .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
-                                    .children((primary_view, phone_view))
-                                    .into()
-                            } else {
-                                Grid::new()
-                                    .columns([GridLength::Auto, GridLength::STAR])
-                                    .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
-                                    .children((primary_view,))
-                                    .into()
-                            };
-                            Some(header_view)
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR])
+                                .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
+                                .children((primary_view, phone_view))
+                                .into()
                         } else {
-                            None
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR])
+                                .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
+                                .children((primary_view,))
+                                .into()
                         };
-
-                    let bubble_bg = bubble_fill(msg.is_from_me, scheme);
-
-                    let time_el: View = TextBlock::new()
-                        .text(&time)
-                        .font_size(11.0)
-                        .foreground(bubble_meta_color(scheme))
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .into();
-
-                    let edited_el: Option<View> = if msg.edited_at.is_some() && !msg.is_deleted {
-                        Some(
-                            TextBlock::new()
-                                .text("Edited")
-                                .font_size(11.0)
-                                .foreground(bubble_meta_color(scheme))
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .into(),
-                        )
+                        Some(header_view)
                     } else {
                         None
                     };
 
-                    let meta: View = if msg.is_from_me {
+                let bubble_bg = bubble_fill(msg.is_from_me, scheme);
+
+                let time_el: View = TextBlock::new()
+                    .text(&time)
+                    .font_size(11.0)
+                    .foreground(bubble_meta_color(scheme))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into();
+
+                let edited_el: Option<View> = if msg.edited_at.is_some() && !msg.is_deleted {
+                    Some(
+                        TextBlock::new()
+                            .text("Edited")
+                            .font_size(11.0)
+                            .foreground(bubble_meta_color(scheme))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+
+                let meta_margin = if inline_meta {
+                    Thickness::new(12.0, 0.0, 0.0, -1.0)
+                } else {
+                    Thickness::new(8.0, 2.0, 0.0, -1.0)
+                };
+
+                let meta_stack = {
+                    let mut meta_items: Vec<KeyedView> = Vec::new();
+                    if let Some(ed) = edited_el {
+                        meta_items.push(KeyedView::new("edited", ed));
+                    }
+                    meta_items.push(KeyedView::new("time", time_el));
+                    if msg.is_from_me {
                         let tick_uri = if msg.is_read {
                             read_tick_uri()
                         } else if msg.is_delivered {
@@ -524,195 +612,195 @@ impl Component for MessageList {
                             .height(14.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .into();
-                        let mut meta_items: Vec<KeyedView> = Vec::new();
-                        if let Some(ed) = edited_el {
-                            meta_items.push(KeyedView::new("edited", ed));
-                        }
-                        meta_items.push(KeyedView::new("time", time_el));
                         meta_items.push(KeyedView::new("tick", tick_view));
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(4.0)
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .margin(Thickness::new(8.0, 4.0, 0.0, 0.0))
-                            .keyed_children(meta_items)
-                            .into()
-                    } else {
-                        let mut meta_items: Vec<KeyedView> = Vec::new();
-                        if let Some(ed) = edited_el {
-                            meta_items.push(KeyedView::new("edited", ed));
-                        }
-                        meta_items.push(KeyedView::new("time", time_el));
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(4.0)
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .margin(Thickness::new(8.0, 4.0, 0.0, 0.0))
-                            .keyed_children(meta_items)
-                            .into()
-                    };
-
-                    let text_el: View = if msg.is_deleted {
-                        TextBlock::new()
-                            .text("🚫 This message was deleted")
-                            .font_size(14.0)
-                            .foreground(secondary_text(scheme))
-                            .text_wrapping(TextWrapping::Wrap)
-                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-                            .into()
-                    } else {
-                        let mut segment_views: Vec<View> = Vec::new();
-                        for (segment_text, bold, is_link) in &segments {
-                            let foreground = if *is_link {
-                                link_text_color(scheme)
-                            } else {
-                                bubble_text_color(scheme)
-                            };
-                            let weight = if *bold {
-                                FontWeight::SEMI_BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            };
-                            let label: View = TextBlock::new()
-                                .text(segment_text)
-                                .font_size(14.0)
-                                .font_weight(weight)
-                                .foreground(foreground)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-                                .into();
-                            if *is_link {
-                                let url = segment_text.clone();
-                                let clickable: View = Border::new()
-                                    .background(Color::transparent())
-                                    .horizontal_alignment(HorizontalAlignment::Left)
-                                    .on_pointer_released(move |_| {
-                                        let _ = Command::new("rundll32.exe")
-                                            .args(["url.dll,FileProtocolHandler", &url])
-                                            .spawn();
-                                    })
-                                    .content(label)
-                                    .into();
-                                segment_views.push(clickable);
-                            } else {
-                                segment_views.push(label);
-                            }
-                        }
-
-                        if segment_views.len() == 1 {
-                            segment_views.pop().unwrap()
-                        } else {
-                            let keyed: Vec<KeyedView> = segment_views
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, view)| KeyedView::new(format!("segment-{index}"), view))
-                                .collect();
-                            StackPanel::new()
-                                .spacing(0.0)
-                                .keyed_children(keyed)
-                                .into()
-                        }
-                    };
-
-                    let mut bubble_children: Vec<KeyedView> = Vec::new();
-                    if let Some(sender) = sender_line {
-                        bubble_children.push(KeyedView::new("sender", sender));
                     }
-                    bubble_children.push(KeyedView::new("text", text_el));
-                    bubble_children.push(KeyedView::new("meta", meta));
-
-                    let bubble: View = Border::new()
-                        .background(bubble_bg)
-                        .corner_radius(7.0)
-                        .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
-                        .max_width(440.0)
-                        .content(
-                            StackPanel::new()
-                                .spacing(4.0)
-                                .keyed_children(bubble_children),
-                        )
-                        .into();
-
-                    let alignment = if msg.is_from_me {
-                        HorizontalAlignment::Right
+                    let panel = StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(4.0)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .margin(meta_margin)
+                        .keyed_children(meta_items);
+                    if inline_meta {
+                        panel
+                            .grid_column(1)
+                            .vertical_alignment(VerticalAlignment::Bottom)
                     } else {
-                        HorizontalAlignment::Left
-                    };
+                        panel
+                    }
+                };
+                let meta: View = meta_stack.into();
 
-                    let bubble_block: View = if !msg.is_deleted && !msg.reactions.is_empty() {
-                        let pills: Vec<KeyedView> = msg
-                            .reactions
-                            .iter()
+                let text_el: View = if msg.is_deleted {
+                    TextBlock::new()
+                        .text("🚫 This message was deleted")
+                        .font_size(14.0)
+                        .foreground(bubble_meta_color(scheme))
+                        .text_wrapping(TextWrapping::Wrap)
+                        .into()
+                } else {
+                    let mut segment_views: Vec<View> = Vec::new();
+                    for (segment_text, bold, is_link) in &segments {
+                        let foreground = if *is_link {
+                            link_text_color(scheme)
+                        } else {
+                            bubble_text_color(scheme)
+                        };
+                        let weight = if *bold {
+                            FontWeight::SEMI_BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        };
+                        let label: View = TextBlock::new()
+                            .text(segment_text)
+                            .font_size(14.0)
+                            .font_weight(weight)
+                            .foreground(foreground)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .into();
+                        if *is_link {
+                            let url = segment_text.clone();
+                            let clickable: View = Border::new()
+                                .background(Color::transparent())
+                                .horizontal_alignment(HorizontalAlignment::Left)
+                                .on_pointer_released(move |_| {
+                                    let _ = Command::new("rundll32.exe")
+                                        .args(["url.dll,FileProtocolHandler", &url])
+                                        .spawn();
+                                })
+                                .content(label)
+                                .into();
+                            segment_views.push(clickable);
+                        } else {
+                            segment_views.push(label);
+                        }
+                    }
+
+                    if segment_views.len() == 1 {
+                        segment_views.pop().unwrap()
+                    } else {
+                        let keyed: Vec<KeyedView> = segment_views
+                            .into_iter()
                             .enumerate()
-                            .map(|(idx, (emoji, count))| {
-                                let pill_text = if *count > 1 {
-                                    format!("{emoji} {count}")
-                                } else {
-                                    emoji.clone()
-                                };
-                                KeyedView::new(
-                                    format!("rxn-{idx}"),
-                                    Border::new()
-                                        .background(chat_list_background(scheme))
-                                        .corner_radius(10.0)
-                                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                                        .content(
-                                            TextBlock::new()
-                                                .text(&pill_text)
-                                                .font_size(11.0)
-                                                .foreground(ThemeBrush::PrimaryText),
-                                        ),
-                                )
-                            })
+                            .map(|(index, view)| KeyedView::new(format!("segment-{index}"), view))
                             .collect();
-                        let rxn_bar = StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(4.0)
-                            .horizontal_alignment(alignment)
-                            .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
-                            .keyed_children(pills);
                         StackPanel::new()
                             .spacing(0.0)
-                            .horizontal_alignment(alignment)
-                            .children((bubble, rxn_bar))
+                            .keyed_children(keyed)
+                            .into()
+                    }
+                };
+
+                let mut bubble_children: Vec<KeyedView> = Vec::new();
+                if let Some(sender) = sender_line {
+                    bubble_children.push(KeyedView::new("sender", sender));
+                }
+                if inline_meta {
+                    let body = Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
+                        .children((text_el, meta));
+                    bubble_children.push(KeyedView::new("body", body));
+                } else {
+                    bubble_children.push(KeyedView::new("text", text_el));
+                    bubble_children.push(KeyedView::new("meta", meta));
+                }
+
+                let bubble: View = Border::new()
+                    .background(bubble_bg)
+                    .border_brush(bubble_border_color(msg.is_from_me, scheme))
+                    .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                    .corner_radius(8.0)
+                    .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
+                    .max_width(520.0)
+                    .content(
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .keyed_children(bubble_children),
+                    )
+                    .into();
+
+                let alignment = if msg.is_from_me {
+                    HorizontalAlignment::Right
+                } else {
+                    HorizontalAlignment::Left
+                };
+
+                let bubble_block: View = if !msg.is_deleted && !msg.reactions.is_empty() {
+                    let (rxn_bg, rxn_border) = reaction_pill_colors(scheme);
+                    let pills: Vec<KeyedView> = msg
+                        .reactions
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (emoji, count))| {
+                            let pill_text = if *count > 1 {
+                                format!("{emoji} {count}")
+                            } else {
+                                emoji.clone()
+                            };
+                            KeyedView::new(
+                                format!("rxn-{idx}"),
+                                Border::new()
+                                    .background(rxn_bg)
+                                    .border_brush(rxn_border)
+                                    .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                                    .corner_radius(12.0)
+                                    .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+                                    .content(
+                                        TextBlock::new()
+                                            .text(&pill_text)
+                                            .font_size(12.0)
+                                            .foreground(ThemeBrush::PrimaryText),
+                                    ),
+                            )
+                        })
+                        .collect();
+                    let rxn_bar = StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(4.0)
+                        .horizontal_alignment(alignment)
+                        .margin(Thickness::new(8.0, -6.0, 8.0, 4.0))
+                        .keyed_children(pills);
+                    StackPanel::new()
+                        .spacing(0.0)
+                        .horizontal_alignment(alignment)
+                        .children((bubble, rxn_bar))
+                        .into()
+                } else {
+                    bubble
+                };
+
+                let row_content: View = if is_group && !msg.is_from_me {
+                    let avatar_slot: View = if is_first_in_group {
+                        let avatar_uri =
+                            msg.sender_avatar_uri.as_deref().unwrap_or(default_avatar);
+                        Border::new()
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                            .content(avatar_placeholder(avatar_uri, 32.0, 16.0, scheme))
                             .into()
                     } else {
-                        bubble
-                    };
-
-                    let row_content: View = if is_group && !msg.is_from_me {
-                        let avatar_slot: View = if is_first_in_group {
-                            let avatar_uri =
-                                msg.sender_avatar_uri.as_deref().unwrap_or(default_avatar);
-                            Border::new()
-                                .vertical_alignment(VerticalAlignment::Top)
-                                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-                                .content(avatar_placeholder(avatar_uri, 32.0, 16.0, scheme))
-                                .into()
-                        } else {
-                            Border::new()
-                                .width(32.0)
-                                .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-                                .content(TextBlock::new())
-                                .into()
-                        };
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .margin(Thickness::new(0.0, top_margin, 0.0, 0.0))
-                            .children((avatar_slot, bubble_block))
-                            .into()
-                    } else {
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .horizontal_alignment(alignment)
-                            .margin(Thickness::new(0.0, top_margin, 0.0, 0.0))
-                            .children((bubble_block,))
+                        Border::new()
+                            .width(32.0)
+                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                            .content(TextBlock::new())
                             .into()
                     };
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .margin(Thickness::new(0.0, top_margin, 0.0, 0.0))
+                        .children((avatar_slot, bubble_block))
+                        .into()
+                } else {
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .horizontal_alignment(alignment)
+                        .margin(Thickness::new(0.0, top_margin, 0.0, 0.0))
+                        .children((bubble_block,))
+                        .into()
+                };
 
-                    KeyedView::new(msg.id.clone(), row_content)
-                }));
+                bubbles.push(KeyedView::new(msg.id.clone(), row_content));
+            }
 
             Border::new()
                 .background(ThemeBrush::SolidBackground)
@@ -724,7 +812,7 @@ impl Component for MessageList {
                         .vertical_anchor_ratio(1.0)
                         .content(
                             Border::new()
-                                .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
+                                .padding(Thickness::new(24.0, 8.0, 24.0, 12.0))
                                 .content(
                                     ItemsRepeater::new()
                                         .vertical_alignment(VerticalAlignment::Bottom)
@@ -938,6 +1026,61 @@ mod tests {
         assert_eq!(
             group_sender_header_parts(&unknown_lid),
             ("Unknown contact".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn inline_meta_only_matches_short_single_line_text() {
+        assert!(is_inline_meta_candidate("Oi, tudo bem?", false, 1));
+        assert!(is_inline_meta_candidate("123456789012345678901234567890123456", false, 1));
+        assert!(!is_inline_meta_candidate("1234567890123456789012345678901234567", false, 1));
+        assert!(!is_inline_meta_candidate("linha 1\nlinha 2", false, 1));
+        assert!(!is_inline_meta_candidate("oi", true, 1));
+        assert!(!is_inline_meta_candidate("veja https://example.com", false, 2));
+    }
+
+    #[test]
+    fn date_header_formats_today_yesterday_and_dates() {
+        use chrono::TimeZone;
+        let today = chrono::Local::now().date_naive();
+        assert_eq!(date_header_for_timestamp(0, today), None);
+
+        let today_noon = chrono::Local
+            .from_local_datetime(&today.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            date_header_for_timestamp(today_noon, today),
+            Some((today.format("%Y-%m-%d").to_string(), "Today".to_string()))
+        );
+
+        let yesterday = today.pred_opt().unwrap();
+        let yesterday_noon = chrono::Local
+            .from_local_datetime(&yesterday.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            date_header_for_timestamp(yesterday_noon, today),
+            Some((
+                yesterday.format("%Y-%m-%d").to_string(),
+                "Yesterday".to_string()
+            ))
+        );
+
+        let older = yesterday.pred_opt().unwrap();
+        let older_noon = chrono::Local
+            .from_local_datetime(&older.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            date_header_for_timestamp(older_noon, today),
+            Some((
+                older.format("%Y-%m-%d").to_string(),
+                older.format("%d/%m/%Y").to_string()
+            ))
         );
     }
 }
