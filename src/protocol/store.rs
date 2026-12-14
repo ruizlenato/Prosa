@@ -153,6 +153,7 @@ impl Store {
             ",
         )?;
         self.ensure_column_is_deleted()?;
+        self.clean_group_sender_push_names()?;
         Ok(())
     }
 
@@ -169,6 +170,18 @@ impl Store {
                 [],
             )?;
         }
+        Ok(())
+    }
+
+    fn clean_group_sender_push_names(&self) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages
+             SET push_name = ''
+             WHERE chat_jid LIKE '%@g.us'
+               AND push_name != ''
+               AND push_name = (SELECT c.name FROM chats c WHERE c.jid = messages.chat_jid)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1491,5 +1504,105 @@ mod tests {
 
         let chats = store.get_chat_list();
         assert_eq!(chats[0].last_message.as_deref(), Some("This message was deleted"));
+    }
+
+    #[test]
+    fn cleans_group_name_from_message_push_name_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("messages.db");
+        let key = [0x55u8; 32];
+        let group = "120363000000000001@g.us";
+        let unknown_sender = "5511999990001@s.whatsapp.net";
+        let known_sender = "5511999990002@s.whatsapp.net";
+
+        {
+            let store = Store::open(&db_path, &key).unwrap();
+            store
+                .upsert_chat(
+                    &NewChat {
+                        jid: group.to_string(),
+                        name: "RCSP Group".to_string(),
+                        muted: false,
+                        pinned: false,
+                        last_message_time: 2000,
+                        archived: false,
+                    },
+                    false,
+                )
+                .unwrap();
+            store.upsert_push_name(known_sender, "Maria").unwrap();
+            store
+                .save_message(
+                    &NewMessage {
+                        id: "m_unknown".to_string(),
+                        chat_jid: group.to_string(),
+                        sender_jid: unknown_sender.to_string(),
+                        is_from_me: false,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some("hi".to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp: 1000,
+                        push_name: "RCSP Group".to_string(),
+                        edited_at: None,
+                        raw_proto: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            store
+                .save_message(
+                    &NewMessage {
+                        id: "m_known".to_string(),
+                        chat_jid: group.to_string(),
+                        sender_jid: known_sender.to_string(),
+                        is_from_me: false,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some("hey".to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp: 2000,
+                        push_name: "RCSP Group".to_string(),
+                        edited_at: None,
+                        raw_proto: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            store
+                .save_message(
+                    &NewMessage {
+                        id: "m_real".to_string(),
+                        chat_jid: group.to_string(),
+                        sender_jid: unknown_sender.to_string(),
+                        is_from_me: false,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some("yo".to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp: 3000,
+                        push_name: "Carlos".to_string(),
+                        edited_at: None,
+                        raw_proto: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            store.close().unwrap();
+        }
+
+        let reopened = Store::open(&db_path, &key).unwrap();
+        let msgs = reopened.get_recent_messages(group, 10);
+        assert_eq!(msgs.len(), 3);
+        let by_id = |id: &str| msgs.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(by_id("m_unknown").push_name, "");
+        assert_eq!(by_id("m_unknown").sender_name, "");
+        assert_eq!(by_id("m_known").push_name, "");
+        assert_eq!(by_id("m_known").sender_name, "Maria");
+        assert_eq!(by_id("m_real").push_name, "Carlos");
+        assert_eq!(by_id("m_real").sender_name, "Carlos");
     }
 }

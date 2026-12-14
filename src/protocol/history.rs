@@ -283,7 +283,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             let push_name = wmi
                 .push_name
                 .as_deref()
-                .unwrap_or(&name)
+                .unwrap_or("")
                 .to_string();
             let verified_biz_name = wmi
                 .verified_biz_name
@@ -463,5 +463,38 @@ mod tests {
                 timestamp_ms: 4321,
             })
         );
+    }
+
+    #[test]
+    fn group_history_message_without_push_name_stays_empty() {
+        let mut msg_body = wa::Message::default();
+        msg_body.conversation = Some("hello group".to_string());
+
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".to_string());
+        key.remote_jid = Some("120363000000000000@g.us".to_string());
+        key.participant = Some("5511999990000@s.whatsapp.net".to_string());
+
+        let mut wmi = wa::WebMessageInfo::default();
+        wmi.key = Some(key).into();
+        wmi.message = Some(msg_body).into();
+        wmi.message_timestamp = Some(1_700_000_000);
+        wmi.push_name = None;
+
+        let mut hs_msg = wa::HistorySyncMsg::default();
+        hs_msg.message = Some(wmi).into();
+
+        let mut conv = wa::Conversation::default();
+        conv.id = "120363000000000000@g.us".to_string();
+        conv.name = Some("Group Subject".to_string());
+        conv.messages = vec![hs_msg];
+
+        let mut hs = HistorySync::default();
+        hs.conversations = vec![conv];
+
+        let parsed = parse_history_sync(&hs);
+        assert_eq!(parsed.conversations.len(), 1);
+        assert_eq!(parsed.conversations[0].messages.len(), 1);
+        assert_eq!(parsed.conversations[0].messages[0].push_name, "");
     }
 }
