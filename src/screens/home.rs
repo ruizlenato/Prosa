@@ -6,6 +6,12 @@ use crate::screens::chat_row::avatar_placeholder;
 use crate::screens::{badge_fill, badge_text, layer_fill, secondary_text};
 use windows_reactor::*;
 
+const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
+const MIN_LEFT_PANEL_RATIO: f64 = 0.18;
+const MAX_LEFT_PANEL_RATIO: f64 = 0.55;
+const MIN_LEFT_PANEL_WIDTH: f64 = 280.0;
+const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
+
 #[derive(Clone)]
 pub struct HomeProps {
     pub chat_list: Vec<ChatListItem>,
@@ -41,6 +47,7 @@ pub enum HomeMessage {
     NavSelected(Option<String>),
     SearchChanged(String),
     SelectChat(String),
+    PanelMetrics(ScrollViewMetrics),
     DragStart,
     DragEnter(bool),
     DragEnd,
@@ -52,7 +59,10 @@ pub struct HomeScreen {
     selected_nav: String,
     search_text: String,
     selected_chat: Option<String>,
-    list_width: f64,
+    left_panel_ratio: f64,
+    panel_width: f64,
+    panel_probe: ElementRef<ScrollView>,
+    _panel_observation: ElementObservation,
     is_dragging: bool,
     on_chat_selected: Callback<String>,
 }
@@ -61,13 +71,19 @@ impl Component for HomeScreen {
     type Input = HomeProps;
     type Message = HomeMessage;
 
-    fn create(input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let panel_probe = ElementRef::new();
+        let observed = context.callback(HomeMessage::PanelMetrics);
+        let panel_observation = panel_probe.observe_view(move |metrics| observed.call(metrics));
         Self {
             pane_ready: false,
             selected_nav: "chats".to_string(),
             search_text: String::new(),
             selected_chat: None,
-            list_width: 340.0,
+            left_panel_ratio: DEFAULT_LEFT_PANEL_RATIO,
+            panel_width: 852.0,
+            panel_probe,
+            _panel_observation: panel_observation,
             is_dragging: false,
             on_chat_selected: input.on_chat_selected.clone(),
         }
@@ -90,6 +106,13 @@ impl Component for HomeScreen {
                 self.selected_chat = Some(jid.clone());
                 (self.on_chat_selected).call(jid);
             }
+            HomeMessage::PanelMetrics(metrics) => {
+                if metrics.viewport_width > 0.0
+                    && (metrics.viewport_width - self.panel_width).abs() > 0.5
+                {
+                    self.panel_width = metrics.viewport_width;
+                }
+            }
             HomeMessage::DragStart => self.is_dragging = true,
             HomeMessage::DragEnter(pressed) => {
                 if pressed {
@@ -99,7 +122,7 @@ impl Component for HomeScreen {
             HomeMessage::DragEnd => self.is_dragging = false,
             HomeMessage::DragMove(x) => {
                 if self.is_dragging {
-                    self.list_width = x.clamp(280.0, 500.0);
+                    self.left_panel_ratio = ratio_from_drag_x(self.panel_width, x);
                 }
             }
         }
@@ -133,6 +156,7 @@ impl Component for HomeScreen {
 
         let set_search_text = context.callback(HomeMessage::SearchChanged);
         let set_selected_chat = context.callback(HomeMessage::SelectChat);
+        let left_width = compute_left_panel_width(self.panel_width, self.left_panel_ratio);
 
         let content: View = if self.selected_nav == "channels" {
             let active: &Vec<ChatListItem> = &input.channel_list;
@@ -182,21 +206,12 @@ impl Component for HomeScreen {
                 scheme,
             );
 
-            let splitter = Border::new()
-                .width(1.5)
-                .background(layer_fill(scheme))
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .on_pointer_pressed(context.callback(|_| HomeMessage::DragStart))
-                .on_pointer_entered(context.callback(|info: PointerEventInfo| {
-                    HomeMessage::DragEnter(info.is_left_button_pressed)
-                }))
-                .content(TextBlock::new().text(""));
+            let splitter = panel_splitter(scheme, context);
 
             split_grid(
-                self.list_width,
-                (channel_list_panel, splitter.into(), channel_detail),
+                left_width,
+                &self.panel_probe,
+                (channel_list_panel, splitter, channel_detail),
                 context,
             )
         } else if self.selected_nav == "chats" {
@@ -248,21 +263,12 @@ impl Component for HomeScreen {
                 scheme,
             );
 
-            let splitter = Border::new()
-                .width(1.5)
-                .background(layer_fill(scheme))
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .on_pointer_pressed(context.callback(|_| HomeMessage::DragStart))
-                .on_pointer_entered(context.callback(|info: PointerEventInfo| {
-                    HomeMessage::DragEnter(info.is_left_button_pressed)
-                }))
-                .content(TextBlock::new().text(""));
+            let splitter = panel_splitter(scheme, context);
 
             split_grid(
-                self.list_width,
-                (chat_list_panel, splitter.into(), chat_detail),
+                left_width,
+                &self.panel_probe,
+                (chat_list_panel, splitter, chat_detail),
                 context,
             )
         } else {
@@ -372,11 +378,60 @@ fn profile_footer(scheme: ColorScheme, profile_uri: &str, pane_open: bool) -> Vi
     footer.into()
 }
 
+fn compute_left_panel_width(panel_width: f64, ratio: f64) -> f64 {
+    let max_px =
+        (panel_width * MAX_LEFT_PANEL_RATIO).clamp(MIN_LEFT_PANEL_WIDTH, MAX_LEFT_PANEL_WIDTH);
+    (panel_width * ratio).clamp(MIN_LEFT_PANEL_WIDTH, max_px)
+}
+
+fn ratio_from_drag_x(panel_width: f64, x: f64) -> f64 {
+    if panel_width <= 0.0 {
+        return DEFAULT_LEFT_PANEL_RATIO;
+    }
+    let max_px =
+        (panel_width * MAX_LEFT_PANEL_RATIO).clamp(MIN_LEFT_PANEL_WIDTH, MAX_LEFT_PANEL_WIDTH);
+    let clamped_px = x.clamp(MIN_LEFT_PANEL_WIDTH, max_px);
+    (clamped_px / panel_width).clamp(MIN_LEFT_PANEL_RATIO, MAX_LEFT_PANEL_RATIO)
+}
+
+fn panel_splitter(scheme: ColorScheme, context: &ViewContext<HomeScreen>) -> View {
+    Border::new()
+        .width(8.0)
+        .margin(Thickness::new(0.0, 0.0, -7.0, 0.0))
+        .background(Color::transparent())
+        .grid_column(1)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .on_pointer_pressed(context.callback(|_| HomeMessage::DragStart))
+        .on_pointer_entered(context.callback(|info: PointerEventInfo| {
+            HomeMessage::DragEnter(info.is_left_button_pressed)
+        }))
+        .content(
+            Border::new()
+                .width(1.0)
+                .background(layer_fill(scheme))
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .content(TextBlock::new().text("")),
+        )
+        .into()
+}
+
 fn split_grid(
     list_width: f64,
+    panel_probe: &ElementRef<ScrollView>,
     children: (View, View, View),
     context: &ViewContext<HomeScreen>,
 ) -> View {
+    let probe: View = ScrollView::new()
+        .element_ref(panel_probe)
+        .grid_column(0)
+        .grid_column_span(3)
+        .height(0.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Top)
+        .into();
+
     Border::new()
         .on_pointer_moved(context.callback(|info: PointerEventInfo| {
             HomeMessage::DragMove(info.x)
@@ -389,7 +444,7 @@ fn split_grid(
                     GridLength::Auto,
                     GridLength::STAR,
                 ])
-                .children(children),
+                .children((probe, children.0, children.1, children.2)),
         )
         .into()
 }
@@ -440,4 +495,26 @@ fn nav_item(
                 .children((label, badge)),
         )
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn left_panel_width_scales_proportionally_and_clamps() {
+        assert!((compute_left_panel_width(900.0, 0.36) - 324.0).abs() < 0.01);
+        assert!((compute_left_panel_width(1280.0, 0.36) - 460.8).abs() < 0.01);
+        assert!((compute_left_panel_width(1920.0, 0.36) - 540.0).abs() < 0.01);
+        assert!((compute_left_panel_width(600.0, 0.36) - 280.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn drag_x_updates_and_clamps_left_panel_ratio() {
+        let ratio = ratio_from_drag_x(1000.0, 400.0);
+        assert!((ratio - 0.40).abs() < 0.001);
+        assert!((ratio_from_drag_x(1000.0, 100.0) - 0.28).abs() < 0.001);
+        assert!((ratio_from_drag_x(1000.0, 900.0) - 0.54).abs() < 0.001);
+        assert!((ratio_from_drag_x(0.0, 400.0) - DEFAULT_LEFT_PANEL_RATIO).abs() < 0.001);
+    }
 }
