@@ -1,7 +1,7 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
 use crate::protocol::models::ChatListItem;
 use crate::screens::chat_detail::media_label;
-use crate::screens::{contact_display_title, image, secondary_text, subtle_fill};
+use crate::screens::{contact_display_title, image, jid_phone, secondary_text, subtle_fill};
 use windows_reactor::*;
 
 fn format_timestamp(ts_ms: i64) -> String {
@@ -198,6 +198,25 @@ pub(crate) fn avatar_placeholder(
         .into()
 }
 
+fn group_sender_prefix(item: &ChatListItem) -> Option<String> {
+    if !item.jid.ends_with("@g.us") || item.last_is_from_me {
+        return None;
+    }
+    if !item.last_sender_name.is_empty() {
+        return Some(if item.last_sender_saved {
+            format!("{}: ", item.last_sender_name)
+        } else {
+            format!("~ {}: ", item.last_sender_name)
+        });
+    }
+    let phone = jid_phone(&item.last_sender_jid);
+    if phone.is_empty() {
+        None
+    } else {
+        Some(format!("{phone}: "))
+    }
+}
+
 pub fn chat_row(
     item: ChatListItem,
     fallback_uri: &str,
@@ -207,18 +226,7 @@ pub fn chat_row(
 ) -> View {
     let display_name = contact_display_title(&item.jid, &item.display_name, item.contact_saved);
     let preview = preview_text(&item);
-    let sender_prefix = if item.jid.ends_with("@g.us")
-        && !item.last_is_from_me
-        && !item.last_sender_name.is_empty()
-    {
-        Some(if item.last_sender_saved {
-            format!("{}: ", item.last_sender_name)
-        } else {
-            format!("~ {}: ", item.last_sender_name)
-        })
-    } else {
-        None
-    };
+    let sender_prefix = group_sender_prefix(&item);
     let timestamp = format_timestamp(item.last_message_timestamp);
     let unread = item.unread_count;
 
@@ -399,9 +407,62 @@ pub fn chat_row(
 mod tests {
     use super::*;
 
+    fn sample_chat_item(jid: &str) -> ChatListItem {
+        ChatListItem {
+            jid: jid.to_string(),
+            display_name: "Chat".to_string(),
+            contact_saved: false,
+            muted: false,
+            pinned: false,
+            last_message_timestamp: 1000,
+            last_message: Some("Hello".to_string()),
+            last_media_type: "text".to_string(),
+            last_sender_name: String::new(),
+            last_sender_jid: String::new(),
+            last_sender_saved: false,
+            last_is_from_me: false,
+            last_is_delivered: false,
+            last_is_read: false,
+            unread_count: 0,
+            avatar_uri: None,
+        }
+    }
+
     #[test]
     fn format_timestamp_handles_non_positive_values() {
         assert_eq!(format_timestamp(0), "");
         assert_eq!(format_timestamp(-1), "");
+    }
+
+    #[test]
+    fn group_sender_prefix_falls_back_to_pn_phone_without_leaking_lid() {
+        let mut saved = sample_chat_item("120363000000000001@g.us");
+        saved.last_sender_name = "Ana".to_string();
+        saved.last_sender_saved = true;
+        assert_eq!(group_sender_prefix(&saved).as_deref(), Some("Ana: "));
+
+        let mut unsaved = sample_chat_item("120363000000000001@g.us");
+        unsaved.last_sender_name = "Ana".to_string();
+        assert_eq!(group_sender_prefix(&unsaved).as_deref(), Some("~ Ana: "));
+
+        let mut nameless_pn = sample_chat_item("120363000000000001@g.us");
+        nameless_pn.last_sender_jid = "5511999887766@s.whatsapp.net".to_string();
+        assert_eq!(
+            group_sender_prefix(&nameless_pn).as_deref(),
+            Some("+55 11 99988-7766: ")
+        );
+
+        let mut nameless_lid = sample_chat_item("120363000000000001@g.us");
+        nameless_lid.last_sender_jid = "123456789012345@lid".to_string();
+        assert_eq!(group_sender_prefix(&nameless_lid), None);
+
+        let mut from_me = nameless_pn.clone();
+        from_me.last_is_from_me = true;
+        assert_eq!(group_sender_prefix(&from_me), None);
+
+        let mut dm = sample_chat_item("5511999887766@s.whatsapp.net");
+        dm.last_sender_name = "Ana".to_string();
+        dm.last_sender_jid = "5511999887766@s.whatsapp.net".to_string();
+        assert_eq!(group_sender_prefix(&dm), None);
     }
 }

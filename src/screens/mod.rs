@@ -115,7 +115,7 @@ pub(crate) fn intl_phone(digits: &str) -> String {
     }
 }
 
-fn jid_phone(jid: &str) -> String {
+pub(crate) fn jid_phone(jid: &str) -> String {
     if !crate::protocol::contacts::is_pn_jid(jid) {
         return String::new();
     }

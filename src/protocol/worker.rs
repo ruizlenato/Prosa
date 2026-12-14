@@ -1100,6 +1100,9 @@ impl Worker {
                         if let Some(ref biz_name) = msg.verified_biz_name {
                             let _ = store.set_chat_name(&chat_jid, biz_name, false);
                         }
+                        if !msg.is_from_me && !msg.push_name.is_empty() {
+                            let _ = store.upsert_push_name(&sender_jid, &msg.push_name);
+                        }
                         let early = early_events.take_receipt(&chat_jid, &msg.id);
                         let kind_str = msg.kind.as_str().to_string();
                         let msg_id = msg.id.clone();
