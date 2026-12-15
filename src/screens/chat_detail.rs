@@ -3,6 +3,7 @@ use crate::protocol::models::{MessageItem, MessageKind, TypingKind, TypingPartic
 use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
 use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, layer_fill, secondary_text, sender_color};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use windows_composition::{
     BorderMode, CompositionColor, CompositionColorBrush, Compositor, Vector2, Vector3,
@@ -464,7 +465,7 @@ impl Component for TypingBubble {
 #[derive(Clone)]
 struct MessageListProps {
     chat_jid: String,
-    messages: Vec<MessageItem>,
+    messages: Arc<[MessageItem]>,
     open_generation: u64,
     has_older: bool,
     typing: Vec<TypingParticipant>,
@@ -475,7 +476,7 @@ struct MessageListProps {
 impl PartialEq for MessageListProps {
     fn eq(&self, other: &Self) -> bool {
         self.chat_jid == other.chat_jid
-            && self.messages == other.messages
+            && (Arc::ptr_eq(&self.messages, &other.messages) || self.messages == other.messages)
             && self.open_generation == other.open_generation
             && self.has_older == other.has_older
             && self.typing == other.typing
@@ -1076,7 +1077,7 @@ fn composer_icon_button(glyph: &str, col: i32, right_margin: f64, scheme: ColorS
 pub fn chat_detail(
     selected_chat_name: Option<&str>,
     selected_chat_avatar: Option<&str>,
-    messages: &[MessageItem],
+    messages: &Arc<[MessageItem]>,
     messages_open_generation: u64,
     has_older: bool,
     typing: &[TypingParticipant],
@@ -1143,7 +1144,7 @@ pub fn chat_detail(
 
         let messages_list = View::component::<MessageList>(MessageListProps {
             chat_jid: chat_jid.to_string(),
-            messages: messages.to_vec(),
+            messages: Arc::clone(messages),
             open_generation: messages_open_generation,
             has_older,
             typing: typing.to_vec(),

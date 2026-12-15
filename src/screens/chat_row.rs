@@ -4,7 +4,7 @@ use crate::screens::chat_detail::media_label;
 use crate::screens::{contact_display_title, image, jid_phone, secondary_text, subtle_fill};
 use windows_reactor::*;
 
-fn format_timestamp(ts_ms: i64) -> String {
+fn format_timestamp(ts_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
@@ -12,7 +12,6 @@ fn format_timestamp(ts_ms: i64) -> String {
         Some(dt) => dt.with_timezone(&chrono::Local),
         None => return String::new(),
     };
-    let now = chrono::Local::now();
     let diff_days = (now - dt).num_days();
     if diff_days == 0 {
         dt.format("%H:%M").to_string()
@@ -259,18 +258,19 @@ fn group_sender_prefix(item: &ChatListItem) -> Option<String> {
 }
 
 pub fn chat_row(
-    item: ChatListItem,
+    item: &ChatListItem,
     typing: &[TypingParticipant],
     fallback_uri: &str,
     is_selected: bool,
+    now: chrono::DateTime<chrono::Local>,
     scheme: ColorScheme,
     set_selected_chat: &Callback<String>,
 ) -> View {
     let display_name = contact_display_title(&item.jid, &item.display_name, item.contact_saved);
     let typing_text = typing_preview_text(&item.jid, typing);
-    let preview = preview_text(&item);
-    let sender_prefix = group_sender_prefix(&item);
-    let timestamp = format_timestamp(item.last_message_timestamp);
+    let preview = preview_text(item);
+    let sender_prefix = group_sender_prefix(item);
+    let timestamp = format_timestamp(item.last_message_timestamp, now);
     let unread = item.unread_count;
 
     let unread_badge: View = if unread > 0 {
@@ -484,8 +484,9 @@ mod tests {
 
     #[test]
     fn format_timestamp_handles_non_positive_values() {
-        assert_eq!(format_timestamp(0), "");
-        assert_eq!(format_timestamp(-1), "");
+        let now = chrono::Local::now();
+        assert_eq!(format_timestamp(0, now), "");
+        assert_eq!(format_timestamp(-1, now), "");
     }
 
     #[test]

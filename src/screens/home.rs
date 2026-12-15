@@ -1,6 +1,7 @@
 use crate::components::assets::default_avatar_uri;
 use crate::protocol::models::{ChatListItem, MessageItem, TypingParticipant};
 use std::collections::HashMap;
+use std::sync::Arc;
 use crate::screens::chat_detail;
 use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
@@ -15,12 +16,12 @@ const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
 
 #[derive(Clone)]
 pub struct HomeProps {
-    pub chat_list: Vec<ChatListItem>,
-    pub channel_list: Vec<ChatListItem>,
-    pub typing_by_chat: HashMap<String, Vec<TypingParticipant>>,
+    pub chat_list: Arc<[ChatListItem]>,
+    pub channel_list: Arc<[ChatListItem]>,
+    pub typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     pub profile_picture_url: Option<String>,
     pub render_gen: u64,
-    pub messages: Vec<MessageItem>,
+    pub messages: Arc<[MessageItem]>,
     pub messages_open_generation: u64,
     pub has_older: bool,
     pub left_panel_ratio: f64,
@@ -33,12 +34,14 @@ pub struct HomeProps {
 
 impl PartialEq for HomeProps {
     fn eq(&self, other: &Self) -> bool {
-        self.chat_list == other.chat_list
-            && self.channel_list == other.channel_list
-            && self.typing_by_chat == other.typing_by_chat
+        (Arc::ptr_eq(&self.chat_list, &other.chat_list) || self.chat_list == other.chat_list)
+            && (Arc::ptr_eq(&self.channel_list, &other.channel_list)
+                || self.channel_list == other.channel_list)
+            && (Arc::ptr_eq(&self.typing_by_chat, &other.typing_by_chat)
+                || self.typing_by_chat == other.typing_by_chat)
             && self.profile_picture_url == other.profile_picture_url
             && self.render_gen == other.render_gen
-            && self.messages == other.messages
+            && (Arc::ptr_eq(&self.messages, &other.messages) || self.messages == other.messages)
             && self.messages_open_generation == other.messages_open_generation
             && self.has_older == other.has_older
             && (self.left_panel_ratio - other.left_panel_ratio).abs() < 0.0001
@@ -189,7 +192,7 @@ impl Component for HomeScreen {
         let left_width = compute_left_panel_width(self.panel_width, self.left_panel_ratio);
 
         let content: View = if self.selected_nav == "channels" {
-            let active: &Vec<ChatListItem> = &input.channel_list;
+            let active: &[ChatListItem] = &input.channel_list;
 
             let selected_chat_name = self.selected_chat.as_ref().and_then(|jid| {
                 active
@@ -214,16 +217,16 @@ impl Component for HomeScreen {
                 })
                 .unwrap_or(false);
 
-            let channel_list_panel = chat_list::chat_list_panel(
-                "Canais",
-                &input.channel_list,
-                &input.typing_by_chat,
-                &self.search_text,
-                &set_search_text,
-                &self.selected_chat,
-                &set_selected_chat,
+            let channel_list_panel = View::component::<chat_list::ChatListPanel>(chat_list::ChatListPanelProps {
+                title: "Canais".to_string(),
+                chats: Arc::clone(&input.channel_list),
+                typing_by_chat: Arc::clone(&input.typing_by_chat),
+                search_text: self.search_text.clone(),
+                selected_chat: self.selected_chat.clone(),
                 scheme,
-            );
+                set_search_text: set_search_text.clone(),
+                set_selected_chat: set_selected_chat.clone(),
+            });
 
             let selected_typing = self
                 .selected_chat
@@ -280,16 +283,16 @@ impl Component for HomeScreen {
                 })
                 .unwrap_or(false);
 
-            let chat_list_panel = chat_list::chat_list_panel(
-                "Chats",
-                &input.chat_list,
-                &input.typing_by_chat,
-                &self.search_text,
-                &set_search_text,
-                &self.selected_chat,
-                &set_selected_chat,
+            let chat_list_panel = View::component::<chat_list::ChatListPanel>(chat_list::ChatListPanelProps {
+                title: "Chats".to_string(),
+                chats: Arc::clone(&input.chat_list),
+                typing_by_chat: Arc::clone(&input.typing_by_chat),
+                search_text: self.search_text.clone(),
+                selected_chat: self.selected_chat.clone(),
                 scheme,
-            );
+                set_search_text,
+                set_selected_chat,
+            });
 
             let selected_typing = self
                 .selected_chat

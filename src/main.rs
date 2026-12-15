@@ -55,11 +55,11 @@ struct ProsaApp {
     error: Option<String>,
     sync_total: i32,
     sync_completed_count: i32,
-    chat_list: Vec<ChatListItem>,
-    channel_list: Vec<ChatListItem>,
-    typing_by_chat: HashMap<String, Vec<TypingParticipant>>,
+    chat_list: Arc<[ChatListItem]>,
+    channel_list: Arc<[ChatListItem]>,
+    typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     profile_picture_url: Option<String>,
-    messages: Vec<MessageItem>,
+    messages: Arc<[MessageItem]>,
     selected_chat_jid: Option<String>,
     chat_open_generation: u64,
     messages_open_generation: u64,
@@ -88,9 +88,9 @@ impl ProsaApp {
                         self.screen = AppScreen::Welcome;
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
-                        self.chat_list.clear();
-                        self.typing_by_chat.clear();
-                        self.messages.clear();
+                        self.chat_list = Arc::from([]);
+                        self.typing_by_chat = Arc::new(HashMap::new());
+                        self.messages = Arc::from([]);
                         self.selected_chat_jid = None;
                     }
                     LinkStatus::Starting | LinkStatus::Connecting => {
@@ -120,12 +120,12 @@ impl ProsaApp {
                         self.error = Some(msg);
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
-                        self.typing_by_chat.clear();
+                        self.typing_by_chat = Arc::new(HashMap::new());
                         self.screen = AppScreen::Welcome;
                     }
                 },
                 BackendEvent::ChatsUpdated(chats) => {
-                    self.chat_list = chats;
+                    self.chat_list = Arc::from(chats);
                 }
                 BackendEvent::ProfilePictureUpdated(uri) => {
                     self.profile_picture_url = uri;
@@ -139,7 +139,7 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = messages;
+                        self.messages = Arc::from(messages);
                         self.messages_open_generation = generation;
                         self.older_available = older_available;
                     }
@@ -153,7 +153,7 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = messages;
+                        self.messages = Arc::from(messages);
                         self.older_available = older_available;
                     }
                 }
@@ -173,8 +173,8 @@ impl ProsaApp {
                                 .into_iter()
                                 .filter(|m| !existing.contains(m.id.as_str()))
                                 .collect();
-                            merged.append(&mut self.messages);
-                            self.messages = merged;
+                            merged.extend(self.messages.iter().cloned());
+                            self.messages = Arc::from(merged);
                         }
                         self.older_available = older_available;
                     }
@@ -189,7 +189,7 @@ impl ProsaApp {
                     self.sync_completed_count = completed;
                 }
                 BackendEvent::ChatPresenceChanged(typing) => {
-                    self.typing_by_chat = typing;
+                    self.typing_by_chat = Arc::new(typing);
                 }
                 BackendEvent::LeftPanelRatioLoaded(ratio) => {
                     self.left_panel_ratio = ratio;
@@ -224,11 +224,11 @@ impl Component for ProsaApp {
             error: None,
             sync_total: 0,
             sync_completed_count: 0,
-            chat_list: Vec::new(),
-            channel_list: Vec::new(),
-            typing_by_chat: HashMap::new(),
+            chat_list: Arc::from([]),
+            channel_list: Arc::from([]),
+            typing_by_chat: Arc::new(HashMap::new()),
             profile_picture_url: None,
-            messages: Vec::new(),
+            messages: Arc::from([]),
             selected_chat_jid: None,
             chat_open_generation: 0,
             messages_open_generation: 0,
@@ -346,12 +346,12 @@ impl Component for ProsaApp {
                 let older_cb = context.callback(Message::LoadOlder);
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
-                    chat_list: self.chat_list.clone(),
-                    channel_list: self.channel_list.clone(),
-                    typing_by_chat: self.typing_by_chat.clone(),
+                    chat_list: Arc::clone(&self.chat_list),
+                    channel_list: Arc::clone(&self.channel_list),
+                    typing_by_chat: Arc::clone(&self.typing_by_chat),
                     profile_picture_url: self.profile_picture_url.clone(),
                     render_gen: self.render_gen,
-                    messages: self.messages.clone(),
+                    messages: Arc::clone(&self.messages),
                     messages_open_generation: self.messages_open_generation,
                     has_older: self.older_available,
                     left_panel_ratio: self.left_panel_ratio,

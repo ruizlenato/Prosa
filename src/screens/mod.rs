@@ -6,6 +6,8 @@ pub mod loading;
 pub mod login;
 pub mod welcome;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use windows_reactor::*;
 
 pub(crate) fn secondary_text(scheme: ColorScheme) -> Color {
@@ -106,13 +108,27 @@ pub(crate) fn intl_phone(digits: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    thread_local! {
+        static PHONE_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    }
+    if let Some(cached) = PHONE_CACHE.with(|cache| cache.borrow().get(&trimmed).cloned()) {
+        return cached;
+    }
     let candidate = format!("+{trimmed}");
-    match candidate.parse::<rlibphonenumber::PhoneNumber>() {
+    let formatted = match candidate.parse::<rlibphonenumber::PhoneNumber>() {
         Ok(number) => number
             .format_as(rlibphonenumber::PhoneNumberFormat::International)
             .to_string(),
         Err(_) => candidate,
-    }
+    };
+    PHONE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 2048 {
+            map.clear();
+        }
+        map.insert(trimmed, formatted.clone());
+    });
+    formatted
 }
 
 pub(crate) fn jid_phone(jid: &str) -> String {
