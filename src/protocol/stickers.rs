@@ -111,8 +111,19 @@ fn uri_cache() -> &'static RwLock<HashMap<String, UriPair>> {
 pub fn sticker_dir() -> PathBuf {
     STICKER_DIR
         .get_or_init(|| {
-            let dir = super::worker::base_dir().join("stickers");
-            let _ = std::fs::create_dir_all(&dir);
+            let base = super::worker::base_dir();
+            let media_dir = base.join("media");
+            let dir = media_dir.join("stickers");
+            let legacy_dir = base.join("stickers");
+            if legacy_dir.exists() && !dir.exists() {
+                let _ = std::fs::create_dir_all(&media_dir);
+                if std::fs::rename(&legacy_dir, &dir).is_err() {
+                    let _ = std::fs::create_dir_all(&dir);
+                }
+            } else {
+                let _ = std::fs::create_dir_all(&dir);
+            }
+            super::worker::hide_directory(&dir);
             dir
         })
         .clone()
@@ -194,6 +205,11 @@ pub fn clear_sticker_cache() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    let legacy_dir = super::worker::base_dir().join("stickers");
+    if legacy_dir.exists() {
+        let _ = std::fs::remove_dir_all(&legacy_dir);
+    }
+    super::worker::hide_directory(&dir);
 }
 
 pub fn inspect_sticker_proto(message_id: &str, raw_proto: &[u8]) -> Option<StickerMeta> {
@@ -870,5 +886,10 @@ mod tests {
         assert_eq!(frames.len(), 24);
         assert_eq!(frames[0].buffer().width(), MAX_ANIMATED_DIM);
         assert_eq!(frames[0].buffer().height(), MAX_ANIMATED_DIM);
+    }
+
+    #[test]
+    fn sticker_dir_lives_under_media_folder() {
+        assert!(sticker_dir().ends_with(Path::new("media").join("stickers")));
     }
 }

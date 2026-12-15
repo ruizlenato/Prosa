@@ -2179,6 +2179,26 @@ pub(crate) fn base_dir() -> PathBuf {
     base
 }
 
+pub(crate) fn hide_directory(path: &Path) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_FLAGS_AND_ATTRIBUTES,
+        GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::core::HSTRING;
+
+    let wide = HSTRING::from(path.as_os_str());
+    let extra = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0;
+    let current = unsafe { GetFileAttributesW(&wide) };
+    let next = if current == INVALID_FILE_ATTRIBUTES {
+        extra
+    } else {
+        current | extra
+    };
+    if current != next {
+        let _ = unsafe { SetFileAttributesW(&wide, FILE_FLAGS_AND_ATTRIBUTES(next)) };
+    }
+}
+
 pub fn device_db_path() -> PathBuf {
     base_dir().join("device.db")
 }
@@ -2307,5 +2327,22 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert!(remaining.contains_key("b@s.whatsapp.net"));
         assert!(!prune_typing_map(&mut states, now));
+    }
+
+    #[test]
+    fn hide_directory_sets_hidden_and_not_indexed_attributes() {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, GetFileAttributesW,
+            INVALID_FILE_ATTRIBUTES,
+        };
+        use windows::core::HSTRING;
+
+        let dir = tempfile::tempdir().unwrap();
+        hide_directory(dir.path());
+        let wide = HSTRING::from(dir.path().as_os_str());
+        let attrs = unsafe { GetFileAttributesW(&wide) };
+        assert_ne!(attrs, INVALID_FILE_ATTRIBUTES);
+        assert_ne!(attrs & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert_ne!(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0, 0);
     }
 }

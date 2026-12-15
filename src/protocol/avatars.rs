@@ -127,6 +127,7 @@ pub fn avatar_dir() -> PathBuf {
                 .join("media")
                 .join("profile_photos");
             let _ = std::fs::create_dir_all(&dir);
+            super::worker::hide_directory(&dir);
             dir
         })
         .clone()
@@ -192,6 +193,7 @@ pub fn clear_avatar_cache() {
     let dir = avatar_dir();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
+    super::worker::hide_directory(&dir);
     if let Ok(mut cache) = uri_cache().write() {
         cache.clear();
     }
