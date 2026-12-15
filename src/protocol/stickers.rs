@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, mpsc};
 
+use flate2::read::{DeflateDecoder, GzDecoder};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, Frame, ImageFormat};
+use image::{AnimationDecoder, Delay, Frame, ImageFormat, RgbaImage};
+use rasterlottie::{Animation, RenderConfig, Renderer, Rgba8, SupportProfile};
 use whatsapp_rust::Client;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
@@ -14,6 +16,7 @@ use whatsapp_rust::waproto::whatsapp::message::sticker_message::Audio as Sticker
 
 const MAX_STICKER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STICKER_FRAMES: usize = 180;
+const MAX_LOTTIE_FRAMES: usize = 90;
 const MAX_ANIMATED_DIM: u32 = 200;
 const MAX_STATIC_DIM: u32 = 256;
 pub const MAX_CONCURRENT_STICKERS: usize = 4;
@@ -267,6 +270,255 @@ pub(crate) fn transcode_webp_sticker(bytes: &[u8]) -> Option<(&'static str, Vec<
     Some(("png", out))
 }
 
+fn read_bounded<R: Read>(reader: R, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut out).ok()?;
+    if out.len() > limit {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn decompress_zip_entry(method: u16, compressed: &[u8]) -> Option<Vec<u8>> {
+    match method {
+        0 => (compressed.len() <= MAX_STICKER_BYTES).then(|| compressed.to_vec()),
+        8 => read_bounded(DeflateDecoder::new(compressed), MAX_STICKER_BYTES),
+        _ => None,
+    }
+}
+
+fn extract_json_from_zip(bytes: &[u8]) -> Option<String> {
+    let min_eocd = 22usize;
+    let search_start = bytes.len().saturating_sub(min_eocd + 65535);
+    let search_end = bytes.len().saturating_sub(min_eocd);
+    let mut eocd = None;
+    for i in (search_start..=search_end).rev() {
+        if bytes.get(i..i + 4) == Some([0x50, 0x4B, 0x05, 0x06].as_slice()) {
+            eocd = Some(i);
+            break;
+        }
+    }
+
+    let mut fallback_json: Option<String> = None;
+
+    if let Some(eocd_off) = eocd {
+        let cd_size = read_u32_le(bytes, eocd_off + 12)? as usize;
+        let cd_offset = read_u32_le(bytes, eocd_off + 16)? as usize;
+        let cd_end = cd_offset.checked_add(cd_size)?;
+        if cd_end <= bytes.len() {
+            let mut pos = cd_offset;
+            while pos + 46 <= cd_end {
+                if bytes.get(pos..pos + 4) != Some([0x50, 0x4B, 0x01, 0x02].as_slice()) {
+                    break;
+                }
+                let method = read_u16_le(bytes, pos + 10)?;
+                let comp_size = read_u32_le(bytes, pos + 20)? as usize;
+                let uncomp_size = read_u32_le(bytes, pos + 24)? as usize;
+                let name_len = read_u16_le(bytes, pos + 28)? as usize;
+                let extra_len = read_u16_le(bytes, pos + 30)? as usize;
+                let comment_len = read_u16_le(bytes, pos + 32)? as usize;
+                let local_off = read_u32_le(bytes, pos + 42)? as usize;
+
+                let next = pos + 46 + name_len + extra_len + comment_len;
+                if next > cd_end {
+                    break;
+                }
+                let name = std::str::from_utf8(bytes.get(pos + 46..pos + 46 + name_len)?).ok();
+                pos = next;
+
+                let Some(name) = name else { continue };
+                if !name.to_ascii_lowercase().ends_with(".json")
+                    || uncomp_size > MAX_STICKER_BYTES
+                    || bytes.get(local_off..local_off + 4)
+                        != Some([0x50, 0x4B, 0x03, 0x04].as_slice())
+                {
+                    continue;
+                }
+                let lh_name_len = read_u16_le(bytes, local_off + 26)? as usize;
+                let lh_extra_len = read_u16_le(bytes, local_off + 28)? as usize;
+                let data_start = local_off
+                    .checked_add(30)?
+                    .checked_add(lh_name_len)?
+                    .checked_add(lh_extra_len)?;
+                let data_end = data_start.checked_add(comp_size)?;
+                let Some(compressed) = bytes.get(data_start..data_end) else {
+                    continue;
+                };
+                if let Some(raw) = decompress_zip_entry(method, compressed)
+                    && let Ok(text) = String::from_utf8(raw)
+                {
+                    if !name.eq_ignore_ascii_case("manifest.json") {
+                        return Some(text);
+                    }
+                    fallback_json = Some(text);
+                }
+            }
+            return fallback_json;
+        }
+    }
+
+    let mut pos = 0usize;
+    while pos + 30 <= bytes.len()
+        && bytes.get(pos..pos + 4) == Some([0x50, 0x4B, 0x03, 0x04].as_slice())
+    {
+        let flags = read_u16_le(bytes, pos + 6)?;
+        let method = read_u16_le(bytes, pos + 8)?;
+        let comp_size = read_u32_le(bytes, pos + 18)? as usize;
+        let uncomp_size = read_u32_le(bytes, pos + 22)? as usize;
+        let name_len = read_u16_le(bytes, pos + 26)? as usize;
+        let extra_len = read_u16_le(bytes, pos + 28)? as usize;
+        if flags & 0x08 != 0 || comp_size == 0 {
+            break;
+        }
+        let data_start = pos.checked_add(30)?.checked_add(name_len)?.checked_add(extra_len)?;
+        let data_end = data_start.checked_add(comp_size)?;
+        let Some(compressed) = bytes.get(data_start..data_end) else {
+            break;
+        };
+        let name = std::str::from_utf8(bytes.get(pos + 30..pos + 30 + name_len)?).ok();
+        pos = data_end;
+        if let Some(name) = name
+            && name.to_ascii_lowercase().ends_with(".json")
+            && uncomp_size <= MAX_STICKER_BYTES
+            && let Some(raw) = decompress_zip_entry(method, compressed)
+            && let Ok(text) = String::from_utf8(raw)
+        {
+            if !name.eq_ignore_ascii_case("manifest.json") {
+                return Some(text);
+            }
+            fallback_json = Some(text);
+        }
+    }
+    fallback_json
+}
+
+fn extract_lottie_json(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_STICKER_BYTES {
+        return None;
+    }
+    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return extract_json_from_zip(bytes);
+    }
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        let decompressed = read_bounded(GzDecoder::new(bytes), MAX_STICKER_BYTES)?;
+        if decompressed.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+            return extract_json_from_zip(&decompressed);
+        }
+        let trimmed = decompressed
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|i| &decompressed[i..])?;
+        if trimmed.first() == Some(&b'{') {
+            return String::from_utf8(decompressed).ok();
+        }
+        return None;
+    }
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])?;
+    if trimmed.first() == Some(&b'{') {
+        return String::from_utf8(bytes.to_vec()).ok();
+    }
+    None
+}
+
+fn unpremultiply_rgba(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    out
+}
+
+pub(crate) fn transcode_lottie_sticker(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    let json = extract_lottie_json(bytes)?;
+    let animation = Animation::from_json_str(&json).ok()?;
+    let max_dim = animation.width.max(animation.height).max(1) as f32;
+    let scale = (MAX_ANIMATED_DIM as f32 / max_dim).clamp(0.01, 1.0);
+
+    let mut profile = SupportProfile::default();
+    profile.allow_effects = true;
+    profile.allow_unknown_shape_items = true;
+    let prepared = Renderer::new(profile).prepare(&animation).ok()?;
+    let config = RenderConfig::new(Rgba8::TRANSPARENT, scale);
+    let mut pixmap = prepared.new_scratch_pixmap_for_config(config).ok()?;
+    let width = pixmap.width();
+    let height = pixmap.height();
+
+    let total_frames = animation.duration_frames().max(0.0);
+    let fps = if animation.frame_rate.is_finite() && animation.frame_rate > 0.0 {
+        animation.frame_rate
+    } else {
+        30.0
+    };
+    let duration_secs = total_frames / fps;
+    let frame_count = if total_frames <= 1.0 || duration_secs <= 0.0 {
+        1usize
+    } else {
+        ((duration_secs * 24.0).round() as usize).clamp(2, MAX_LOTTIE_FRAMES)
+    };
+
+    if frame_count <= 1 {
+        prepared
+            .render_frame_into_pixmap(animation.in_point, config, &mut pixmap)
+            .ok()?;
+        let rgba = RgbaImage::from_raw(width, height, unpremultiply_rgba(pixmap.data()))?;
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .ok()?;
+        return Some(("png", out));
+    }
+
+    let delay_ms = ((duration_secs * 1000.0) / frame_count as f32)
+        .round()
+        .clamp(20.0, 5000.0) as u32;
+    let span = (animation.out_point - animation.in_point).max(0.0);
+    let mut frames = Vec::with_capacity(frame_count);
+    for idx in 0..frame_count {
+        let t = idx as f32 / frame_count as f32;
+        let frame_num = animation.in_point + span * t;
+        prepared
+            .render_frame_into_pixmap(frame_num, config, &mut pixmap)
+            .ok()?;
+        let rgba = RgbaImage::from_raw(width, height, unpremultiply_rgba(pixmap.data()))?;
+        frames.push(Frame::from_parts(
+            rgba,
+            0,
+            0,
+            Delay::from_numer_denom_ms(delay_ms, 1),
+        ));
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
+        encoder.set_repeat(Repeat::Infinite).ok()?;
+        encoder.encode_frames(frames).ok()?;
+    }
+    Some(("gif", out))
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
@@ -310,28 +562,44 @@ pub async fn fetch_sticker_to_cache(
 
     if existing_visual.is_none() {
         if sticker.is_lottie.unwrap_or(false) {
-            let Some(thumb) = sticker.png_thumbnail.as_deref().filter(|b| !b.is_empty()) else {
-                return StickerOutcome::Unsupported;
-            };
-            let thumb = thumb.to_vec();
-            let key = cache_key.clone();
-            let saved = tokio::task::spawn_blocking(move || {
-                let img = image::load_from_memory(&thumb).ok()?;
-                let img = if img.width() > MAX_STATIC_DIM || img.height() > MAX_STATIC_DIM {
-                    let (nw, nh) = fit_dimensions(img.width(), img.height(), MAX_STATIC_DIM);
-                    img.resize_exact(nw, nh, FilterType::Lanczos3)
-                } else {
-                    img
-                };
-                let mut out = Vec::new();
-                img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
-                    .ok()?;
-                write_file_atomic(&sticker_dir().join(format!("{key}.png")), &out).ok()
-            })
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+            let mut saved = false;
+            if let Ok(bytes) = client.download(&sticker, DownloadLimits::default()).await
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_STICKER_BYTES
+            {
+                let key = cache_key.clone();
+                saved = tokio::task::spawn_blocking(move || {
+                    let (ext, encoded) = transcode_lottie_sticker(&bytes)?;
+                    write_file_atomic(&sticker_dir().join(format!("{key}.{ext}")), &encoded).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            }
+            if !saved
+                && let Some(thumb) = sticker.png_thumbnail.as_deref().filter(|b| !b.is_empty())
+            {
+                let thumb = thumb.to_vec();
+                let key = cache_key.clone();
+                saved = tokio::task::spawn_blocking(move || {
+                    let img = image::load_from_memory(&thumb).ok()?;
+                    let img = if img.width() > MAX_STATIC_DIM || img.height() > MAX_STATIC_DIM {
+                        let (nw, nh) = fit_dimensions(img.width(), img.height(), MAX_STATIC_DIM);
+                        img.resize_exact(nw, nh, FilterType::Lanczos3)
+                    } else {
+                        img
+                    };
+                    let mut out = Vec::new();
+                    img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+                        .ok()?;
+                    write_file_atomic(&sticker_dir().join(format!("{key}.png")), &out).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            }
             if !saved {
                 return StickerOutcome::Failed;
             }
@@ -503,5 +771,104 @@ mod tests {
         let decoded = image::load_from_memory(&png_bytes).unwrap();
         assert_eq!(decoded.width(), 256);
         assert_eq!(decoded.height(), 192);
+    }
+
+    fn minimal_lottie_json() -> &'static str {
+        r#"{"v":"5.7.4","fr":30,"ip":0,"op":30,"w":256,"h":256,"nm":"dot","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":"shape","sr":1,"ks":{"o":{"a":0,"k":100},"r":{"a":0,"k":0},"p":{"a":0,"k":[128,128,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[100,100,100]}},"ao":0,"shapes":[{"ty":"el","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[80,80]},"nm":"ellipse"},{"ty":"fl","c":{"a":0,"k":[0.1,0.6,0.9,1]},"o":{"a":0,"k":100},"nm":"fill"}],"ip":0,"op":30,"st":0}]}"#
+    }
+
+    fn build_test_zip(entry_name: &str, payload: &[u8], deflate: bool) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let (method, comp): (u16, Vec<u8>) = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload).unwrap();
+            (8, enc.finish().unwrap())
+        } else {
+            (0, payload.to_vec())
+        };
+
+        let name = entry_name.as_bytes();
+        let mut out = Vec::new();
+        let local_offset = out.len() as u32;
+        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&comp);
+
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&local_offset.to_le_bytes());
+        out.extend_from_slice(name);
+
+        let cd_size = out.len() as u32 - cd_offset;
+        out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extracts_lottie_json_from_plain_gzip_and_zip_was() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let json = minimal_lottie_json();
+        assert_eq!(extract_lottie_json(json.as_bytes()).as_deref(), Some(json));
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(json.as_bytes()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(extract_lottie_json(&gz_bytes).as_deref(), Some(json));
+
+        let stored_zip = build_test_zip("animation.json", json.as_bytes(), false);
+        assert_eq!(extract_lottie_json(&stored_zip).as_deref(), Some(json));
+
+        let deflated_zip = build_test_zip("animations/sticker.json", json.as_bytes(), true);
+        assert_eq!(extract_lottie_json(&deflated_zip).as_deref(), Some(json));
+    }
+
+    #[test]
+    fn transcodes_lottie_json_to_animated_gif() {
+        use image::codecs::gif::GifDecoder;
+
+        let (ext, gif_bytes) = transcode_lottie_sticker(minimal_lottie_json().as_bytes()).unwrap();
+        assert_eq!(ext, "gif");
+        assert!(gif_bytes.starts_with(b"GIF89a"));
+
+        let decoder = GifDecoder::new(Cursor::new(&gif_bytes)).unwrap();
+        let frames = decoder.into_frames().collect_frames().unwrap();
+        assert_eq!(frames.len(), 24);
+        assert_eq!(frames[0].buffer().width(), MAX_ANIMATED_DIM);
+        assert_eq!(frames[0].buffer().height(), MAX_ANIMATED_DIM);
     }
 }

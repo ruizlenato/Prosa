@@ -31,6 +31,8 @@ rlibphonenumber = "2.2"
 resvg = "0.51"
 usvg = "0.51"
 tiny-skia = "0.12"
+flate2 = "1"
+rasterlottie = "0.2"
 windows = { version = "0.101", features = [
     "Foundation",
     "Media_Core",
