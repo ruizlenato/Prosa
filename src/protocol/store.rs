@@ -9,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
 use super::contacts::phone_digits_from_jid;
-use super::models::{ChatListItem, ContactItem, MessageItem, NewChat, NewContact, NewMessage};
+use super::models::{
+    ChatListItem, ContactItem, MessageItem, NewChat, NewContact, NewMessage, QuotedMessage,
+};
 use crate::safety::sanitize_display_name;
 
 #[derive(Debug)]
@@ -122,7 +124,11 @@ impl Store {
                 push_name TEXT NOT NULL DEFAULT '',
                 edited_at INTEGER,
                 raw_proto BLOB,
-                is_deleted INTEGER NOT NULL DEFAULT 0
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                quoted_message_id TEXT,
+                quoted_sender_jid TEXT,
+                quoted_text TEXT,
+                quoted_media_type TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
                 ON messages (chat_jid, timestamp DESC, id DESC);
@@ -167,7 +173,7 @@ impl Store {
             ",
         )?;
         self.ensure_chat_columns()?;
-        self.ensure_column_is_deleted()?;
+        self.ensure_message_columns()?;
         self.clean_group_sender_push_names()?;
         Ok(())
     }
@@ -186,18 +192,24 @@ impl Store {
         Ok(())
     }
 
-    fn ensure_column_is_deleted(&self) -> Result<(), StoreError> {
+    fn ensure_message_columns(&self) -> Result<(), StoreError> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(messages)")?;
-        let has_col = stmt
+        let existing: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(Result::ok)
-            .any(|name| name == "is_deleted");
+            .collect();
         drop(stmt);
-        if !has_col {
-            self.conn.execute(
-                "ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
+        for (col, def) in [
+            ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
+            ("quoted_message_id", "TEXT"),
+            ("quoted_sender_jid", "TEXT"),
+            ("quoted_text", "TEXT"),
+            ("quoted_media_type", "TEXT"),
+        ] {
+            if !existing.iter().any(|name| name == col) {
+                self.conn
+                    .execute(&format!("ALTER TABLE messages ADD COLUMN {col} {def}"), [])?;
+            }
         }
         Ok(())
     }
@@ -417,9 +429,34 @@ impl Store {
                 ) AS sender_name,
                 COALESCE(ct.saved, 0) AS sender_saved,
                 m.edited_at,
-                COALESCE(m.is_deleted, 0) AS is_deleted
+                COALESCE(m.is_deleted, 0) AS is_deleted,
+                m.quoted_message_id,
+                COALESCE(NULLIF(m.quoted_sender_jid, ''), qm.sender_jid, '') AS quoted_sender_jid,
+                CASE
+                    WHEN qm.is_deleted = 1 THEN NULL
+                    ELSE COALESCE(NULLIF(m.quoted_text, ''), qm.text_content)
+                END AS quoted_text,
+                COALESCE(NULLIF(m.quoted_media_type, ''), qm.media_type, '') AS quoted_media_type,
+                COALESCE(
+                    NULLIF(qct.full_name, ''),
+                    NULLIF(qct.first_name, ''),
+                    NULLIF(qct.push_name, ''),
+                    NULLIF(qm.push_name, ''),
+                    ''
+                ) AS quoted_sender_name,
+                COALESCE(qct.saved, 0) AS quoted_sender_saved,
+                CASE
+                    WHEN m.quoted_sender_jid = 'me' OR COALESCE(qm.is_from_me, 0) != 0 THEN 1
+                    ELSE 0
+                END AS quoted_is_from_me
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+            LEFT JOIN messages qm
+                ON m.quoted_message_id IS NOT NULL
+                AND m.quoted_message_id != ''
+                AND qm.id = m.quoted_message_id
+            LEFT JOIN contacts qct
+                ON qct.jid = COALESCE(NULLIF(m.quoted_sender_jid, ''), qm.sender_jid)
             WHERE m.chat_jid = ?1
               AND (m.timestamp < ?2 OR (m.timestamp = ?2 AND m.id < ?3))
             ORDER BY m.timestamp DESC, m.id DESC
@@ -446,9 +483,34 @@ impl Store {
                 ) AS sender_name,
                 COALESCE(ct.saved, 0) AS sender_saved,
                 m.edited_at,
-                COALESCE(m.is_deleted, 0) AS is_deleted
+                COALESCE(m.is_deleted, 0) AS is_deleted,
+                m.quoted_message_id,
+                COALESCE(NULLIF(m.quoted_sender_jid, ''), qm.sender_jid, '') AS quoted_sender_jid,
+                CASE
+                    WHEN qm.is_deleted = 1 THEN NULL
+                    ELSE COALESCE(NULLIF(m.quoted_text, ''), qm.text_content)
+                END AS quoted_text,
+                COALESCE(NULLIF(m.quoted_media_type, ''), qm.media_type, '') AS quoted_media_type,
+                COALESCE(
+                    NULLIF(qct.full_name, ''),
+                    NULLIF(qct.first_name, ''),
+                    NULLIF(qct.push_name, ''),
+                    NULLIF(qm.push_name, ''),
+                    ''
+                ) AS quoted_sender_name,
+                COALESCE(qct.saved, 0) AS quoted_sender_saved,
+                CASE
+                    WHEN m.quoted_sender_jid = 'me' OR COALESCE(qm.is_from_me, 0) != 0 THEN 1
+                    ELSE 0
+                END AS quoted_is_from_me
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+            LEFT JOIN messages qm
+                ON m.quoted_message_id IS NOT NULL
+                AND m.quoted_message_id != ''
+                AND qm.id = m.quoted_message_id
+            LEFT JOIN contacts qct
+                ON qct.jid = COALESCE(NULLIF(m.quoted_sender_jid, ''), qm.sender_jid)
             WHERE m.chat_jid = ?1
             ORDER BY m.timestamp DESC, m.id DESC
             LIMIT ?2
@@ -468,6 +530,25 @@ impl Store {
             } else {
                 super::avatars::avatar_uri(&sender_jid)
             };
+            let quoted_message_id: Option<String> = row.get(13)?;
+            let quoted_sender_jid: String = row.get(14)?;
+            let quoted_text: Option<String> = row.get(15)?;
+            let quoted_media_type: String = row.get(16)?;
+            let quoted_sender_name: String = row.get(17)?;
+            let quoted_sender_saved = row.get::<_, i64>(18)? != 0;
+            let quoted_is_from_me = row.get::<_, i64>(19)? != 0;
+            let has_quote = quoted_message_id.as_deref().is_some_and(|s| !s.is_empty())
+                || quoted_text.as_deref().is_some_and(|s| !s.is_empty())
+                || !quoted_media_type.is_empty();
+            let quoted = has_quote.then(|| QuotedMessage {
+                message_id: quoted_message_id.unwrap_or_default(),
+                sender_jid: quoted_sender_jid,
+                sender_name: sanitize_display_name(&quoted_sender_name),
+                sender_saved: quoted_sender_saved,
+                is_from_me: quoted_is_from_me,
+                text_content: quoted_text,
+                media_type: quoted_media_type,
+            });
             Ok(MessageItem {
                 id: row.get(0)?,
                 is_from_me,
@@ -484,6 +565,7 @@ impl Store {
                 edited_at: row.get(11)?,
                 is_deleted: row.get::<_, i64>(12)? != 0,
                 reactions: Vec::new(),
+                quoted,
             })
         };
 
@@ -766,6 +848,10 @@ impl Store {
                 params![lid, pn],
             )?;
             self.conn.execute(
+                "UPDATE messages SET quoted_sender_jid = ?2 WHERE quoted_sender_jid = ?1",
+                params![lid, pn],
+            )?;
+            self.conn.execute(
                 "UPDATE OR IGNORE reactions SET sender_jid = ?2 WHERE sender_jid = ?1",
                 params![lid, pn],
             )?;
@@ -897,8 +983,9 @@ impl Store {
         let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO messages
              (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, text_content,
-              message_type, media_type, timestamp, push_name, edited_at, raw_proto)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              message_type, media_type, timestamp, push_name, edited_at, raw_proto,
+              quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 msg.id,
                 msg.chat_jid,
@@ -913,15 +1000,41 @@ impl Store {
                 clean_push,
                 msg.edited_at,
                 msg.raw_proto,
+                msg.quoted_message_id,
+                msg.quoted_sender_jid,
+                msg.quoted_text,
+                msg.quoted_media_type,
             ],
         )? > 0;
 
-        if !inserted && msg.is_from_me {
-            self.conn.execute(
-                "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
-                 is_read = MAX(is_read, ?3) WHERE id = ?1 AND is_from_me = 1",
-                params![msg.id, i32::from(msg.is_delivered), i32::from(msg.is_read)],
-            )?;
+        if !inserted {
+            if msg.quoted_message_id.is_some()
+                || msg.quoted_text.is_some()
+                || msg.quoted_media_type.is_some()
+            {
+                self.conn.execute(
+                    "UPDATE messages SET
+                         quoted_message_id = COALESCE(quoted_message_id, ?2),
+                         quoted_sender_jid = COALESCE(quoted_sender_jid, ?3),
+                         quoted_text = COALESCE(quoted_text, ?4),
+                         quoted_media_type = COALESCE(quoted_media_type, ?5)
+                     WHERE id = ?1",
+                    params![
+                        msg.id,
+                        msg.quoted_message_id,
+                        msg.quoted_sender_jid,
+                        msg.quoted_text,
+                        msg.quoted_media_type,
+                    ],
+                )?;
+            }
+            if msg.is_from_me {
+                self.conn.execute(
+                    "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+                     is_read = MAX(is_read, ?3) WHERE id = ?1 AND is_from_me = 1",
+                    params![msg.id, i32::from(msg.is_delivered), i32::from(msg.is_read)],
+                )?;
+            }
         }
 
         if inserted {
@@ -1443,6 +1556,10 @@ mod tests {
             push_name: "Bob".to_string(),
             edited_at: None,
             raw_proto: None,
+            quoted_message_id: None,
+            quoted_sender_jid: None,
+            quoted_text: None,
+            quoted_media_type: None,
         };
         assert!(store.save_message(&msg_b, None).unwrap());
         store.bump_chat_unread(b, 2000).unwrap();
@@ -1506,6 +1623,10 @@ mod tests {
                             push_name: "Ana".to_string(),
                             edited_at: None,
                             raw_proto: None,
+                            quoted_message_id: None,
+                            quoted_sender_jid: None,
+                            quoted_text: None,
+                            quoted_media_type: None,
                         },
                         None,
                     )
@@ -1553,6 +1674,10 @@ mod tests {
                         push_name: String::new(),
                         edited_at: None,
                         raw_proto: Some(raw.clone()),
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
                     },
                     None,
                 )
@@ -1661,6 +1786,10 @@ mod tests {
                         push_name: String::new(),
                         edited_at: None,
                         raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
                     },
                     None,
                 )
@@ -1697,6 +1826,10 @@ mod tests {
                     push_name: "Ana".to_string(),
                     edited_at: None,
                     raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
                 },
                 None,
             )
@@ -1767,6 +1900,10 @@ mod tests {
                         push_name: "RCSP Group".to_string(),
                         edited_at: None,
                         raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
                     },
                     None,
                 )
@@ -1787,6 +1924,10 @@ mod tests {
                         push_name: "RCSP Group".to_string(),
                         edited_at: None,
                         raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
                     },
                     None,
                 )
@@ -1807,6 +1948,10 @@ mod tests {
                         push_name: "Carlos".to_string(),
                         edited_at: None,
                         raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
                     },
                     None,
                 )
@@ -1857,6 +2002,10 @@ mod tests {
                     push_name: String::new(),
                     edited_at: None,
                     raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
                 },
                 None,
             )
@@ -1909,6 +2058,10 @@ mod tests {
                     push_name: String::new(),
                     edited_at: None,
                     raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
                 },
                 None,
             )
@@ -1950,6 +2103,10 @@ mod tests {
                     push_name: String::new(),
                     edited_at: None,
                     raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
                 },
                 None,
             )
@@ -1973,5 +2130,125 @@ mod tests {
         // Only 1 distinct non-self participant acknowledged in a 3-person group, so not read by all yet.
         assert!(!store.recompute_group_receipts(group).unwrap());
         assert!(!store.get_recent_messages(group, 10)[0].is_read);
+    }
+
+    #[test]
+    fn persists_and_resolves_quoted_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x94u8; 32]).unwrap();
+        let group = "120363000000000013@g.us";
+        let peer = "5511999887766@s.whatsapp.net";
+
+        store
+            .upsert_contact(&NewContact {
+                jid: peer.to_string(),
+                full_name: Some("Ana".to_string()),
+                first_name: Some("Ana".to_string()),
+                push_name: None,
+                phone_number: Some("5511999887766".to_string()),
+                saved: true,
+            })
+            .unwrap();
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "orig_me".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: "me".to_string(),
+                    is_from_me: true,
+                    is_delivered: true,
+                    is_read: true,
+                    text_content: Some("My original message".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 1000,
+                    push_name: String::new(),
+                    edited_at: None,
+                    raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "reply_inline".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: "me".to_string(),
+                    is_from_me: true,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("Got it".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 2000,
+                    push_name: String::new(),
+                    edited_at: None,
+                    raw_proto: None,
+                    quoted_message_id: Some("missing_orig".to_string()),
+                    quoted_sender_jid: Some(peer.to_string()),
+                    quoted_text: Some("See you at 5".to_string()),
+                    quoted_media_type: Some("text".to_string()),
+                },
+                None,
+            )
+            .unwrap();
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "reply_join".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: peer.to_string(),
+                    is_from_me: false,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("Sounds good".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 3000,
+                    push_name: "Ana".to_string(),
+                    edited_at: None,
+                    raw_proto: None,
+                    quoted_message_id: Some("orig_me".to_string()),
+                    quoted_sender_jid: Some("me".to_string()),
+                    quoted_text: None,
+                    quoted_media_type: Some("text".to_string()),
+                },
+                None,
+            )
+            .unwrap();
+
+        let msgs = store.get_recent_messages(group, 10);
+        let inline_quote = msgs
+            .iter()
+            .find(|m| m.id == "reply_inline")
+            .unwrap()
+            .quoted
+            .as_ref()
+            .unwrap();
+        assert_eq!(inline_quote.message_id, "missing_orig");
+        assert_eq!(inline_quote.sender_jid, peer);
+        assert_eq!(inline_quote.sender_name, "Ana");
+        assert!(inline_quote.sender_saved);
+        assert!(!inline_quote.is_from_me);
+        assert_eq!(inline_quote.text_content.as_deref(), Some("See you at 5"));
+
+        let join_quote = msgs
+            .iter()
+            .find(|m| m.id == "reply_join")
+            .unwrap()
+            .quoted
+            .as_ref()
+            .unwrap();
+        assert_eq!(join_quote.message_id, "orig_me");
+        assert!(join_quote.is_from_me);
+        assert_eq!(join_quote.text_content.as_deref(), Some("My original message"));
     }
 }

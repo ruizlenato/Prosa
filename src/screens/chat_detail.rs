@@ -1,7 +1,10 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
-use crate::protocol::models::{MessageItem, MessageKind, TypingKind, TypingParticipant};
+use crate::protocol::models::{MessageItem, MessageKind, QuotedMessage, TypingKind, TypingParticipant};
 use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
-use crate::screens::{chat_list_background, chrome_background, contact_display_title, image, intl_phone, layer_fill, secondary_text, sender_color};
+use crate::screens::{
+    chat_list_background, chrome_background, contact_display_title, image, intl_phone, jid_phone,
+    layer_fill, secondary_text, sender_color,
+};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -262,6 +265,121 @@ fn reaction_pill_colors(scheme: ColorScheme) -> (Color, Color) {
         ColorScheme::Light => (Color::rgb(0xFF, 0xFF, 0xFF), Color::argb(0x0F, 0x00, 0x00, 0x00)),
         ColorScheme::Dark => (Color::rgb(0x30, 0x30, 0x30), Color::argb(0x0F, 0xFF, 0xFF, 0xFF)),
     }
+}
+
+fn quote_background_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x10, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x28, 0x00, 0x00, 0x00),
+    }
+}
+
+fn quote_text_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x9E, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0xC5, 0xFF, 0xFF, 0xFF),
+    }
+}
+
+fn quote_own_accent_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
+        ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
+    }
+}
+
+fn quote_sender_label(quoted: &QuotedMessage) -> Option<String> {
+    if quoted.is_from_me {
+        return Some("You".to_string());
+    }
+    if !quoted.sender_name.is_empty() {
+        return Some(if quoted.sender_saved {
+            quoted.sender_name.clone()
+        } else {
+            format!("~ {}", quoted.sender_name)
+        });
+    }
+    let phone = jid_phone(&quoted.sender_jid);
+    (!phone.is_empty()).then_some(phone)
+}
+
+fn quote_preview_text(quoted: &QuotedMessage) -> String {
+    let collapsed = quoted
+        .text_content
+        .as_deref()
+        .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    let has_media = !quoted.media_type.is_empty()
+        && quoted.media_type != "text"
+        && quoted.media_type != "unknown";
+    if has_media {
+        let label = media_label(&quoted.media_type);
+        match collapsed {
+            Some(caption) => format!("{label} {caption}"),
+            None => label.to_string(),
+        }
+    } else if let Some(text) = collapsed {
+        text
+    } else {
+        "Message".to_string()
+    }
+}
+
+fn build_quoted_card(quoted: &QuotedMessage, scheme: ColorScheme) -> View {
+    let accent = if quoted.is_from_me {
+        quote_own_accent_color(scheme)
+    } else {
+        sender_color(&quoted.sender_jid, scheme)
+    };
+    let bar = Border::new()
+        .width(4.0)
+        .corner_radius(CornerRadius::new(6.0, 0.0, 0.0, 6.0))
+        .background(accent)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .grid_column(0);
+
+    let mut content_children: Vec<KeyedView> = Vec::new();
+    if let Some(sender_label) = quote_sender_label(quoted) {
+        content_children.push(KeyedView::new(
+            "quote-sender",
+            TextBlock::new()
+                .text(&sender_label)
+                .font_size(12.5)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(accent)
+                .max_lines(1)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis),
+        ));
+    }
+    let preview = quote_preview_text(quoted);
+    content_children.push(KeyedView::new(
+        "quote-preview",
+        TextBlock::new()
+            .text(&preview)
+            .font_size(12.5)
+            .foreground(quote_text_color(scheme))
+            .max_lines(2)
+            .text_wrapping(TextWrapping::Wrap)
+            .text_trimming(TextTrimming::CharacterEllipsis),
+    ));
+
+    let content = StackPanel::new()
+        .spacing(2.0)
+        .margin(Thickness::new(10.0, 5.0, 10.0, 6.0))
+        .grid_column(1)
+        .keyed_children(content_children);
+
+    Border::new()
+        .background(quote_background_color(scheme))
+        .corner_radius(6.0)
+        .margin(Thickness::new(0.0, 2.0, 0.0, 4.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::Pixel(4.0), GridLength::STAR])
+                .children((bar, content)),
+        )
+        .into()
 }
 
 const TYPING_DOT_DIAMETER: f32 = 5.0;
@@ -911,6 +1029,11 @@ impl Component for MessageList {
                 if let Some(sender) = sender_line {
                     bubble_children.push(KeyedView::new("sender", sender));
                 }
+                if !msg.is_deleted
+                    && let Some(quoted) = &msg.quoted
+                {
+                    bubble_children.push(KeyedView::new("quote", build_quoted_card(quoted, scheme)));
+                }
                 if inline_meta {
                     let body = Grid::new()
                         .columns([GridLength::STAR, GridLength::Auto])
@@ -1274,6 +1397,7 @@ mod tests {
             edited_at: None,
             is_deleted: false,
             reactions: Vec::new(),
+            quoted: None,
         }
     }
 
@@ -1379,5 +1503,56 @@ mod tests {
         assert_eq!(typing_dot_delay_ms(0), 0);
         assert_eq!(typing_dot_delay_ms(1), TYPING_STAGGER_MS);
         assert_eq!(typing_dot_delay_ms(2), TYPING_STAGGER_MS * 2);
+    }
+
+    #[test]
+    fn quote_sender_and_preview_never_leak_lid() {
+        let self_quote = QuotedMessage {
+            message_id: "q1".to_string(),
+            sender_jid: "me".to_string(),
+            sender_name: String::new(),
+            sender_saved: false,
+            is_from_me: true,
+            text_content: Some("line1\n  line2\tline3".to_string()),
+            media_type: "text".to_string(),
+        };
+        assert_eq!(quote_sender_label(&self_quote).as_deref(), Some("You"));
+        assert_eq!(quote_preview_text(&self_quote), "line1 line2 line3");
+
+        let unsaved = QuotedMessage {
+            message_id: "q2".to_string(),
+            sender_jid: "12345678901234@lid".to_string(),
+            sender_name: "Carlos".to_string(),
+            sender_saved: false,
+            is_from_me: false,
+            text_content: Some("caption text".to_string()),
+            media_type: "image".to_string(),
+        };
+        assert_eq!(quote_sender_label(&unsaved).as_deref(), Some("~ Carlos"));
+        assert_eq!(quote_preview_text(&unsaved), "🖼 Image caption text");
+
+        let bare_lid = QuotedMessage {
+            message_id: "q3".to_string(),
+            sender_jid: "12345678901234@lid".to_string(),
+            sender_name: String::new(),
+            sender_saved: false,
+            is_from_me: false,
+            text_content: None,
+            media_type: "audio".to_string(),
+        };
+        assert_eq!(quote_sender_label(&bare_lid), None);
+        assert_eq!(quote_preview_text(&bare_lid), "🎤 Voice message");
+
+        let pn_fallback = QuotedMessage {
+            message_id: "q4".to_string(),
+            sender_jid: "5511999887766@s.whatsapp.net".to_string(),
+            sender_name: String::new(),
+            sender_saved: false,
+            is_from_me: false,
+            text_content: None,
+            media_type: "text".to_string(),
+        };
+        assert!(quote_sender_label(&pn_fallback).as_deref().is_some_and(|s| s.starts_with("+55")));
+        assert_eq!(quote_preview_text(&pn_fallback), "Message");
     }
 }

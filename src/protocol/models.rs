@@ -65,6 +65,10 @@ pub struct NewMessage {
     pub push_name: String,
     pub edited_at: Option<i64>,
     pub raw_proto: Option<Vec<u8>>,
+    pub quoted_message_id: Option<String>,
+    pub quoted_sender_jid: Option<String>,
+    pub quoted_text: Option<String>,
+    pub quoted_media_type: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +122,17 @@ pub struct ChatListItem {
     pub avatar_uri: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotedMessage {
+    pub message_id: String,
+    pub sender_jid: String,
+    pub sender_name: String,
+    pub sender_saved: bool,
+    pub is_from_me: bool,
+    pub text_content: Option<String>,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MessageItem {
     pub id: String,
@@ -135,6 +150,7 @@ pub struct MessageItem {
     pub edited_at: Option<i64>,
     pub is_deleted: bool,
     pub reactions: Vec<(String, usize)>,
+    pub quoted: Option<QuotedMessage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

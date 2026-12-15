@@ -1,3 +1,4 @@
+use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
 use whatsapp_rust::waproto::whatsapp::{self as wa, HistorySync, Message, UserReceipt, web_message_info};
 
@@ -25,6 +26,14 @@ pub struct ParsedHistoryConversation {
     pub mutations: Vec<(String, MessageMutation)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuote {
+    pub message_id: String,
+    pub raw_sender: String,
+    pub text_content: Option<String>,
+    pub kind: MessageKind,
+}
+
 #[derive(Debug)]
 pub struct ParsedHistoryMessage {
     pub id: String,
@@ -40,6 +49,7 @@ pub struct ParsedHistoryMessage {
     pub is_read: bool,
     pub user_receipts: Vec<(String, bool, bool)>,
     pub reactions: Vec<(String, String, i64)>,
+    pub quoted: Option<ParsedQuote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +171,37 @@ pub fn extract_message_content(
 
     let raw_proto = msg.try_encode_to_vec().ok();
     Some((None, kind, raw_proto))
+}
+
+pub fn extract_quoted_message(msg: Option<&Message>) -> Option<ParsedQuote> {
+    let ctx = msg?.context_info()?;
+    let stanza_id = ctx.stanza_id.as_deref().filter(|s| !s.is_empty());
+    let quoted_msg = ctx.quoted_message.as_option();
+    if stanza_id.is_none() && quoted_msg.is_none() {
+        return None;
+    }
+    let raw_sender = ctx.participant.as_deref().unwrap_or("").to_string();
+    let (text_content, kind) = if let Some(qm) = quoted_msg {
+        if let Some((text, kind, _)) = extract_message_content(Some(qm)) {
+            if text.is_none()
+                && let Some(caption) = qm.get_caption().filter(|c| !c.is_empty())
+            {
+                (Some(caption.to_string()), kind)
+            } else {
+                (text, kind)
+            }
+        } else {
+            (None, MessageKind::Unknown)
+        }
+    } else {
+        (None, MessageKind::Unknown)
+    };
+    Some(ParsedQuote {
+        message_id: stanza_id.unwrap_or("").to_string(),
+        raw_sender,
+        text_content,
+        kind,
+    })
 }
 
 pub fn extract_message_mutation(
@@ -344,6 +385,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
                 })
                 .collect();
 
+            let quoted = extract_quoted_message(wmi.message.as_option());
             messages.push(ParsedHistoryMessage {
                 id,
                 is_from_me,
@@ -358,6 +400,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
                 is_read,
                 user_receipts,
                 reactions,
+                quoted,
             });
         }
 
@@ -519,5 +562,63 @@ mod tests {
         assert_eq!(parsed.conversations.len(), 1);
         assert_eq!(parsed.conversations[0].messages.len(), 1);
         assert_eq!(parsed.conversations[0].messages[0].push_name, "");
+    }
+
+    #[test]
+    fn extracts_quoted_message_from_context_info() {
+        let mut quoted_body = wa::Message::default();
+        quoted_body.conversation = Some("original message".to_string());
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("orig_1".to_string());
+        ctx.participant = Some("5511999990001@s.whatsapp.net".to_string());
+        ctx.quoted_message = Some(quoted_body).into();
+
+        let mut etm = wa::message::ExtendedTextMessage::default();
+        etm.text = Some("my reply".to_string());
+        etm.context_info = Some(ctx).into();
+        let mut reply = wa::Message::default();
+        reply.extended_text_message = Some(etm).into();
+
+        assert_eq!(
+            extract_quoted_message(Some(&reply)),
+            Some(ParsedQuote {
+                message_id: "orig_1".to_string(),
+                raw_sender: "5511999990001@s.whatsapp.net".to_string(),
+                text_content: Some("original message".to_string()),
+                kind: MessageKind::Text,
+            })
+        );
+
+        let mut img = wa::message::ImageMessage::default();
+        img.caption = Some("photo caption".to_string());
+        let mut quoted_img = wa::Message::default();
+        quoted_img.image_message = Some(img).into();
+        let mut ctx_media = wa::ContextInfo::default();
+        ctx_media.stanza_id = Some("orig_2".to_string());
+        ctx_media.quoted_message = Some(quoted_img).into();
+        let mut etm_media = wa::message::ExtendedTextMessage::default();
+        etm_media.text = Some("nice photo".to_string());
+        etm_media.context_info = Some(ctx_media).into();
+        let mut reply_media = wa::Message::default();
+        reply_media.extended_text_message = Some(etm_media).into();
+
+        assert_eq!(
+            extract_quoted_message(Some(&reply_media)),
+            Some(ParsedQuote {
+                message_id: "orig_2".to_string(),
+                raw_sender: String::new(),
+                text_content: Some("photo caption".to_string()),
+                kind: MessageKind::Image,
+            })
+        );
+
+        let mut mention_ctx = wa::ContextInfo::default();
+        mention_ctx.mentioned_jid = vec!["5511999990001@s.whatsapp.net".to_string()];
+        let mut mention_etm = wa::message::ExtendedTextMessage::default();
+        mention_etm.text = Some("@ana hi".to_string());
+        mention_etm.context_info = Some(mention_ctx).into();
+        let mut mention_msg = wa::Message::default();
+        mention_msg.extended_text_message = Some(mention_etm).into();
+        assert_eq!(extract_quoted_message(Some(&mention_msg)), None);
     }
 }

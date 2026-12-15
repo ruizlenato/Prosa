@@ -16,7 +16,7 @@ use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_dig
 use super::early_events::EarlyEvents;
 use super::history::{
     MessageMutation, ParsedHistoryChunk, extract_message_content, extract_message_mutation,
-    is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
+    extract_quoted_message, is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -1012,6 +1012,25 @@ impl Worker {
 
             let msg_id = info.id.to_string();
             let kind_str = kind.as_str().to_string();
+            let parsed_quote = extract_quoted_message(Some(&inbound.message));
+            let (quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type) =
+                if let Some(q) = parsed_quote {
+                    let resolved_q_sender = if q.raw_sender.is_empty() {
+                        String::new()
+                    } else if let Ok(parsed) = q.raw_sender.parse::<Jid>() {
+                        self.resolve_jid_async(&parsed, None).await
+                    } else {
+                        self.lid_dir.canonical_str(&q.raw_sender)
+                    };
+                    (
+                        (!q.message_id.is_empty()).then_some(q.message_id),
+                        self.normalize_quoted_sender(&resolved_q_sender),
+                        q.text_content,
+                        Some(q.kind.as_str().to_string()),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
             let new_msg = NewMessage {
                 id: msg_id.clone(),
                 chat_jid: chat_jid.clone(),
@@ -1026,6 +1045,10 @@ impl Worker {
                 push_name: info.push_name.to_string(),
                 edited_at: None,
                 raw_proto,
+                quoted_message_id,
+                quoted_sender_jid,
+                quoted_text,
+                quoted_media_type,
             };
 
             let early_receipt = self.early_events.take_receipt(&chat_jid, &msg_id);
@@ -1270,6 +1293,33 @@ impl Worker {
                         let early = early_events.take_receipt(&chat_jid, &msg.id);
                         let kind_str = msg.kind.as_str().to_string();
                         let msg_id = msg.id.clone();
+                        let (
+                            quoted_message_id,
+                            quoted_sender_jid,
+                            quoted_text,
+                            quoted_media_type,
+                        ) = if let Some(q) = msg.quoted {
+                            let canonical = if q.raw_sender.is_empty() {
+                                None
+                            } else {
+                                let resolved = lid_dir.canonical_str(&q.raw_sender);
+                                if own_pn.as_deref() == Some(resolved.as_str())
+                                    || own_lid.as_deref() == Some(resolved.as_str())
+                                {
+                                    Some("me".to_string())
+                                } else {
+                                    Some(resolved)
+                                }
+                            };
+                            (
+                                (!q.message_id.is_empty()).then_some(q.message_id),
+                                canonical,
+                                q.text_content,
+                                Some(q.kind.as_str().to_string()),
+                            )
+                        } else {
+                            (None, None, None, None)
+                        };
                         let new_msg = NewMessage {
                             id: msg.id,
                             chat_jid: chat_jid.clone(),
@@ -1284,6 +1334,10 @@ impl Worker {
                             push_name: msg.push_name,
                             edited_at: None,
                             raw_proto: msg.raw_proto,
+                            quoted_message_id,
+                            quoted_sender_jid,
+                            quoted_text,
+                            quoted_media_type,
                         };
                         if store.save_message(&new_msg, early).unwrap_or(false) {
                             saved_messages += 1;
@@ -1438,6 +1492,16 @@ impl Worker {
 
     fn is_own_jid(&self, jid: &str) -> bool {
         self.own_jid_str().as_deref() == Some(jid) || self.own_lid_str().as_deref() == Some(jid)
+    }
+
+    fn normalize_quoted_sender(&self, canonical_sender: &str) -> Option<String> {
+        if canonical_sender.is_empty() {
+            None
+        } else if self.is_own_jid(canonical_sender) {
+            Some("me".to_string())
+        } else {
+            Some(canonical_sender.to_string())
+        }
     }
 
     fn request_group_metadata(&mut self, group_jid: &str) {
