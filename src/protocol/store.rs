@@ -152,6 +152,7 @@ impl Store {
                 first_name TEXT,
                 push_name TEXT,
                 phone_number TEXT,
+                verified_name TEXT,
                 saved INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS lid_mappings (
@@ -175,6 +176,7 @@ impl Store {
         )?;
         self.ensure_chat_columns()?;
         self.ensure_message_columns()?;
+        self.ensure_contact_columns()?;
         self.clean_group_sender_push_names()?;
         Ok(())
     }
@@ -189,6 +191,20 @@ impl Store {
         if !has_col {
             self.conn
                 .execute("ALTER TABLE chats ADD COLUMN participant_count INTEGER", [])?;
+        }
+        Ok(())
+    }
+
+    fn ensure_contact_columns(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(contacts)")?;
+        let has_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "verified_name");
+        drop(stmt);
+        if !has_col {
+            self.conn
+                .execute("ALTER TABLE contacts ADD COLUMN verified_name TEXT", [])?;
         }
         Ok(())
     }
@@ -264,11 +280,15 @@ impl Store {
                 c.jid,
                 COALESCE(
                     NULLIF(ct.full_name, ''),
+                    NULLIF(ct.verified_name, ''),
                     NULLIF(c.name, ''),
                     NULLIF(ct.push_name, ''),
                     ''
                 ) AS display_name,
-                COALESCE(ct.saved, 0) AS contact_saved,
+                CASE
+                    WHEN COALESCE(ct.saved, 0) != 0 OR NULLIF(ct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END AS contact_saved,
                 c.muted,
                 c.pinned,
                 c.last_message_time,
@@ -277,12 +297,16 @@ impl Store {
                 COALESCE(
                     NULLIF(sct.first_name, ''),
                     NULLIF(sct.full_name, ''),
+                    NULLIF(sct.verified_name, ''),
                     NULLIF(m.push_name, ''),
                     NULLIF(sct.push_name, ''),
                     ''
                 ) AS last_sender_name,
                 COALESCE(m.sender_jid, ''),
-                COALESCE(sct.saved, 0) AS last_sender_saved,
+                CASE
+                    WHEN COALESCE(sct.saved, 0) != 0 OR NULLIF(sct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END AS last_sender_saved,
                 COALESCE(m.is_from_me, 0),
                 COALESCE(m.is_delivered, 0),
                 COALESCE(m.is_read, 0),
@@ -424,11 +448,15 @@ impl Store {
                 COALESCE(
                     NULLIF(ct.full_name, ''),
                     NULLIF(ct.first_name, ''),
+                    NULLIF(ct.verified_name, ''),
                     NULLIF(m.push_name, ''),
                     NULLIF(ct.push_name, ''),
                     ''
                 ) AS sender_name,
-                COALESCE(ct.saved, 0) AS sender_saved,
+                CASE
+                    WHEN COALESCE(ct.saved, 0) != 0 OR NULLIF(ct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END AS sender_saved,
                 m.edited_at,
                 COALESCE(m.is_deleted, 0) AS is_deleted,
                 m.quoted_message_id,
@@ -441,11 +469,15 @@ impl Store {
                 COALESCE(
                     NULLIF(qct.full_name, ''),
                     NULLIF(qct.first_name, ''),
+                    NULLIF(qct.verified_name, ''),
                     NULLIF(qct.push_name, ''),
                     NULLIF(qm.push_name, ''),
                     ''
                 ) AS quoted_sender_name,
-                COALESCE(qct.saved, 0) AS quoted_sender_saved,
+                CASE
+                    WHEN COALESCE(qct.saved, 0) != 0 OR NULLIF(qct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END AS quoted_sender_saved,
                 CASE
                     WHEN m.quoted_sender_jid = 'me' OR COALESCE(qm.is_from_me, 0) != 0 THEN 1
                     ELSE 0
@@ -482,11 +514,15 @@ impl Store {
                 COALESCE(
                     NULLIF(ct.full_name, ''),
                     NULLIF(ct.first_name, ''),
+                    NULLIF(ct.verified_name, ''),
                     NULLIF(m.push_name, ''),
                     NULLIF(ct.push_name, ''),
                     ''
                 ) AS sender_name,
-                COALESCE(ct.saved, 0) AS sender_saved,
+                CASE
+                    WHEN COALESCE(ct.saved, 0) != 0 OR NULLIF(ct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END AS sender_saved,
                 m.edited_at,
                 COALESCE(m.is_deleted, 0) AS is_deleted,
                 m.quoted_message_id,
@@ -499,11 +535,15 @@ impl Store {
                 COALESCE(
                     NULLIF(qct.full_name, ''),
                     NULLIF(qct.first_name, ''),
+                    NULLIF(qct.verified_name, ''),
                     NULLIF(qct.push_name, ''),
                     NULLIF(qm.push_name, ''),
                     ''
                 ) AS quoted_sender_name,
-                COALESCE(qct.saved, 0) AS quoted_sender_saved,
+                CASE
+                    WHEN COALESCE(qct.saved, 0) != 0 OR NULLIF(qct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END AS quoted_sender_saved,
                 CASE
                     WHEN m.quoted_sender_jid = 'me' OR COALESCE(qm.is_from_me, 0) != 0 THEN 1
                     ELSE 0
@@ -770,6 +810,45 @@ impl Store {
         Ok(())
     }
 
+    pub fn upsert_verified_name(&self, jid: &str, verified_name: &str) -> Result<(), StoreError> {
+        let clean = sanitize_display_name(verified_name);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let phone_number = phone_digits_from_jid(jid);
+        self.conn.execute(
+            "INSERT INTO contacts (jid, verified_name, phone_number, saved)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(jid) DO UPDATE SET
+                 verified_name = excluded.verified_name,
+                 phone_number = COALESCE(contacts.phone_number, excluded.phone_number)",
+            params![jid, clean, phone_number],
+        )?;
+        Ok(())
+    }
+
+    pub fn unsaved_dm_jids_missing_verified_name(&self) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.jid
+             FROM chats c
+             LEFT JOIN contacts ct ON ct.jid = c.jid
+             WHERE c.archived = 0
+               AND c.jid NOT LIKE '%@g.us'
+               AND c.jid NOT LIKE '%@newsletter'
+               AND c.jid NOT LIKE '%@broadcast'
+               AND c.jid NOT LIKE '%@status'
+               AND COALESCE(ct.saved, 0) = 0
+               AND COALESCE(ct.verified_name, '') = ''
+             ORDER BY c.last_message_time DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
     #[allow(dead_code)]
     pub fn get_contacts(&self) -> Vec<ContactItem> {
         let Ok(mut stmt) = self.conn.prepare(
@@ -802,10 +881,14 @@ impl Store {
                     COALESCE(
                         NULLIF(first_name, ''),
                         NULLIF(full_name, ''),
+                        NULLIF(verified_name, ''),
                         NULLIF(push_name, ''),
                         ''
                     ),
-                    COALESCE(saved, 0)
+                    CASE
+                        WHEN COALESCE(saved, 0) != 0 OR NULLIF(verified_name, '') IS NOT NULL THEN 1
+                        ELSE 0
+                    END
                  FROM contacts
                  WHERE jid = ?1",
                 params![jid],
@@ -873,14 +956,15 @@ impl Store {
         self.conn.execute_batch("SAVEPOINT reconcile_lid")?;
         let res = (|| -> Result<(), StoreError> {
             self.conn.execute(
-                "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, saved)
-                 SELECT ?2, full_name, first_name, push_name, ?3, saved
+                "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, verified_name, saved)
+                 SELECT ?2, full_name, first_name, push_name, ?3, verified_name, saved
                  FROM contacts WHERE jid = ?1
                  ON CONFLICT(jid) DO UPDATE SET
                      full_name = COALESCE(NULLIF(contacts.full_name, ''), excluded.full_name),
                      first_name = COALESCE(NULLIF(contacts.first_name, ''), excluded.first_name),
                      push_name = COALESCE(NULLIF(contacts.push_name, ''), excluded.push_name),
                      phone_number = COALESCE(contacts.phone_number, excluded.phone_number),
+                     verified_name = COALESCE(NULLIF(contacts.verified_name, ''), excluded.verified_name),
                      saved = MAX(contacts.saved, excluded.saved)",
                 params![lid, pn, phone],
             )?;
@@ -2406,5 +2490,73 @@ mod tests {
         assert_eq!(store.count_messages_from_target(chat, "m_05"), Some(22));
         assert_eq!(store.count_messages_from_target(chat, "m_20"), Some(7));
         assert_eq!(store.count_messages_from_target(chat, "missing"), None);
+    }
+
+    #[test]
+    fn verified_business_name_renders_without_saved_flag_and_loses_to_full_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x96u8; 32]).unwrap();
+        let biz_jid = "554420181218@s.whatsapp.net";
+        let plain_jid = "5511999900001@s.whatsapp.net";
+
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: biz_jid.to_string(),
+                    name: String::new(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 2000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: plain_jid.to_string(),
+                    name: String::new(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.unsaved_dm_jids_missing_verified_name(),
+            vec![biz_jid.to_string(), plain_jid.to_string()]
+        );
+
+        store
+            .upsert_verified_name(biz_jid, "Vehlor | Agência Digital de Estágios")
+            .unwrap();
+        let chats = store.get_chat_list();
+        assert_eq!(chats[0].jid, biz_jid);
+        assert_eq!(
+            chats[0].display_name,
+            "Vehlor | Agência Digital de Estágios"
+        );
+        assert!(chats[0].contact_saved);
+        assert_eq!(
+            store.unsaved_dm_jids_missing_verified_name(),
+            vec![plain_jid.to_string()]
+        );
+
+        store
+            .upsert_contact(&NewContact {
+                jid: biz_jid.to_string(),
+                full_name: Some("Vehlor Estágios".to_string()),
+                first_name: None,
+                push_name: None,
+                phone_number: Some("554420181218".to_string()),
+                saved: true,
+            })
+            .unwrap();
+        let chats_after = store.get_chat_list();
+        assert_eq!(chats_after[0].display_name, "Vehlor Estágios");
     }
 }

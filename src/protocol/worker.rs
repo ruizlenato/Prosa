@@ -138,6 +138,10 @@ pub enum Command {
         jid: String,
         participant_count: Option<i64>,
     },
+    UserInfoFetched {
+        session: u64,
+        updates: Vec<(String, Option<String>)>,
+    },
     Logout,
     Shutdown,
 }
@@ -284,6 +288,8 @@ struct Worker {
     on_demand_exhausted: HashSet<String>,
     group_meta_in_flight: HashSet<String>,
     group_meta_fetched: HashSet<String>,
+    business_info_in_flight: HashSet<String>,
+    business_info_fetched: HashSet<String>,
     connected: bool,
     awaiting_initial_history: bool,
     chats_dirty: bool,
@@ -322,6 +328,8 @@ impl Worker {
             on_demand_exhausted: HashSet::new(),
             group_meta_in_flight: HashSet::new(),
             group_meta_fetched: HashSet::new(),
+            business_info_in_flight: HashSet::new(),
+            business_info_fetched: HashSet::new(),
             connected: false,
             awaiting_initial_history: false,
             chats_dirty: false,
@@ -516,6 +524,28 @@ impl Worker {
                                 }
                             }
                         }
+                        Command::UserInfoFetched { session, updates } => {
+                            if session == self.session_gen {
+                                let mut any_updated = false;
+                                for (raw_jid, biz_name) in updates {
+                                    self.business_info_in_flight.remove(&raw_jid);
+                                    self.business_info_fetched.insert(raw_jid.clone());
+                                    let canonical = self.lid_dir.canonical_str(&raw_jid);
+                                    self.business_info_in_flight.remove(&canonical);
+                                    self.business_info_fetched.insert(canonical.clone());
+                                    if let Some(name) = biz_name.filter(|n| !n.is_empty())
+                                        && let Some(ref store) = self.store
+                                        && store.upsert_verified_name(&canonical, &name).is_ok()
+                                    {
+                                        any_updated = true;
+                                    }
+                                }
+                                if any_updated {
+                                    self.chats_dirty = true;
+                                    self.open_chat_dirty = true;
+                                }
+                            }
+                        }
                         Command::Logout => {
                             self.reset_session("Signed out.").await;
                         }
@@ -564,6 +594,8 @@ impl Worker {
         self.on_demand_exhausted.clear();
         self.group_meta_in_flight.clear();
         self.group_meta_fetched.clear();
+        self.business_info_in_flight.clear();
+        self.business_info_fetched.clear();
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
@@ -707,6 +739,13 @@ impl Worker {
                 self.pump_avatars();
                 self.pump_stickers();
                 self.pump_media();
+                if let Some(missing_biz) = self
+                    .store
+                    .as_ref()
+                    .map(Store::unsaved_dm_jids_missing_verified_name)
+                {
+                    self.request_business_info(missing_biz);
+                }
                 if let Some(open_jid) = self.open_chat.as_ref().map(|o| o.jid.clone())
                     && open_jid.ends_with("@g.us")
                 {
@@ -1133,8 +1172,18 @@ impl Worker {
                     open_chat_added += 1;
                 }
 
-                if !info.source.is_from_me && !info.push_name.is_empty() {
-                    let _ = store.upsert_push_name(&sender_jid, info.push_name.as_str());
+                if !info.source.is_from_me {
+                    if !info.push_name.is_empty() {
+                        let _ = store.upsert_push_name(&sender_jid, info.push_name.as_str());
+                    }
+                    if let Some(biz_name) = info
+                        .verified_name
+                        .as_deref()
+                        .and_then(|v| v.name.as_deref())
+                        .filter(|n| !n.is_empty())
+                    {
+                        let _ = store.upsert_verified_name(&sender_jid, biz_name);
+                    }
                 }
 
                 if info.source.is_from_me {
@@ -1355,6 +1404,16 @@ impl Worker {
                         let sender_jid = lid_dir.canonical_str(&msg.raw_sender);
                         if let Some(ref biz_name) = msg.verified_biz_name {
                             let _ = store.set_chat_name(&chat_jid, biz_name, false);
+                            let target_jid = if !msg.is_from_me && !sender_jid.is_empty() {
+                                sender_jid.as_str()
+                            } else if !chat_jid.ends_with("@g.us") {
+                                chat_jid.as_str()
+                            } else {
+                                ""
+                            };
+                            if !target_jid.is_empty() {
+                                let _ = store.upsert_verified_name(target_jid, biz_name);
+                            }
                         }
                         if !msg.is_from_me && !msg.push_name.is_empty() {
                             let _ = store.upsert_push_name(&sender_jid, &msg.push_name);
@@ -1573,6 +1632,74 @@ impl Worker {
         }
     }
 
+    fn request_business_info(&mut self, jids: Vec<String>) {
+        if !self.connected || jids.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let mut parsed_pairs: Vec<(String, Jid)> = Vec::new();
+        for raw in jids {
+            if raw.ends_with("@g.us")
+                || raw.ends_with("@newsletter")
+                || raw.ends_with("@broadcast")
+                || raw.ends_with("@status")
+                || self.business_info_in_flight.contains(&raw)
+                || self.business_info_fetched.contains(&raw)
+            {
+                continue;
+            }
+            if let Ok(parsed) = raw.parse::<Jid>()
+                && (parsed.is_pn() || parsed.is_lid())
+            {
+                self.business_info_in_flight.insert(raw.clone());
+                parsed_pairs.push((raw, parsed));
+            }
+        }
+        if parsed_pairs.is_empty() {
+            return;
+        }
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            for chunk in parsed_pairs.chunks(25) {
+                let query_jids: Vec<Jid> = chunk.iter().map(|(_, jid)| jid.clone()).collect();
+                let mut by_jid: HashMap<String, Option<String>> =
+                    chunk.iter().map(|(raw, _)| (raw.clone(), None)).collect();
+                match client.contacts().get_user_info(&query_jids).await {
+                    Ok(info_map) => {
+                        for (ret_jid, user_info) in info_map {
+                            let key = normalize_bare_jid(&ret_jid.to_string());
+                            let biz = user_info
+                                .verified_name
+                                .and_then(|v| v.name)
+                                .filter(|n| !n.is_empty());
+                            if let Some(slot) = by_jid.get_mut(&key) {
+                                if biz.is_some() {
+                                    *slot = biz;
+                                }
+                            } else if biz.is_some() {
+                                by_jid.insert(key, biz);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let summary = protocol_summary(&err.to_string());
+                        tracing::debug!(reason = %summary, "Business contact info fetch failed");
+                    }
+                }
+                let updates: Vec<(String, Option<String>)> = by_jid.into_iter().collect();
+                if cmd_tx
+                    .send(Command::UserInfoFetched { session, updates })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
     fn request_group_metadata(&mut self, group_jid: &str) {
         if !self.connected
             || !group_jid.ends_with("@g.us")
@@ -1779,6 +1906,14 @@ impl Worker {
             .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
             .map(|m| m.id.clone())
             .collect();
+        let should_fetch_biz = !jid.ends_with("@g.us")
+            && !jid.ends_with("@newsletter")
+            && !self.business_info_in_flight.contains(&jid)
+            && !self.business_info_fetched.contains(&jid)
+            && store
+                .unsaved_dm_jids_missing_verified_name()
+                .iter()
+                .any(|candidate| candidate == &jid);
         let read_update = store
             .mark_chat_read_all(&jid)
             .ok()
@@ -1801,6 +1936,8 @@ impl Worker {
         self.enqueue_sticker_ids(sticker_ids);
         if jid.ends_with("@g.us") {
             self.request_group_metadata(&jid);
+        } else if should_fetch_biz {
+            self.request_business_info(vec![jid]);
         }
     }
 
@@ -2086,6 +2223,8 @@ impl Worker {
         self.on_demand_exhausted.clear();
         self.group_meta_in_flight.clear();
         self.group_meta_fetched.clear();
+        self.business_info_in_flight.clear();
+        self.business_info_fetched.clear();
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
