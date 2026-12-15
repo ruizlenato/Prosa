@@ -38,6 +38,7 @@ pub struct ParsedHistoryMessage {
     pub verified_biz_name: Option<String>,
     pub is_delivered: bool,
     pub is_read: bool,
+    pub user_receipts: Vec<(String, bool, bool)>,
     pub reactions: Vec<(String, String, i64)>,
 }
 
@@ -272,6 +273,27 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             let is_from_me = wmi.key.from_me.unwrap_or(false);
             let (is_delivered, is_read) =
                 outgoing_delivery_state(is_from_me, is_group, wmi.status, &wmi.user_receipt);
+            let user_receipts = if is_from_me && is_group {
+                wmi.user_receipt
+                    .iter()
+                    .filter_map(|r| {
+                        let user_jid = r.user_jid.as_str();
+                        if user_jid.is_empty() {
+                            return None;
+                        }
+                        let read = r.read_timestamp.is_some_and(|t| t > 0)
+                            || r.played_timestamp.is_some_and(|t| t > 0);
+                        let delivered = read || r.receipt_timestamp.is_some_and(|t| t > 0);
+                        if delivered || read {
+                            Some((user_jid.to_string(), delivered, read))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let raw_sender = wmi
                 .key
                 .participant
@@ -334,6 +356,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
                 verified_biz_name,
                 is_delivered,
                 is_read,
+                user_receipts,
                 reactions,
             });
         }

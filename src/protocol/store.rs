@@ -105,7 +105,8 @@ impl Store {
                 last_message_time INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
                 unread_count INTEGER NOT NULL DEFAULT 0,
-                read_through INTEGER
+                read_through INTEGER,
+                participant_count INTEGER
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -154,10 +155,34 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS message_receipts (
+                message_id TEXT NOT NULL,
+                recipient_jid TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                read INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (message_id, recipient_jid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_receipts_msg
+                ON message_receipts (message_id);
             ",
         )?;
+        self.ensure_chat_columns()?;
         self.ensure_column_is_deleted()?;
         self.clean_group_sender_push_names()?;
+        Ok(())
+    }
+
+    fn ensure_chat_columns(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(chats)")?;
+        let has_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "participant_count");
+        drop(stmt);
+        if !has_col {
+            self.conn
+                .execute("ALTER TABLE chats ADD COLUMN participant_count INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -745,6 +770,19 @@ impl Store {
                 params![lid, pn],
             )?;
             self.conn.execute("DELETE FROM reactions WHERE sender_jid = ?1", params![lid])?;
+            self.conn.execute(
+                "INSERT INTO message_receipts (message_id, recipient_jid, delivered, read)
+                 SELECT message_id, ?2, delivered, read
+                 FROM message_receipts WHERE recipient_jid = ?1
+                 ON CONFLICT(message_id, recipient_jid) DO UPDATE SET
+                     delivered = MAX(message_receipts.delivered, excluded.delivered),
+                     read = MAX(message_receipts.read, excluded.read)",
+                params![lid, pn],
+            )?;
+            self.conn.execute(
+                "DELETE FROM message_receipts WHERE recipient_jid = ?1",
+                params![lid],
+            )?;
             Ok(())
         })();
         match res {
@@ -887,7 +925,9 @@ impl Store {
         }
 
         if inserted {
-            if let Some((delivered, read)) = early_receipt {
+            if msg.is_from_me && msg.chat_jid.ends_with("@g.us") {
+                let _ = self.recompute_group_receipt_for_message(&msg.chat_jid, &msg.id);
+            } else if let Some((delivered, read)) = early_receipt {
                 self.conn.execute(
                     "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
                      is_read = MAX(is_read, ?3) WHERE id = ?1",
@@ -1038,6 +1078,10 @@ impl Store {
 
     pub fn delete_chat(&self, chat_jid: &str) -> Result<(), StoreError> {
         self.conn.execute(
+            "DELETE FROM message_receipts WHERE message_id IN (SELECT id FROM messages WHERE chat_jid = ?1)",
+            params![chat_jid],
+        )?;
+        self.conn.execute(
             "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_jid = ?1)",
             params![chat_jid],
         )?;
@@ -1112,6 +1156,125 @@ impl Store {
             params![id, i32::from(delivered), i32::from(read)],
         )? > 0;
         Ok(updated)
+    }
+
+    pub fn get_chat_participant_count(&self, chat_jid: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT participant_count FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn set_chat_participant_count(&self, chat_jid: &str, count: i64) -> Result<(), StoreError> {
+        if count <= 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived, participant_count)
+             VALUES (?1, '', 0, 0, 0, 0, ?2)
+             ON CONFLICT(jid) DO UPDATE SET participant_count = excluded.participant_count",
+            params![chat_jid, count],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_group_receipt(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        recipient_jid: &str,
+        delivered: bool,
+        read: bool,
+    ) -> Result<bool, StoreError> {
+        if recipient_jid.is_empty() || (!delivered && !read) {
+            return Ok(false);
+        }
+        let delivered_flag = i32::from(delivered || read);
+        let read_flag = i32::from(read);
+        self.conn.execute(
+            "INSERT INTO message_receipts (message_id, recipient_jid, delivered, read)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(message_id, recipient_jid) DO UPDATE SET
+                 delivered = MAX(message_receipts.delivered, excluded.delivered),
+                 read = MAX(message_receipts.read, excluded.read)",
+            params![message_id, recipient_jid, delivered_flag, read_flag],
+        )?;
+        self.recompute_group_receipt_for_message(chat_jid, message_id)
+    }
+
+    fn recompute_group_receipt_for_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(participant_count) = self.get_chat_participant_count(chat_jid) else {
+            return Ok(false);
+        };
+        if participant_count <= 1 {
+            return Ok(false);
+        }
+        let expected = participant_count - 1;
+        let (delivered_cnt, read_cnt): (i64, i64) = self.conn.query_row(
+            "SELECT
+                COUNT(CASE WHEN delivered = 1 THEN 1 END),
+                COUNT(CASE WHEN read = 1 THEN 1 END)
+             FROM message_receipts
+             WHERE message_id = ?1",
+            params![message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let all_read = read_cnt >= expected;
+        let all_delivered = all_read || delivered_cnt >= expected;
+        if !all_delivered && !all_read {
+            return Ok(false);
+        }
+        let d_flag = i32::from(all_delivered);
+        let r_flag = i32::from(all_read);
+        let updated = self.conn.execute(
+            "UPDATE messages
+             SET is_delivered = MAX(is_delivered, ?2),
+                 is_read = MAX(is_read, ?3)
+             WHERE id = ?1 AND chat_jid = ?4 AND is_from_me = 1
+               AND (is_delivered < ?2 OR is_read < ?3)",
+            params![message_id, d_flag, r_flag, chat_jid],
+        )? > 0;
+        Ok(updated)
+    }
+
+    pub fn recompute_group_receipts(&self, chat_jid: &str) -> Result<bool, StoreError> {
+        let Some(participant_count) = self.get_chat_participant_count(chat_jid) else {
+            return Ok(false);
+        };
+        if participant_count <= 1 {
+            return Ok(false);
+        }
+        let mut message_ids = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT m.id
+                 FROM messages m
+                 INNER JOIN message_receipts r ON r.message_id = m.id
+                 WHERE m.chat_jid = ?1 AND m.is_from_me = 1
+                   AND (m.is_delivered = 0 OR m.is_read = 0)",
+            )?;
+            let rows = stmt.query_map(params![chat_jid], |row| row.get::<_, String>(0))?;
+            for id in rows.flatten() {
+                message_ids.push(id);
+            }
+        }
+        let mut any_updated = false;
+        for id in message_ids {
+            if self.recompute_group_receipt_for_message(chat_jid, &id)? {
+                any_updated = true;
+            }
+        }
+        Ok(any_updated)
     }
 }
 
@@ -1666,5 +1829,149 @@ mod tests {
         assert_eq!(by_id("m_known").sender_name, "Maria");
         assert_eq!(by_id("m_real").push_name, "Carlos");
         assert_eq!(by_id("m_real").sender_name, "Carlos");
+    }
+
+    #[test]
+    fn group_receipts_require_all_other_participants_for_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x91u8; 32]).unwrap();
+        let group = "120363000000000010@g.us";
+        let p1 = "551100000001@s.whatsapp.net";
+        let p2 = "551100000002@s.whatsapp.net";
+        let p3 = "551100000003@s.whatsapp.net";
+
+        store.set_chat_participant_count(group, 4).unwrap();
+        store
+            .save_message(
+                &NewMessage {
+                    id: "g_msg_1".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: "me".to_string(),
+                    is_from_me: true,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("hello group".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 1000,
+                    push_name: String::new(),
+                    edited_at: None,
+                    raw_proto: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(!store.record_group_receipt(group, "g_msg_1", p1, true, false).unwrap());
+        assert!(!store.record_group_receipt(group, "g_msg_1", p2, true, false).unwrap());
+        let msg = &store.get_recent_messages(group, 10)[0];
+        assert!(!msg.is_delivered);
+        assert!(!msg.is_read);
+
+        assert!(store.record_group_receipt(group, "g_msg_1", p3, true, false).unwrap());
+        let msg = &store.get_recent_messages(group, 10)[0];
+        assert!(msg.is_delivered);
+        assert!(!msg.is_read);
+
+        assert!(!store.record_group_receipt(group, "g_msg_1", p1, true, true).unwrap());
+        assert!(!store.record_group_receipt(group, "g_msg_1", p2, true, true).unwrap());
+        let msg = &store.get_recent_messages(group, 10)[0];
+        assert!(msg.is_delivered);
+        assert!(!msg.is_read);
+
+        assert!(store.record_group_receipt(group, "g_msg_1", p3, true, true).unwrap());
+        let msg = &store.get_recent_messages(group, 10)[0];
+        assert!(msg.is_delivered);
+        assert!(msg.is_read);
+    }
+
+    #[test]
+    fn group_receipts_wait_for_participant_count_and_recompute() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x92u8; 32]).unwrap();
+        let group = "120363000000000011@g.us";
+        let p1 = "551100000011@s.whatsapp.net";
+        let p2 = "551100000012@s.whatsapp.net";
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "g_msg_2".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: "me".to_string(),
+                    is_from_me: true,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("waiting".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 2000,
+                    push_name: String::new(),
+                    edited_at: None,
+                    raw_proto: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(!store.record_group_receipt(group, "g_msg_2", p1, true, true).unwrap());
+        assert!(!store.record_group_receipt(group, "g_msg_2", p2, true, true).unwrap());
+        assert!(!store.get_recent_messages(group, 10)[0].is_read);
+
+        store.set_chat_participant_count(group, 3).unwrap();
+        assert!(store.recompute_group_receipts(group).unwrap());
+        let msg = &store.get_recent_messages(group, 10)[0];
+        assert!(msg.is_delivered);
+        assert!(msg.is_read);
+    }
+
+    #[test]
+    fn reconcile_lid_merges_message_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x93u8; 32]).unwrap();
+        let group = "120363000000000012@g.us";
+        let lid = "777888999@lid";
+        let pn = "5511999887766@s.whatsapp.net";
+
+        store.set_chat_participant_count(group, 3).unwrap();
+        store
+            .save_message(
+                &NewMessage {
+                    id: "g_msg_3".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: "me".to_string(),
+                    is_from_me: true,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("dedup".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 3000,
+                    push_name: String::new(),
+                    edited_at: None,
+                    raw_proto: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        store.record_group_receipt(group, "g_msg_3", lid, true, false).unwrap();
+        store.record_group_receipt(group, "g_msg_3", pn, true, true).unwrap();
+        store.reconcile_lid_to_pn(lid, pn).unwrap();
+
+        let (count, delivered, read): (i64, i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*), MAX(delivered), MAX(read) FROM message_receipts WHERE message_id = 'g_msg_3' AND recipient_jid = ?1",
+                params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(delivered, 1);
+        assert_eq!(read, 1);
+        // Only 1 distinct non-self participant acknowledged in a 3-person group, so not read by all yet.
+        assert!(!store.recompute_group_receipts(group).unwrap());
+        assert!(!store.get_recent_messages(group, 10)[0].is_read);
     }
 }

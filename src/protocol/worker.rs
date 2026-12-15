@@ -115,6 +115,11 @@ pub enum Command {
         jid: String,
         ok: bool,
     },
+    GroupMetadataFetched {
+        session: u64,
+        jid: String,
+        participant_count: Option<i64>,
+    },
     Logout,
     Shutdown,
 }
@@ -250,6 +255,8 @@ struct Worker {
     typing_states: HashMap<String, HashMap<String, (TypingKind, Instant)>>,
     on_demand_in_flight: HashSet<String>,
     on_demand_exhausted: HashSet<String>,
+    group_meta_in_flight: HashSet<String>,
+    group_meta_fetched: HashSet<String>,
     connected: bool,
     awaiting_initial_history: bool,
     chats_dirty: bool,
@@ -284,6 +291,8 @@ impl Worker {
             typing_states: HashMap::new(),
             on_demand_in_flight: HashSet::new(),
             on_demand_exhausted: HashSet::new(),
+            group_meta_in_flight: HashSet::new(),
+            group_meta_fetched: HashSet::new(),
             connected: false,
             awaiting_initial_history: false,
             chats_dirty: false,
@@ -416,6 +425,32 @@ impl Worker {
                                 }
                             }
                         }
+                        Command::GroupMetadataFetched {
+                            session,
+                            jid,
+                            participant_count,
+                        } => {
+                            if session == self.session_gen {
+                                self.group_meta_in_flight.remove(&jid);
+                                if let Some(count) = participant_count
+                                    && count > 0
+                                {
+                                    self.group_meta_fetched.insert(jid.clone());
+                                    if let Some(ref store) = self.store {
+                                        let _ = store.set_chat_participant_count(&jid, count);
+                                        if store.recompute_group_receipts(&jid).unwrap_or(false) {
+                                            self.chats_dirty = true;
+                                            let is_open = self.open_chat.as_ref().is_some_and(|open| {
+                                                self.lid_dir.canonical_str(&open.jid) == jid
+                                            });
+                                            if is_open {
+                                                self.open_chat_dirty = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Command::Logout => {
                             self.reset_session("Signed out.").await;
                         }
@@ -462,6 +497,8 @@ impl Worker {
         self.pending_read_sync.clear();
         self.on_demand_in_flight.clear();
         self.on_demand_exhausted.clear();
+        self.group_meta_in_flight.clear();
+        self.group_meta_fetched.clear();
         self.avatars.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
@@ -601,6 +638,11 @@ impl Worker {
                 }
                 self.avatars.enqueue_stale(chat_jids);
                 self.pump_avatars();
+                if let Some(open_jid) = self.open_chat.as_ref().map(|o| o.jid.clone())
+                    && open_jid.ends_with("@g.us")
+                {
+                    self.request_group_metadata(&open_jid);
+                }
             }
             Event::Disconnected(_) => {
                 self.connected = false;
@@ -710,14 +752,22 @@ impl Worker {
             }
             Event::GroupUpdate(update) => {
                 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
-                if let GroupNotificationAction::Subject { ref subject, .. } = *update.action {
-                    if !subject.is_empty() {
-                        if let Some(ref store) = self.store {
-                            let chat_jid = normalize_bare_jid(&update.group_jid.to_non_ad().to_string());
+                let chat_jid = normalize_bare_jid(&update.group_jid.to_non_ad().to_string());
+                match *update.action {
+                    GroupNotificationAction::Subject { ref subject, .. } => {
+                        if !subject.is_empty()
+                            && let Some(ref store) = self.store
+                        {
                             let _ = store.set_chat_name(&chat_jid, subject, true);
                             self.chats_dirty = true;
                         }
                     }
+                    GroupNotificationAction::Add { .. }
+                    | GroupNotificationAction::Remove { .. } => {
+                        self.group_meta_fetched.remove(&chat_jid);
+                        self.request_group_metadata(&chat_jid);
+                    }
+                    _ => {}
                 }
             }
             Event::ContactUpdate(update) => {
@@ -1042,20 +1092,64 @@ impl Worker {
             .or(receipt.source.sender_alt.as_ref());
         let chat_jid = self.resolve_jid_async(&receipt.source.chat, chat_alt).await;
 
-        let Some(ref store) = self.store else {
-            return;
-        };
-
         match receipt.r#type {
             ReceiptType::ReadSelf => {
                 let through_ms = receipt.timestamp.as_millis();
-                let _ = store.mark_read_through(&chat_jid, through_ms);
+                if let Some(ref store) = self.store {
+                    let _ = store.mark_read_through(&chat_jid, through_ms);
+                }
                 self.pending_read_sync.remove(&chat_jid);
                 self.chats_dirty = true;
             }
             ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played => {
                 let is_read = matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played);
                 let is_delivered = is_read || matches!(receipt.r#type, ReceiptType::Delivered);
+                if chat_jid.ends_with("@g.us") {
+                    let recipient_jid = self
+                        .resolve_jid_async(&receipt.source.sender, receipt.source.sender_alt.as_ref())
+                        .await;
+                    if recipient_jid.is_empty() || self.is_own_jid(&recipient_jid) {
+                        return;
+                    }
+                    let mut any_updated = false;
+                    let needs_meta = if let Some(ref store) = self.store {
+                        for msg_id in &receipt.message_ids {
+                            let id = msg_id.to_string();
+                            if store
+                                .record_group_receipt(
+                                    &chat_jid,
+                                    &id,
+                                    &recipient_jid,
+                                    is_delivered,
+                                    is_read,
+                                )
+                                .unwrap_or(false)
+                            {
+                                any_updated = true;
+                            }
+                        }
+                        store.get_chat_participant_count(&chat_jid).is_none()
+                    } else {
+                        false
+                    };
+                    if needs_meta {
+                        self.request_group_metadata(&chat_jid);
+                    }
+                    if any_updated {
+                        self.chats_dirty = true;
+                        let is_open = self
+                            .open_chat
+                            .as_ref()
+                            .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
+                        if is_open {
+                            self.open_chat_dirty = true;
+                        }
+                    }
+                    return;
+                }
+                let Some(ref store) = self.store else {
+                    return;
+                };
                 let mut any_updated = false;
                 for msg_id in &receipt.message_ids {
                     let id = msg_id.to_string();
@@ -1095,6 +1189,8 @@ impl Worker {
     }
 
     fn apply_history_chunk(&mut self, chunk: ParsedHistoryChunk) {
+        let own_pn = self.own_jid_str();
+        let own_lid = self.own_lid_str();
         let Some(ref store) = self.store else {
             return;
         };
@@ -1194,6 +1290,24 @@ impl Worker {
                             conv_saved += 1;
                             if is_open_conv {
                                 open_chat_affected = true;
+                            }
+                        }
+                        if new_msg.is_from_me && chat_jid.ends_with("@g.us") {
+                            for (r_user, delivered, read) in &msg.user_receipts {
+                                let canon = lid_dir.canonical_str(r_user);
+                                if canon.is_empty()
+                                    || own_pn.as_deref() == Some(canon.as_str())
+                                    || own_lid.as_deref() == Some(canon.as_str())
+                                {
+                                    continue;
+                                }
+                                if store
+                                    .record_group_receipt(&chat_jid, &msg_id, &canon, *delivered, *read)
+                                    .unwrap_or(false)
+                                    && is_open_conv
+                                {
+                                    open_chat_affected = true;
+                                }
                             }
                         }
                         for (r_sender, r_emoji, r_ts) in msg.reactions {
@@ -1312,7 +1426,60 @@ impl Worker {
         self.client
             .as_ref()
             .and_then(|c| c.pn())
-            .map(|j| j.to_non_ad().to_string())
+            .map(|j| normalize_bare_jid(&j.to_non_ad().to_string()))
+    }
+
+    fn own_lid_str(&self) -> Option<String> {
+        self.client
+            .as_ref()
+            .and_then(|c| c.lid())
+            .map(|j| normalize_bare_jid(&j.to_non_ad().to_string()))
+    }
+
+    fn is_own_jid(&self, jid: &str) -> bool {
+        self.own_jid_str().as_deref() == Some(jid) || self.own_lid_str().as_deref() == Some(jid)
+    }
+
+    fn request_group_metadata(&mut self, group_jid: &str) {
+        if !self.connected
+            || !group_jid.ends_with("@g.us")
+            || self.group_meta_in_flight.contains(group_jid)
+            || self.group_meta_fetched.contains(group_jid)
+        {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(parsed_jid) = group_jid.parse::<Jid>() else {
+            return;
+        };
+        let jid = group_jid.to_string();
+        self.group_meta_in_flight.insert(jid.clone());
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let participant_count = match client.groups().fetch_metadata(&parsed_jid).await {
+                Ok(meta) => {
+                    let count = meta
+                        .participant_count
+                        .map(i64::from)
+                        .unwrap_or(0)
+                        .max(meta.participants.len() as i64);
+                    (count > 0).then_some(count)
+                }
+                Err(err) => {
+                    let summary = protocol_summary(&err.to_string());
+                    tracing::debug!(reason = %summary, "Group metadata fetch failed");
+                    None
+                }
+            };
+            let _ = cmd_tx.send(Command::GroupMetadataFetched {
+                session,
+                jid,
+                participant_count,
+            });
+        });
     }
 
     fn pump_avatars(&mut self) {
@@ -1388,6 +1555,9 @@ impl Worker {
             self.queue_read_sync(&jid, max_ts);
         }
         self.enqueue_group_sender_avatars(senders);
+        if jid.ends_with("@g.us") {
+            self.request_group_metadata(&jid);
+        }
     }
 
     fn emit_open_chat_refresh(&mut self) {
@@ -1615,6 +1785,8 @@ impl Worker {
         self.emit(BackendEvent::ChatPresenceChanged(HashMap::new()));
         self.on_demand_in_flight.clear();
         self.on_demand_exhausted.clear();
+        self.group_meta_in_flight.clear();
+        self.group_meta_fetched.clear();
         self.avatars.clear();
         self.clear_qr_file();
 
