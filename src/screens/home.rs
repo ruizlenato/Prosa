@@ -24,11 +24,13 @@ pub struct HomeProps {
     pub messages: Arc<[MessageItem]>,
     pub messages_open_generation: u64,
     pub has_older: bool,
+    pub jump_request: Option<(u64, String)>,
     pub left_panel_ratio: f64,
     pub pane_open: bool,
     pub scheme: ColorScheme,
     pub on_chat_selected: Callback<String>,
     pub on_load_older: Callback<String>,
+    pub on_jump_to_message: Callback<(String, String)>,
     pub on_left_panel_ratio_changed: Callback<f64>,
 }
 
@@ -44,6 +46,7 @@ impl PartialEq for HomeProps {
             && (Arc::ptr_eq(&self.messages, &other.messages) || self.messages == other.messages)
             && self.messages_open_generation == other.messages_open_generation
             && self.has_older == other.has_older
+            && self.jump_request == other.jump_request
             && (self.left_panel_ratio - other.left_panel_ratio).abs() < 0.0001
             && self.pane_open == other.pane_open
             && self.scheme == other.scheme
@@ -241,8 +244,10 @@ impl Component for HomeScreen {
                 &input.messages,
                 input.messages_open_generation,
                 input.has_older,
+                input.jump_request.as_ref(),
                 selected_typing,
                 &input.on_load_older,
+                &input.on_jump_to_message,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 scheme,
@@ -307,8 +312,10 @@ impl Component for HomeScreen {
                 &input.messages,
                 input.messages_open_generation,
                 input.has_older,
+                input.jump_request.as_ref(),
                 selected_typing,
                 &input.on_load_older,
+                &input.on_jump_to_message,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 scheme,

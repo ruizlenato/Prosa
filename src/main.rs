@@ -42,6 +42,7 @@ enum Message {
     TogglePane,
     SelectChat(String),
     LoadOlder(String),
+    JumpToMessage(String, String),
     LeftPanelRatioChanged(f64),
 }
 
@@ -64,6 +65,8 @@ struct ProsaApp {
     chat_open_generation: u64,
     messages_open_generation: u64,
     older_available: bool,
+    jump_seq: u64,
+    jump_request: Option<(u64, String)>,
     left_panel_ratio: f64,
     render_gen: u64,
 }
@@ -179,6 +182,22 @@ impl ProsaApp {
                         self.older_available = older_available;
                     }
                 }
+                BackendEvent::JumpToMessageReady {
+                    jid,
+                    generation,
+                    target_id,
+                    messages,
+                    older_available,
+                } => {
+                    if self.selected_chat_jid.as_deref() == Some(jid.as_str())
+                        && self.chat_open_generation == generation
+                    {
+                        self.messages = Arc::from(messages);
+                        self.older_available = older_available;
+                        self.jump_seq = self.jump_seq.wrapping_add(1);
+                        self.jump_request = Some((self.jump_seq, target_id));
+                    }
+                }
                 BackendEvent::ChatCanonicalized { from, to } => {
                     if self.selected_chat_jid.as_deref() == Some(from.as_str()) {
                         self.selected_chat_jid = Some(to);
@@ -233,6 +252,8 @@ impl Component for ProsaApp {
             chat_open_generation: 0,
             messages_open_generation: 0,
             older_available: false,
+            jump_seq: 0,
+            jump_request: None,
             left_panel_ratio: screens::home::DEFAULT_LEFT_PANEL_RATIO,
             render_gen: 0,
         }
@@ -256,6 +277,7 @@ impl Component for ProsaApp {
                 self.selected_chat_jid = Some(jid.clone());
                 self.chat_open_generation = self.chat_open_generation.wrapping_add(1);
                 self.older_available = false;
+                self.jump_request = None;
                 self.backend.send(Command::OpenChat {
                     jid,
                     generation: self.chat_open_generation,
@@ -269,6 +291,18 @@ impl Component for ProsaApp {
                         jid,
                         before_ts,
                         before_id,
+                        generation: self.chat_open_generation,
+                    });
+                }
+            }
+            Message::JumpToMessage(jid, target_id) => {
+                if self.messages.iter().any(|m| m.id == target_id) {
+                    self.jump_seq = self.jump_seq.wrapping_add(1);
+                    self.jump_request = Some((self.jump_seq, target_id));
+                } else {
+                    self.backend.send(Command::JumpToMessage {
+                        jid,
+                        target_id,
                         generation: self.chat_open_generation,
                     });
                 }
@@ -344,6 +378,7 @@ impl Component for ProsaApp {
             AppScreen::Main => {
                 let select_cb = context.callback(Message::SelectChat);
                 let older_cb = context.callback(Message::LoadOlder);
+                let jump_cb = context.callback(|(jid, target_id)| Message::JumpToMessage(jid, target_id));
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
@@ -354,11 +389,13 @@ impl Component for ProsaApp {
                     messages: Arc::clone(&self.messages),
                     messages_open_generation: self.messages_open_generation,
                     has_older: self.older_available,
+                    jump_request: self.jump_request.clone(),
                     left_panel_ratio: self.left_panel_ratio,
                     pane_open: self.pane_open,
                     scheme: self.scheme,
                     on_chat_selected: select_cb,
                     on_load_older: older_cb,
+                    on_jump_to_message: jump_cb,
                     on_left_panel_ratio_changed: ratio_cb,
                 })
             }

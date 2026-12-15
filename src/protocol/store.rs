@@ -1389,6 +1389,29 @@ impl Store {
         }
         Ok(any_updated)
     }
+
+    pub fn count_messages_from_target(&self, chat_jid: &str, target_id: &str) -> Option<i64> {
+        let ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT timestamp FROM messages WHERE chat_jid = ?1 AND id = ?2",
+                params![chat_jid, target_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE chat_jid = ?1 AND (timestamp > ?2 OR (timestamp = ?2 AND id >= ?3))",
+                params![chat_jid, ts, target_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        Some((count + 6).min(2000))
+    }
 }
 
 #[cfg(test)]
@@ -2250,5 +2273,43 @@ mod tests {
         assert_eq!(join_quote.message_id, "orig_me");
         assert!(join_quote.is_from_me);
         assert_eq!(join_quote.text_content.as_deref(), Some("My original message"));
+    }
+
+    #[test]
+    fn count_messages_from_target_finds_older_message_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x95u8; 32]).unwrap();
+        let chat = "551188889999@s.whatsapp.net";
+
+        for i in 1..=20 {
+            store
+                .save_message(
+                    &NewMessage {
+                        id: format!("m_{i:02}"),
+                        chat_jid: chat.to_string(),
+                        sender_jid: chat.to_string(),
+                        is_from_me: false,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some(format!("msg {i}")),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp: i * 1000,
+                        push_name: "Ana".to_string(),
+                        edited_at: None,
+                        raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(store.count_messages_from_target(chat, "m_05"), Some(22));
+        assert_eq!(store.count_messages_from_target(chat, "m_20"), Some(7));
+        assert_eq!(store.count_messages_from_target(chat, "missing"), None);
     }
 }

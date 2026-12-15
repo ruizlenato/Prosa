@@ -95,6 +95,11 @@ pub enum Command {
         before_id: String,
         generation: u64,
     },
+    JumpToMessage {
+        jid: String,
+        target_id: String,
+        generation: u64,
+    },
     SendText { jid: String, text: String },
     SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
@@ -144,6 +149,13 @@ pub enum BackendEvent {
     OlderMessagesLoaded {
         jid: String,
         generation: u64,
+        messages: Vec<MessageItem>,
+        older_available: bool,
+    },
+    JumpToMessageReady {
+        jid: String,
+        generation: u64,
+        target_id: String,
         messages: Vec<MessageItem>,
         older_available: bool,
     },
@@ -345,6 +357,13 @@ impl Worker {
                             generation,
                         } => {
                             self.handle_load_older(jid, before_ts, before_id, generation);
+                        }
+                        Command::JumpToMessage {
+                            jid,
+                            target_id,
+                            generation,
+                        } => {
+                            self.handle_jump_to_message(jid, target_id, generation);
                         }
                         Command::SendText { .. } => {}
                         Command::SetLeftPanelRatio(ratio) => {
@@ -1793,6 +1812,37 @@ impl Worker {
         self.emit(BackendEvent::OlderMessagesLoaded {
             jid,
             generation,
+            messages,
+            older_available,
+        });
+        self.enqueue_group_sender_avatars(senders);
+    }
+
+    fn handle_jump_to_message(&mut self, jid: String, target_id: String, generation: u64) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let Some(ref mut open) = self.open_chat else {
+            return;
+        };
+        let canonical = self.lid_dir.canonical_str(&open.jid);
+        if open.generation != generation
+            || (canonical != jid && open.jid != jid && canonical != self.lid_dir.canonical_str(&jid))
+        {
+            return;
+        }
+        let Some(needed) = store.count_messages_from_target(&canonical, &target_id) else {
+            return;
+        };
+        open.loaded_limit = open.loaded_limit.max(needed);
+        let loaded_limit = open.loaded_limit;
+        let messages = store.get_recent_messages(&canonical, loaded_limit);
+        let senders = collect_group_senders(&canonical, &messages);
+        let older_available = self.compute_older_available(store, &canonical, &messages);
+        self.emit(BackendEvent::JumpToMessageReady {
+            jid: canonical,
+            generation,
+            target_id,
             messages,
             older_available,
         });
