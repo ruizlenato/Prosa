@@ -90,37 +90,8 @@ pub fn outgoing_delivery_state(
     (delivered, read)
 }
 
-fn unwrap_container<'a>(mut msg: &'a Message) -> &'a Message {
-    for _ in 0..4 {
-        if let Some(inner) = msg
-            .ephemeral_message
-            .as_option()
-            .and_then(|e| e.message.as_option())
-        {
-            msg = inner;
-        } else if let Some(inner) = msg
-            .view_once_message
-            .as_option()
-            .and_then(|v| v.message.as_option())
-        {
-            msg = inner;
-        } else if let Some(inner) = msg
-            .view_once_message_v2
-            .as_option()
-            .and_then(|v| v.message.as_option())
-        {
-            msg = inner;
-        } else if let Some(inner) = msg
-            .document_with_caption_message
-            .as_option()
-            .and_then(|d| d.message.as_option())
-        {
-            msg = inner;
-        } else {
-            break;
-        }
-    }
-    msg
+fn unwrap_container(msg: &Message) -> &Message {
+    msg.get_base_message()
 }
 
 fn extract_plain_text(msg: &Message) -> Option<String> {

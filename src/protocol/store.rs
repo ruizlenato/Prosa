@@ -448,7 +448,11 @@ impl Store {
                 CASE
                     WHEN m.quoted_sender_jid = 'me' OR COALESCE(qm.is_from_me, 0) != 0 THEN 1
                     ELSE 0
-                END AS quoted_is_from_me
+                END AS quoted_is_from_me,
+                CASE
+                    WHEN m.media_type = 'sticker' THEN m.raw_proto
+                    ELSE NULL
+                END AS sticker_proto
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -502,7 +506,11 @@ impl Store {
                 CASE
                     WHEN m.quoted_sender_jid = 'me' OR COALESCE(qm.is_from_me, 0) != 0 THEN 1
                     ELSE 0
-                END AS quoted_is_from_me
+                END AS quoted_is_from_me,
+                CASE
+                    WHEN m.media_type = 'sticker' THEN m.raw_proto
+                    ELSE NULL
+                END AS sticker_proto
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -549,8 +557,25 @@ impl Store {
                 text_content: quoted_text,
                 media_type: quoted_media_type,
             });
+            let msg_id: String = row.get(0)?;
+            let media_type: String = row.get(8)?;
+            let is_deleted = row.get::<_, i64>(12)? != 0;
+            let sticker_proto: Option<Vec<u8>> = row.get(20)?;
+            let (sticker_uri, sticker_audio_uri, sticker_has_audio) =
+                if !is_deleted && media_type == "sticker" {
+                    if let Some(raw) = sticker_proto.as_deref()
+                        && let Some(meta) = super::stickers::inspect_sticker_proto(&msg_id, raw)
+                    {
+                        let (uri, audio_uri) = super::stickers::cached_sticker_uris(&meta.cache_key);
+                        (uri, audio_uri, meta.has_audio)
+                    } else {
+                        (None, None, false)
+                    }
+                } else {
+                    (None, None, false)
+                };
             Ok(MessageItem {
-                id: row.get(0)?,
+                id: msg_id,
                 is_from_me,
                 is_delivered: row.get::<_, i64>(2)? != 0,
                 is_read: row.get::<_, i64>(3)? != 0,
@@ -559,13 +584,16 @@ impl Store {
                 text_content: row.get(5)?,
                 timestamp: row.get(6)?,
                 push_name: sanitize_display_name(&push_name),
-                media_type: row.get(8)?,
+                media_type,
                 sender_name: sanitize_display_name(&sender_name),
                 sender_saved: row.get::<_, i64>(10)? != 0,
                 edited_at: row.get(11)?,
-                is_deleted: row.get::<_, i64>(12)? != 0,
+                is_deleted,
                 reactions: Vec::new(),
                 quoted,
+                sticker_uri,
+                sticker_audio_uri,
+                sticker_has_audio,
             })
         };
 
@@ -1411,6 +1439,19 @@ impl Store {
             )
             .ok()?;
         Some((count + 6).min(2000))
+    }
+
+    pub fn get_message_raw_proto(&self, message_id: &str) -> Option<Vec<u8>> {
+        self.conn
+            .query_row(
+                "SELECT raw_proto FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
     }
 }
 

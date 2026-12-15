@@ -24,6 +24,7 @@ use super::models::{
     ChatListItem, MessageItem, NewChat, NewContact, NewMessage, TypingKind, TypingParticipant,
 };
 use super::read_sync::ReadSync;
+use super::stickers::{self, MAX_CONCURRENT_STICKERS, StickerOutcome, StickerQueue};
 use super::store::Store;
 use crate::diagnostics::protocol_summary;
 
@@ -114,6 +115,11 @@ pub enum Command {
         session: u64,
         jid: String,
         outcome: AvatarOutcome,
+    },
+    StickerFetched {
+        session: u64,
+        message_id: String,
+        outcome: StickerOutcome,
     },
     OnDemandHistoryRequested {
         session: u64,
@@ -256,6 +262,7 @@ struct Worker {
     http_client: Arc<dyn HttpClient>,
     lid_dir: LidDirectory,
     avatars: AvatarQueue,
+    stickers: StickerQueue,
     contacts_syncing: bool,
     session_gen: u64,
     qr_gen: u64,
@@ -292,6 +299,7 @@ impl Worker {
             http_client: Arc::new(UreqHttpClient::new()),
             lid_dir: LidDirectory::default(),
             avatars: AvatarQueue::default(),
+            stickers: StickerQueue::default(),
             contacts_syncing: false,
             session_gen: 0,
             qr_gen: 0,
@@ -432,6 +440,19 @@ impl Worker {
                                 self.pump_avatars();
                             }
                         }
+                        Command::StickerFetched {
+                            session,
+                            message_id,
+                            outcome,
+                        } => {
+                            if session == self.session_gen {
+                                self.stickers.finish(&message_id, outcome);
+                                if outcome == StickerOutcome::Saved {
+                                    self.open_chat_dirty = true;
+                                }
+                                self.pump_stickers();
+                            }
+                        }
                         Command::OnDemandHistoryRequested { session, jid, ok } => {
                             if session == self.session_gen && !ok {
                                 self.on_demand_in_flight.remove(&jid);
@@ -519,6 +540,7 @@ impl Worker {
         self.group_meta_in_flight.clear();
         self.group_meta_fetched.clear();
         self.avatars.clear();
+        self.stickers.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
         let msg_path = messages_db_path();
@@ -657,6 +679,7 @@ impl Worker {
                 }
                 self.avatars.enqueue_stale(chat_jids);
                 self.pump_avatars();
+                self.pump_stickers();
                 if let Some(open_jid) = self.open_chat.as_ref().map(|o| o.jid.clone())
                     && open_jid.ends_with("@g.us")
                 {
@@ -1612,6 +1635,47 @@ impl Worker {
         self.pump_avatars();
     }
 
+    fn enqueue_sticker_ids(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.stickers.enqueue(&id);
+        }
+        self.pump_stickers();
+    }
+
+    fn pump_stickers(&mut self) {
+        if !self.connected {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        while let Some(message_id) = self.stickers.pop_next(MAX_CONCURRENT_STICKERS) {
+            let Some(raw_proto) = self
+                .store
+                .as_ref()
+                .and_then(|s| s.get_message_raw_proto(&message_id))
+            else {
+                self.stickers.finish(&message_id, StickerOutcome::Unsupported);
+                continue;
+            };
+            let client = Arc::clone(&client);
+            let session = self.session_gen;
+            let cmd_tx = self.cmd_tx.clone();
+            tokio::spawn(async move {
+                let outcome =
+                    stickers::fetch_sticker_to_cache(&client, &message_id, &raw_proto).await;
+                let _ = cmd_tx.send(Command::StickerFetched {
+                    session,
+                    message_id,
+                    outcome,
+                });
+            });
+        }
+    }
+
     fn handle_open_chat(&mut self, jid: String, generation: u64) {
         self.open_chat = Some(OpenChatState {
             jid: jid.clone(),
@@ -1624,6 +1688,11 @@ impl Worker {
         let messages = store.get_recent_messages(&jid, INITIAL_MESSAGE_PAGE);
         let senders = collect_group_senders(&jid, &messages);
         let older_available = self.compute_older_available(store, &jid, &messages);
+        let sticker_ids: Vec<String> = messages
+            .iter()
+            .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
+            .map(|m| m.id.clone())
+            .collect();
         self.emit(BackendEvent::MessagesLoaded {
             jid: jid.clone(),
             generation,
@@ -1638,6 +1707,7 @@ impl Worker {
             self.queue_read_sync(&jid, max_ts);
         }
         self.enqueue_group_sender_avatars(senders);
+        self.enqueue_sticker_ids(sticker_ids);
         if jid.ends_with("@g.us") {
             self.request_group_metadata(&jid);
         }
@@ -1668,6 +1738,11 @@ impl Worker {
         let messages = store.get_recent_messages(&canonical, loaded_limit);
         let senders = collect_group_senders(&canonical, &messages);
         let older_available = self.compute_older_available(store, &canonical, &messages);
+        let sticker_ids: Vec<String> = messages
+            .iter()
+            .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
+            .map(|m| m.id.clone())
+            .collect();
         self.emit(BackendEvent::MessagesUpdated {
             jid: canonical,
             generation,
@@ -1675,6 +1750,7 @@ impl Worker {
             older_available,
         });
         self.enqueue_group_sender_avatars(senders);
+        self.enqueue_sticker_ids(sticker_ids);
     }
 
     fn spawn_mark_as_read(&self, chat_jid: &str, targets: Vec<(String, String)>) {
@@ -1803,6 +1879,11 @@ impl Worker {
         }
         let senders = collect_group_senders(&jid, &messages);
         let older_available = self.compute_older_available(store, &jid, &messages);
+        let sticker_ids: Vec<String> = messages
+            .iter()
+            .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
+            .map(|m| m.id.clone())
+            .collect();
         if let Some(ref mut open) = self.open_chat
             && open.jid == jid
             && open.generation == generation
@@ -1816,6 +1897,7 @@ impl Worker {
             older_available,
         });
         self.enqueue_group_sender_avatars(senders);
+        self.enqueue_sticker_ids(sticker_ids);
     }
 
     fn handle_jump_to_message(&mut self, jid: String, target_id: String, generation: u64) {
@@ -1839,6 +1921,11 @@ impl Worker {
         let messages = store.get_recent_messages(&canonical, loaded_limit);
         let senders = collect_group_senders(&canonical, &messages);
         let older_available = self.compute_older_available(store, &canonical, &messages);
+        let sticker_ids: Vec<String> = messages
+            .iter()
+            .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
+            .map(|m| m.id.clone())
+            .collect();
         self.emit(BackendEvent::JumpToMessageReady {
             jid: canonical,
             generation,
@@ -1847,6 +1934,7 @@ impl Worker {
             older_available,
         });
         self.enqueue_group_sender_avatars(senders);
+        self.enqueue_sticker_ids(sticker_ids);
     }
 
     async fn check_link_health(&mut self) {
@@ -1902,6 +1990,7 @@ impl Worker {
         self.group_meta_in_flight.clear();
         self.group_meta_fetched.clear();
         self.avatars.clear();
+        self.stickers.clear();
         self.clear_qr_file();
 
         if let Some(client) = self.client.take() {
@@ -1916,6 +2005,7 @@ impl Worker {
 
         remove_session_files_with_retry().await;
         avatars::clear_avatar_cache();
+        stickers::clear_sticker_cache();
         let _ = keyring::delete_key();
         tracing::info!("Session and databases cleared");
 

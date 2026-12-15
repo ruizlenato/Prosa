@@ -151,6 +151,9 @@ pub struct MessageItem {
     pub is_deleted: bool,
     pub reactions: Vec<(String, usize)>,
     pub quoted: Option<QuotedMessage>,
+    pub sticker_uri: Option<String>,
+    pub sticker_audio_uri: Option<String>,
+    pub sticker_has_audio: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

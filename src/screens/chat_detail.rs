@@ -464,6 +464,146 @@ fn build_quoted_card(
     card.into()
 }
 
+fn build_sticker_bubble(
+    msg: &MessageItem,
+    chat_jid: &str,
+    sender_line: Option<View>,
+    quote_sender: &LocalSender<MessageListMessage>,
+    bubble_max_width: f64,
+    scheme: ColorScheme,
+) -> View {
+    let alignment = if msg.is_from_me {
+        HorizontalAlignment::Right
+    } else {
+        HorizontalAlignment::Left
+    };
+    let mut stack_children: Vec<KeyedView> = Vec::new();
+    if sender_line.is_some() || msg.quoted.is_some() {
+        let mut header_items: Vec<KeyedView> = Vec::new();
+        if let Some(sender) = sender_line {
+            header_items.push(KeyedView::new("sender", sender));
+        }
+        if let Some(quoted) = &msg.quoted {
+            header_items.push(KeyedView::new(
+                "quote",
+                build_quoted_card(quoted, chat_jid, quote_sender, scheme),
+            ));
+        }
+        stack_children.push(KeyedView::new(
+            "sticker-header",
+            Border::new()
+                .background(bubble_fill(msg.is_from_me, scheme))
+                .border_brush(bubble_border_color(msg.is_from_me, scheme))
+                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                .corner_radius(8.0)
+                .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+                .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                .max_width(bubble_max_width)
+                .horizontal_alignment(alignment)
+                .content(StackPanel::new().spacing(2.0).keyed_children(header_items)),
+        ));
+    }
+
+    let base_visual: View = if let Some(uri) = &msg.sticker_uri {
+        image(uri).width(180.0).height(180.0).into()
+    } else {
+        Border::new()
+            .width(160.0)
+            .height(160.0)
+            .corner_radius(8.0)
+            .background(Color::argb(0x18, 0x80, 0x80, 0x80))
+            .content(
+                TextBlock::new()
+                    .text("🎭")
+                    .font_size(40.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )
+            .into()
+    };
+
+    let sticker_view: View = if msg.sticker_has_audio {
+        let speaker_badge = Border::new()
+            .width(28.0)
+            .height(28.0)
+            .corner_radius(14.0)
+            .background(Color::argb(0xB3, 0x18, 0x18, 0x18))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .margin(Thickness::new(6.0, 0.0, 0.0, 6.0))
+            .content(
+                FontIcon::new()
+                    .glyph("\u{E767}")
+                    .font_size(14.0)
+                    .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+        let grid = Grid::new().children((base_visual, speaker_badge));
+        if let Some(audio_uri) = msg.sticker_audio_uri.clone() {
+            Border::new()
+                .background(Color::transparent())
+                .horizontal_alignment(alignment)
+                .on_pointer_released(move |_| {
+                    crate::protocol::stickers::toggle_sticker_audio(&audio_uri);
+                })
+                .content(grid)
+                .into()
+        } else {
+            grid.into()
+        }
+    } else {
+        base_visual
+    };
+    stack_children.push(KeyedView::new("sticker-visual", sticker_view));
+
+    let time = format_time(msg.timestamp);
+    let mut meta_items: Vec<KeyedView> = Vec::new();
+    meta_items.push(KeyedView::new(
+        "time",
+        TextBlock::new()
+            .text(&time)
+            .font_size(11.0)
+            .foreground(bubble_meta_color(scheme))
+            .vertical_alignment(VerticalAlignment::Center),
+    ));
+    if msg.is_from_me {
+        let tick_uri = if msg.is_read {
+            read_tick_uri()
+        } else if msg.is_delivered {
+            delivered_tick_uri()
+        } else {
+            sent_tick_uri()
+        };
+        meta_items.push(KeyedView::new(
+            "tick",
+            image(tick_uri)
+                .width(14.0)
+                .height(14.0)
+                .vertical_alignment(VerticalAlignment::Center),
+        ));
+    }
+    let meta_pill = Border::new()
+        .background(date_header_background(scheme))
+        .corner_radius(6.0)
+        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+        .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+        .horizontal_alignment(HorizontalAlignment::Right)
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .keyed_children(meta_items),
+        );
+    stack_children.push(KeyedView::new("sticker-meta", meta_pill));
+
+    StackPanel::new()
+        .spacing(2.0)
+        .horizontal_alignment(alignment)
+        .keyed_children(stack_children)
+        .into()
+}
+
 const TYPING_DOT_DIAMETER: f32 = 5.0;
 const TYPING_DOT_SPACING: f32 = 3.5;
 const TYPING_HOST_WIDTH: f32 = TYPING_DOT_DIAMETER * 3.0 + TYPING_DOT_SPACING * 2.0;
@@ -1194,46 +1334,58 @@ impl Component for MessageList {
                     }
                 };
 
-                let mut bubble_children: Vec<KeyedView> = Vec::new();
-                if let Some(sender) = sender_line {
-                    bubble_children.push(KeyedView::new("sender", sender));
-                }
-                if !msg.is_deleted
-                    && let Some(quoted) = &msg.quoted
-                {
-                    let quote_sender = context.sender();
-                    bubble_children.push(KeyedView::new(
-                        "quote",
-                        build_quoted_card(quoted, chat_jid, &quote_sender, scheme),
-                    ));
-                }
-                if inline_meta {
-                    let body = Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .children((text_el, meta));
-                    bubble_children.push(KeyedView::new("body", body));
-                } else {
-                    bubble_children.push(KeyedView::new("text", text_el));
-                    bubble_children.push(KeyedView::new("meta", meta));
-                }
-
                 let bubble_max_width = compute_bubble_max_width(
                     self.metrics.viewport_width,
                     is_group && !msg.is_from_me,
                 );
-                let bubble: View = Border::new()
-                    .background(bubble_bg)
-                    .border_brush(bubble_border_color(msg.is_from_me, scheme))
-                    .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                    .corner_radius(8.0)
-                    .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
-                    .max_width(bubble_max_width)
-                    .content(
-                        StackPanel::new()
-                            .spacing(2.0)
-                            .keyed_children(bubble_children),
+                let bubble: View = if !msg.is_deleted && msg.media_type == "sticker" {
+                    let quote_sender = context.sender();
+                    build_sticker_bubble(
+                        msg,
+                        chat_jid,
+                        sender_line,
+                        &quote_sender,
+                        bubble_max_width,
+                        scheme,
                     )
-                    .into();
+                } else {
+                    let mut bubble_children: Vec<KeyedView> = Vec::new();
+                    if let Some(sender) = sender_line {
+                        bubble_children.push(KeyedView::new("sender", sender));
+                    }
+                    if !msg.is_deleted
+                        && let Some(quoted) = &msg.quoted
+                    {
+                        let quote_sender = context.sender();
+                        bubble_children.push(KeyedView::new(
+                            "quote",
+                            build_quoted_card(quoted, chat_jid, &quote_sender, scheme),
+                        ));
+                    }
+                    if inline_meta {
+                        let body = Grid::new()
+                            .columns([GridLength::STAR, GridLength::Auto])
+                            .children((text_el, meta));
+                        bubble_children.push(KeyedView::new("body", body));
+                    } else {
+                        bubble_children.push(KeyedView::new("text", text_el));
+                        bubble_children.push(KeyedView::new("meta", meta));
+                    }
+
+                    Border::new()
+                        .background(bubble_bg)
+                        .border_brush(bubble_border_color(msg.is_from_me, scheme))
+                        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                        .corner_radius(8.0)
+                        .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
+                        .max_width(bubble_max_width)
+                        .content(
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .keyed_children(bubble_children),
+                        )
+                        .into()
+                };
 
                 let alignment = if msg.is_from_me {
                     HorizontalAlignment::Right
@@ -1587,6 +1739,9 @@ mod tests {
             is_deleted: false,
             reactions: Vec::new(),
             quoted: None,
+            sticker_uri: None,
+            sticker_audio_uri: None,
+            sticker_has_audio: false,
         }
     }
 

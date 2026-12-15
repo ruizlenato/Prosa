@@ -6,6 +6,7 @@ pub mod keyring;
 pub mod link_watch;
 pub mod models;
 pub mod read_sync;
+pub mod stickers;
 pub mod store;
 pub mod worker;
 
