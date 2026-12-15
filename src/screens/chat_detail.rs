@@ -362,7 +362,7 @@ fn estimate_message_scroll_offset(
             h += 52.0;
         }
         if !msg.is_deleted && msg.media_type == "sticker" {
-            h += 190.0;
+            h += 210.0;
         } else {
             let text_len = msg.text_content.as_deref().map_or(1, |s| s.chars().count());
             let newlines = msg
@@ -505,20 +505,33 @@ fn build_sticker_bubble(
     }
 
     let base_visual: View = if let Some(uri) = &msg.sticker_uri {
-        image(uri).width(180.0).height(180.0).into()
+        image(uri).width(200.0).height(200.0).into()
     } else {
-        Border::new()
-            .width(160.0)
-            .height(160.0)
-            .corner_radius(8.0)
-            .background(Color::argb(0x18, 0x80, 0x80, 0x80))
+        let placeholder_bg = match scheme {
+            ColorScheme::Light => Color::argb(0x1A, 0x00, 0x00, 0x00),
+            ColorScheme::Dark => Color::argb(0x14, 0xFF, 0xFF, 0xFF),
+        };
+        let spinner = Border::new()
+            .width(44.0)
+            .height(44.0)
+            .corner_radius(22.0)
+            .background(Color::argb(0x4D, 0x00, 0x00, 0x00))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
             .content(
-                TextBlock::new()
-                    .text("🎭")
-                    .font_size(40.0)
+                ProgressRing::new()
+                    .is_active(true)
+                    .width(22.0)
+                    .height(22.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center),
-            )
+            );
+        Border::new()
+            .width(200.0)
+            .height(200.0)
+            .corner_radius(3.0)
+            .background(placeholder_bg)
+            .content(spinner)
             .into()
     };
 
