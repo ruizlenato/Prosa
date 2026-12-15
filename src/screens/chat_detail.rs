@@ -264,8 +264,10 @@ fn reaction_pill_colors(scheme: ColorScheme) -> (Color, Color) {
     }
 }
 
-const TYPING_DOT_DIAMETER: f32 = 7.0;
-const TYPING_DOT_SPACING: f32 = 4.0;
+const TYPING_DOT_DIAMETER: f32 = 5.0;
+const TYPING_DOT_SPACING: f32 = 3.5;
+const TYPING_HOST_WIDTH: f32 = TYPING_DOT_DIAMETER * 3.0 + TYPING_DOT_SPACING * 2.0;
+const TYPING_HOST_HEIGHT: f32 = 14.0;
 const TYPING_CYCLE_MS: u64 = 1080;
 const TYPING_STAGGER_MS: u64 = 160;
 
@@ -339,25 +341,26 @@ impl Component for TypingBubble {
             return;
         };
         let root = comp.create_container_visual();
-        root.set_size(29.0, 18.0);
+        root.set_size(TYPING_HOST_WIDTH, TYPING_HOST_HEIGHT);
         let ease =
             comp.create_cubic_bezier_easing_function(Vector2::new(0.42, 0.0), Vector2::new(0.58, 1.0));
         let dot_color = typing_dot_composition_color(self.scheme);
+        let radius = TYPING_DOT_DIAMETER / 2.0;
         self.brushes.clear();
 
         for dot_index in 0..3usize {
             let x = typing_dot_offset_x(dot_index);
-            let base_y = 8.0_f32;
+            let base_y = 6.5_f32;
             let shape_visual = comp.create_shape_visual();
             shape_visual.set_size(TYPING_DOT_DIAMETER, TYPING_DOT_DIAMETER);
             shape_visual.set_offset(x, base_y, 0.0);
-            shape_visual.set_center_point(Vector3::new(3.5, 3.5, 0.0));
+            shape_visual.set_center_point(Vector3::new(radius, radius, 0.0));
             shape_visual.set_border_mode(BorderMode::Soft);
 
             let ellipse = comp.create_ellipse_geometry();
-            ellipse.set_radius(Vector2::new(3.5, 3.5));
+            ellipse.set_radius(Vector2::new(radius, radius));
             let sprite = comp.create_sprite_shape(&ellipse);
-            sprite.set_offset(Vector2::new(3.5, 3.5));
+            sprite.set_offset(Vector2::new(radius, radius));
             let brush = comp.create_color_brush(dot_color);
             sprite.set_fill_brush(&brush);
             shape_visual.shapes().append(&sprite);
@@ -366,7 +369,7 @@ impl Component for TypingBubble {
             offset_anim.insert_key_frame_with_easing(0.0, Vector3::new(x, base_y, 0.0), &ease);
             offset_anim.insert_key_frame_with_easing(
                 0.22,
-                Vector3::new(x, base_y - 5.0, 0.0),
+                Vector3::new(x, base_y - 4.0, 0.0),
                 &ease,
             );
             offset_anim.insert_key_frame_with_easing(0.48, Vector3::new(x, base_y, 0.0), &ease);
@@ -376,10 +379,10 @@ impl Component for TypingBubble {
             offset_anim.set_iterate_forever();
 
             let scale_anim = comp.create_vector3_key_frame_animation();
-            scale_anim.insert_key_frame_with_easing(0.0, Vector3::new(0.85, 0.85, 1.0), &ease);
-            scale_anim.insert_key_frame_with_easing(0.22, Vector3::new(1.12, 1.12, 1.0), &ease);
-            scale_anim.insert_key_frame_with_easing(0.48, Vector3::new(0.85, 0.85, 1.0), &ease);
-            scale_anim.insert_key_frame_with_easing(1.0, Vector3::new(0.85, 0.85, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(0.0, Vector3::new(0.88, 0.88, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(0.22, Vector3::new(1.08, 1.08, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(0.48, Vector3::new(0.88, 0.88, 1.0), &ease);
+            scale_anim.insert_key_frame_with_easing(1.0, Vector3::new(0.88, 0.88, 1.0), &ease);
             scale_anim.set_duration(Duration::from_millis(TYPING_CYCLE_MS));
             scale_anim.set_delay(Duration::from_millis(typing_dot_delay_ms(dot_index)));
             scale_anim.set_iterate_forever();
@@ -404,8 +407,8 @@ impl Component for TypingBubble {
 
         let dots_host = Grid::new()
             .element_ref(&self.host_ref)
-            .width(29.0)
-            .height(18.0)
+            .width(f64::from(TYPING_HOST_WIDTH))
+            .height(f64::from(TYPING_HOST_HEIGHT))
             .vertical_alignment(VerticalAlignment::Center);
 
         let inner: View = if is_recording {
@@ -429,7 +432,7 @@ impl Component for TypingBubble {
             .border_brush(bubble_border_color(false, scheme))
             .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
             .corner_radius(8.0)
-            .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
+            .padding(Thickness::new(10.0, 7.0, 10.0, 7.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .content(inner)
             .into();
@@ -1371,8 +1374,8 @@ mod tests {
     #[test]
     fn typing_dots_geometry_and_stagger_are_evenly_spaced() {
         assert!((typing_dot_offset_x(0) - 0.0).abs() < 0.01);
-        assert!((typing_dot_offset_x(1) - 11.0).abs() < 0.01);
-        assert!((typing_dot_offset_x(2) - 22.0).abs() < 0.01);
+        assert!((typing_dot_offset_x(1) - 8.5).abs() < 0.01);
+        assert!((typing_dot_offset_x(2) - 17.0).abs() < 0.01);
         assert_eq!(typing_dot_delay_ms(0), 0);
         assert_eq!(typing_dot_delay_ms(1), TYPING_STAGGER_MS);
         assert_eq!(typing_dot_delay_ms(2), TYPING_STAGGER_MS * 2);
