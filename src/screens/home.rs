@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::screens::chat_detail;
 use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
-use crate::screens::{badge_fill, badge_text, layer_fill, secondary_text};
+use crate::screens::lightbox;
+use crate::screens::{badge_fill, badge_text, contact_display_title, jid_phone, layer_fill, secondary_text};
 use windows_reactor::*;
 
 pub const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
@@ -61,6 +62,8 @@ pub enum HomeMessage {
     SearchChanged(String),
     SelectChat(String),
     OpenMedia(String),
+    CloseLightbox,
+    SelectLightboxIndex(usize),
     PanelMetrics(ScrollViewMetrics),
     DragStart,
     DragEnter(bool),
@@ -74,6 +77,7 @@ pub struct HomeScreen {
     selected_nav: String,
     search_text: String,
     selected_chat: Option<String>,
+    lightbox_message_id: Option<String>,
     left_panel_ratio: f64,
     panel_width: f64,
     panel_probe: ElementRef<ScrollView>,
@@ -97,6 +101,7 @@ impl Component for HomeScreen {
             selected_nav: "chats".to_string(),
             search_text: String::new(),
             selected_chat: None,
+            lightbox_message_id: None,
             left_panel_ratio: input.left_panel_ratio,
             panel_width: 852.0,
             panel_probe,
@@ -116,20 +121,44 @@ impl Component for HomeScreen {
         }
     }
 
-    fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
+    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
         match message {
             HomeMessage::PaneReady => self.pane_ready = true,
             HomeMessage::NavSelected(tag) => {
                 if let Some(tag) = tag {
                     self.selected_nav = tag;
+                    self.lightbox_message_id = None;
                 }
             }
             HomeMessage::SearchChanged(text) => self.search_text = text,
             HomeMessage::SelectChat(jid) => {
                 self.selected_chat = Some(jid.clone());
+                self.lightbox_message_id = None;
                 (self.on_chat_selected).call(jid);
             }
-            HomeMessage::OpenMedia(_) => {}
+            HomeMessage::OpenMedia(message_id) => {
+                self.lightbox_message_id = Some(message_id);
+            }
+            HomeMessage::CloseLightbox => {
+                self.lightbox_message_id = None;
+            }
+            HomeMessage::SelectLightboxIndex(index) => {
+                let target_id = context
+                    .input()
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        !m.is_deleted
+                            && m.media
+                                .as_ref()
+                                .is_some_and(|a| !a.is_view_once && a.uri.is_some())
+                    })
+                    .nth(index)
+                    .map(|m| m.id.clone());
+                if target_id.is_some() {
+                    self.lightbox_message_id = target_id;
+                }
+            }
             HomeMessage::PanelMetrics(metrics) => {
                 if metrics.viewport_width > 0.0
                     && (metrics.viewport_width - self.panel_width).abs() > 0.5
@@ -371,43 +400,112 @@ impl Component for HomeScreen {
         } else {
             navigation
         };
-        Border::new().content(
-            navigation
-                .is_settings_visible(false)
-                .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
-                .is_pane_toggle_button_visible(false)
-                .on_selected_tag_changed(context.callback(|tag: Option<std::rc::Rc<str>>| {
-                    HomeMessage::NavSelected(tag.map(|tag| tag.to_string()))
-                }))
-                .keyed_menu_items([
-                    KeyedView::new(
-                        "chats",
-                        nav_item(
-                            "Chats",
+        let base_view: View = Border::new()
+            .content(
+                navigation
+                    .is_settings_visible(false)
+                    .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+                    .is_pane_toggle_button_visible(false)
+                    .on_selected_tag_changed(context.callback(|tag: Option<std::rc::Rc<str>>| {
+                        HomeMessage::NavSelected(tag.map(|tag| tag.to_string()))
+                    }))
+                    .keyed_menu_items([
+                        KeyedView::new(
                             "chats",
-                            Symbol::Message,
-                            self.selected_nav == "chats",
-                            chats_badge.as_deref(),
-                            scheme,
+                            nav_item(
+                                "Chats",
+                                "chats",
+                                Symbol::Message,
+                                self.selected_nav == "chats",
+                                chats_badge.as_deref(),
+                                scheme,
+                            ),
                         ),
-                    ),
-                    KeyedView::new(
-                        "channels",
-                        nav_item(
-                            "Canais",
+                        KeyedView::new(
                             "channels",
-                            Symbol::Volume,
-                            self.selected_nav == "channels",
-                            None,
-                            scheme,
+                            nav_item(
+                                "Canais",
+                                "channels",
+                                Symbol::Volume,
+                                self.selected_nav == "channels",
+                                None,
+                                scheme,
+                            ),
                         ),
-                    ),
-                ])
-                .content(content)
-                .pane_footer(profile_footer(scheme, profile_uri, input.pane_open)),
-        )
-        .into()
+                    ])
+                    .content(content)
+                    .pane_footer(profile_footer(scheme, profile_uri, input.pane_open)),
+            )
+            .into();
+
+        let mut root_children = vec![KeyedView::new("main", base_view)];
+        if let Some(active_id) = &self.lightbox_message_id {
+            let chat_jid = self.selected_chat.as_deref().unwrap_or_default();
+            let items = build_lightbox_items(&input.messages, chat_jid);
+            if let Some(current_index) = items.iter().position(|item| &item.message_id == active_id) {
+                let overlay = View::component::<lightbox::LightboxOverlay>(lightbox::LightboxProps {
+                    items: Arc::from(items),
+                    current_index,
+                    on_close: context.message(HomeMessage::CloseLightbox),
+                    on_select_index: context.callback(HomeMessage::SelectLightboxIndex),
+                });
+                root_children.push(KeyedView::new("lightbox", overlay));
+            }
+        }
+        Grid::new().keyed_children(root_children).into()
     }
+}
+
+fn lightbox_sender_label(msg: &MessageItem, chat_jid: &str) -> String {
+    if msg.is_from_me {
+        return "You".to_string();
+    }
+    let fallback = if msg.sender_name.is_empty() {
+        msg.push_name.as_str()
+    } else {
+        msg.sender_name.as_str()
+    };
+    let jid = if chat_jid.ends_with("@g.us") {
+        msg.sender_jid.as_str()
+    } else {
+        chat_jid
+    };
+    let title = contact_display_title(jid, fallback, msg.sender_saved);
+    if !title.is_empty() {
+        return title;
+    }
+    let phone = jid_phone(jid);
+    if !phone.is_empty() {
+        phone
+    } else {
+        "Unknown contact".to_string()
+    }
+}
+
+fn build_lightbox_items(messages: &[MessageItem], chat_jid: &str) -> Vec<lightbox::LightboxItem> {
+    messages
+        .iter()
+        .filter(|m| !m.is_deleted)
+        .filter_map(|m| {
+            let att = m.media.as_ref()?;
+            if att.is_view_once {
+                return None;
+            }
+            let uri = att.uri.as_ref()?.clone();
+            Some(lightbox::LightboxItem {
+                message_id: m.id.clone(),
+                is_video: att.is_video,
+                uri,
+                sender_name: lightbox_sender_label(m, chat_jid),
+                timestamp: m.timestamp,
+                caption: m.text_content.clone(),
+                width: att.width,
+                height: att.height,
+                duration_secs: att.duration_secs,
+                is_gif: att.is_gif,
+            })
+        })
+        .collect()
 }
 
 fn profile_footer(scheme: ColorScheme, profile_uri: &str, pane_open: bool) -> View {

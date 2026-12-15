@@ -2,6 +2,7 @@ pub mod chat_detail;
 pub mod chat_list;
 pub mod chat_row;
 pub mod home;
+pub mod lightbox;
 pub mod loading;
 pub mod login;
 pub mod welcome;
