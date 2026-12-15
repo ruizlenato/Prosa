@@ -31,6 +31,7 @@ pub struct HomeProps {
     pub on_chat_selected: Callback<String>,
     pub on_load_older: Callback<String>,
     pub on_jump_to_message: Callback<(String, String)>,
+    pub on_download_media: Callback<String>,
     pub on_left_panel_ratio_changed: Callback<f64>,
 }
 
@@ -59,6 +60,7 @@ pub enum HomeMessage {
     NavSelected(Option<String>),
     SearchChanged(String),
     SelectChat(String),
+    OpenMedia(String),
     PanelMetrics(ScrollViewMetrics),
     DragStart,
     DragEnter(bool),
@@ -127,6 +129,7 @@ impl Component for HomeScreen {
                 self.selected_chat = Some(jid.clone());
                 (self.on_chat_selected).call(jid);
             }
+            HomeMessage::OpenMedia(_) => {}
             HomeMessage::PanelMetrics(metrics) => {
                 if metrics.viewport_width > 0.0
                     && (metrics.viewport_width - self.panel_width).abs() > 0.5
@@ -238,6 +241,7 @@ impl Component for HomeScreen {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
 
+            let on_open_media = context.callback(HomeMessage::OpenMedia);
             let channel_detail = chat_detail::chat_detail(
                 selected_chat_name.as_deref(),
                 selected_chat_avatar.as_deref(),
@@ -248,6 +252,8 @@ impl Component for HomeScreen {
                 selected_typing,
                 &input.on_load_older,
                 &input.on_jump_to_message,
+                &input.on_download_media,
+                &on_open_media,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 scheme,
@@ -306,6 +312,7 @@ impl Component for HomeScreen {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
 
+            let on_open_media = context.callback(HomeMessage::OpenMedia);
             let chat_detail = chat_detail::chat_detail(
                 selected_chat_name.as_deref(),
                 selected_chat_avatar.as_deref(),
@@ -316,6 +323,8 @@ impl Component for HomeScreen {
                 selected_typing,
                 &input.on_load_older,
                 &input.on_jump_to_message,
+                &input.on_download_media,
+                &on_open_media,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 scheme,

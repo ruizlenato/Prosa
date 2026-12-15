@@ -1,5 +1,8 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
-use crate::protocol::models::{MessageItem, MessageKind, QuotedMessage, TypingKind, TypingParticipant};
+use crate::protocol::media::{format_duration, format_file_size};
+use crate::protocol::models::{
+    MediaAttachment, MessageItem, MessageKind, QuotedMessage, TypingKind, TypingParticipant,
+};
 use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
 use crate::screens::{
     chat_list_background, chrome_background, contact_display_title, image, intl_phone, jid_phone,
@@ -617,6 +620,304 @@ fn build_sticker_bubble(
         .into()
 }
 
+fn media_box_size(width: Option<u32>, height: Option<u32>, bubble_max_width: f64) -> (f64, f64) {
+    let max_w = (bubble_max_width - 10.0).clamp(180.0, 330.0);
+    let max_h = 330.0;
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (f64::from(w), f64::from(h)),
+        _ => (4.0, 3.0),
+    };
+    let scale = (max_w / w).min(max_h / h);
+    let bw = (w * scale).clamp(180.0, max_w);
+    let bh = (h * scale).clamp(120.0, max_h);
+    (bw, bh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_media_bubble(
+    msg: &MessageItem,
+    att: &MediaAttachment,
+    chat_jid: &str,
+    sender_line: Option<View>,
+    caption_el: Option<View>,
+    inline_meta: bool,
+    meta: View,
+    action_sender: &LocalSender<MessageListMessage>,
+    bubble_bg: Color,
+    bubble_max_width: f64,
+    scheme: ColorScheme,
+) -> View {
+    if att.is_view_once {
+        let mut children: Vec<KeyedView> = Vec::new();
+        if let Some(sender) = sender_line {
+            children.push(KeyedView::new("sender", sender));
+        }
+        if let Some(quoted) = &msg.quoted {
+            children.push(KeyedView::new(
+                "quote",
+                build_quoted_card(quoted, chat_jid, action_sender, scheme),
+            ));
+        }
+        let label = TextBlock::new()
+            .text(if att.is_video {
+                "🔒 View once video"
+            } else {
+                "🔒 View once photo"
+            })
+            .font_size(14.0)
+            .foreground(bubble_meta_color(scheme));
+        let body = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .children((label, meta));
+        children.push(KeyedView::new("body", body));
+        return Border::new()
+            .background(bubble_bg)
+            .border_brush(bubble_border_color(msg.is_from_me, scheme))
+            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+            .corner_radius(8.0)
+            .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
+            .max_width(bubble_max_width)
+            .content(StackPanel::new().spacing(2.0).keyed_children(children))
+            .into();
+    }
+
+    let (box_w, box_h) = media_box_size(att.width, att.height, bubble_max_width);
+    let preview_uri = if att.is_video {
+        att.thumb_uri.as_deref()
+    } else {
+        att.uri.as_deref().or(att.thumb_uri.as_deref())
+    };
+
+    let mut overlay_children: Vec<KeyedView> = Vec::new();
+    if let Some(uri) = preview_uri {
+        overlay_children.push(KeyedView::new(
+            "preview",
+            image(uri)
+                .stretch(Stretch::UniformToFill)
+                .width(box_w)
+                .height(box_h),
+        ));
+    }
+
+    if att.is_video && att.uri.is_some() {
+        let play_circle = Border::new()
+            .width(48.0)
+            .height(48.0)
+            .corner_radius(24.0)
+            .background(Color::argb(0x99, 0x00, 0x00, 0x00))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(
+                FontIcon::new()
+                    .glyph("\u{E768}")
+                    .font_size(18.0)
+                    .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+        overlay_children.push(KeyedView::new("play", play_circle));
+    } else if att.uri.is_none() && att.downloading {
+        let spinner = Border::new()
+            .width(44.0)
+            .height(44.0)
+            .corner_radius(22.0)
+            .background(Color::argb(0x88, 0x00, 0x00, 0x00))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(
+                ProgressRing::new()
+                    .is_active(true)
+                    .width(22.0)
+                    .height(22.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+        overlay_children.push(KeyedView::new("loading", spinner));
+    } else if att.uri.is_none() {
+        let size_label = att
+            .file_length
+            .map(format_file_size)
+            .or_else(|| att.is_video.then(|| "Video".to_string()));
+        let icon = FontIcon::new()
+            .glyph("\u{E896}")
+            .font_size(15.0)
+            .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+            .vertical_alignment(VerticalAlignment::Center);
+        let pill_content: View = if let Some(label) = size_label {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    icon,
+                    TextBlock::new()
+                        .text(&label)
+                        .font_size(12.0)
+                        .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                        .vertical_alignment(VerticalAlignment::Center),
+                ))
+                .into()
+        } else {
+            icon.into()
+        };
+        let dl_pill = Border::new()
+            .min_width(44.0)
+            .min_height(40.0)
+            .corner_radius(20.0)
+            .background(Color::argb(0x99, 0x00, 0x00, 0x00))
+            .padding(Thickness::new(12.0, 6.0, 12.0, 6.0))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(pill_content);
+        overlay_children.push(KeyedView::new("download", dl_pill));
+    }
+
+    if att.is_video {
+        let badge_text = if att.is_gif {
+            "GIF".to_string()
+        } else if let Some(secs) = att.duration_secs {
+            format_duration(secs)
+        } else {
+            "Video".to_string()
+        };
+        let badge = Border::new()
+            .background(Color::argb(0x88, 0x00, 0x00, 0x00))
+            .corner_radius(4.0)
+            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+            .margin(Thickness::new(6.0, 0.0, 0.0, 6.0))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        FontIcon::new()
+                            .glyph("\u{E714}")
+                            .font_size(11.0)
+                            .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                            .vertical_alignment(VerticalAlignment::Center),
+                        TextBlock::new()
+                            .text(&badge_text)
+                            .font_size(11.0)
+                            .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )),
+            );
+        overlay_children.push(KeyedView::new("video-badge", badge));
+    }
+
+    if caption_el.is_none() {
+        let time = format_time(msg.timestamp);
+        let mut pill_items: Vec<KeyedView> = Vec::new();
+        pill_items.push(KeyedView::new(
+            "time",
+            TextBlock::new()
+                .text(&time)
+                .font_size(11.0)
+                .foreground(Color::argb(0xF0, 0xFF, 0xFF, 0xFF))
+                .vertical_alignment(VerticalAlignment::Center),
+        ));
+        if msg.is_from_me {
+            let tick_uri = if msg.is_read {
+                read_tick_uri()
+            } else if msg.is_delivered {
+                delivered_tick_uri()
+            } else {
+                sent_tick_uri()
+            };
+            pill_items.push(KeyedView::new(
+                "tick",
+                image(tick_uri)
+                    .width(14.0)
+                    .height(14.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+            ));
+        }
+        let meta_overlay = Border::new()
+            .background(Color::argb(0x88, 0x00, 0x00, 0x00))
+            .corner_radius(4.0)
+            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+            .margin(Thickness::new(0.0, 0.0, 6.0, 6.0))
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .keyed_children(pill_items),
+            );
+        overlay_children.push(KeyedView::new("meta-overlay", meta_overlay));
+    }
+
+    let mut media_box = Border::new()
+        .width(box_w)
+        .height(box_h)
+        .corner_radius(6.0)
+        .background(Color::rgb(0x1E, 0x1E, 0x1E))
+        .content(Grid::new().keyed_children(overlay_children));
+
+    if att.uri.is_some() {
+        let sender = action_sender.clone();
+        let message_id = msg.id.clone();
+        media_box = media_box.on_pointer_released(move |_| {
+            let _ = sender.send(MessageListMessage::OpenMedia(message_id.clone()));
+        });
+    } else if !att.downloading {
+        let sender = action_sender.clone();
+        let message_id = msg.id.clone();
+        media_box = media_box.on_pointer_released(move |_| {
+            let _ = sender.send(MessageListMessage::DownloadMedia(message_id.clone()));
+        });
+    }
+
+    let mut bubble_children: Vec<KeyedView> = Vec::new();
+    if let Some(sender) = sender_line {
+        bubble_children.push(KeyedView::new(
+            "sender",
+            Border::new()
+                .padding(Thickness::new(7.0, 2.0, 7.0, 0.0))
+                .content(sender),
+        ));
+    }
+    if let Some(quoted) = &msg.quoted {
+        bubble_children.push(KeyedView::new(
+            "quote",
+            Border::new()
+                .padding(Thickness::new(3.0, 0.0, 3.0, 0.0))
+                .content(build_quoted_card(quoted, chat_jid, action_sender, scheme)),
+        ));
+    }
+    bubble_children.push(KeyedView::new("media", media_box));
+    if let Some(cap) = caption_el {
+        let caption_wrap: View = if inline_meta {
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((cap, meta))
+                .into()
+        } else {
+            StackPanel::new().spacing(2.0).children((cap, meta)).into()
+        };
+        bubble_children.push(KeyedView::new(
+            "caption",
+            Border::new()
+                .padding(Thickness::new(7.0, 4.0, 7.0, 2.0))
+                .content(caption_wrap),
+        ));
+    }
+
+    Border::new()
+        .background(bubble_bg)
+        .border_brush(bubble_border_color(msg.is_from_me, scheme))
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(8.0)
+        .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
+        .max_width((box_w + 10.0).max(200.0))
+        .content(StackPanel::new().spacing(2.0).keyed_children(bubble_children))
+        .into()
+}
+
 const TYPING_DOT_DIAMETER: f32 = 5.0;
 const TYPING_DOT_SPACING: f32 = 3.5;
 const TYPING_HOST_WIDTH: f32 = TYPING_DOT_DIAMETER * 3.0 + TYPING_DOT_SPACING * 2.0;
@@ -828,6 +1129,8 @@ struct MessageListProps {
     typing: Vec<TypingParticipant>,
     on_load_older: Callback<String>,
     on_jump_to_message: Callback<(String, String)>,
+    on_download_media: Callback<String>,
+    on_open_media: Callback<String>,
     scheme: ColorScheme,
 }
 
@@ -850,6 +1153,8 @@ enum MessageListMessage {
     JumpReady,
     LoadOlder(String),
     JumpToQuote(String, String),
+    DownloadMedia(String),
+    OpenMedia(String),
     ClearHighlight,
 }
 
@@ -1043,6 +1348,12 @@ impl Component for MessageList {
             }
             MessageListMessage::JumpToQuote(jid, target_id) => {
                 context.input().on_jump_to_message.call((jid, target_id));
+            }
+            MessageListMessage::DownloadMedia(message_id) => {
+                context.input().on_download_media.call(message_id);
+            }
+            MessageListMessage::OpenMedia(message_id) => {
+                context.input().on_open_media.call(message_id);
             }
             MessageListMessage::ClearHighlight => {
                 self.highlighted_id = None;
@@ -1361,6 +1672,23 @@ impl Component for MessageList {
                         bubble_max_width,
                         scheme,
                     )
+                } else if !msg.is_deleted
+                    && let Some(att) = &msg.media
+                {
+                    let action_sender = context.sender();
+                    build_media_bubble(
+                        msg,
+                        att,
+                        chat_jid,
+                        sender_line,
+                        text_opt.map(|_| text_el),
+                        inline_meta,
+                        meta,
+                        &action_sender,
+                        bubble_bg,
+                        bubble_max_width,
+                        scheme,
+                    )
                 } else {
                     let mut bubble_children: Vec<KeyedView> = Vec::new();
                     if let Some(sender) = sender_line {
@@ -1560,6 +1888,8 @@ pub fn chat_detail(
     typing: &[TypingParticipant],
     on_load_older: &Callback<String>,
     on_jump_to_message: &Callback<(String, String)>,
+    on_download_media: &Callback<String>,
+    on_open_media: &Callback<String>,
     chat_jid: &str,
     contact_saved: bool,
     scheme: ColorScheme,
@@ -1629,6 +1959,8 @@ pub fn chat_detail(
             typing: typing.to_vec(),
             on_load_older: on_load_older.clone(),
             on_jump_to_message: on_jump_to_message.clone(),
+            on_download_media: on_download_media.clone(),
+            on_open_media: on_open_media.clone(),
             scheme,
         });
 
@@ -1755,6 +2087,7 @@ mod tests {
             sticker_uri: None,
             sticker_audio_uri: None,
             sticker_has_audio: false,
+            media: None,
         }
     }
 

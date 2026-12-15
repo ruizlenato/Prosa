@@ -24,6 +24,12 @@ pub fn sanitize_display_name(name: &str) -> String {
         .collect()
 }
 
+pub fn sanitize_message_text(text: &str) -> String {
+    text.chars()
+        .filter(|&c| (!c.is_control() || c == '\n' || c == '\t') && !disguises(c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::sanitize_display_name;

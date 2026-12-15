@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 
 use super::contacts::phone_digits_from_jid;
 use super::models::{
-    ChatListItem, ContactItem, MessageItem, NewChat, NewContact, NewMessage, QuotedMessage,
+    ChatListItem, ContactItem, MediaAttachment, MessageItem, NewChat, NewContact, NewMessage,
+    QuotedMessage,
 };
 use crate::safety::sanitize_display_name;
 
@@ -450,7 +451,7 @@ impl Store {
                     ELSE 0
                 END AS quoted_is_from_me,
                 CASE
-                    WHEN m.media_type = 'sticker' THEN m.raw_proto
+                    WHEN m.media_type IN ('sticker', 'image', 'video') THEN m.raw_proto
                     ELSE NULL
                 END AS sticker_proto
             FROM messages m
@@ -508,7 +509,7 @@ impl Store {
                     ELSE 0
                 END AS quoted_is_from_me,
                 CASE
-                    WHEN m.media_type = 'sticker' THEN m.raw_proto
+                    WHEN m.media_type IN ('sticker', 'image', 'video') THEN m.raw_proto
                     ELSE NULL
                 END AS sticker_proto
             FROM messages m
@@ -561,6 +562,7 @@ impl Store {
             let media_type: String = row.get(8)?;
             let is_deleted = row.get::<_, i64>(12)? != 0;
             let sticker_proto: Option<Vec<u8>> = row.get(20)?;
+            let mut text_content: Option<String> = row.get(5)?;
             let (sticker_uri, sticker_audio_uri, sticker_has_audio) =
                 if !is_deleted && media_type == "sticker" {
                     if let Some(raw) = sticker_proto.as_deref()
@@ -574,6 +576,43 @@ impl Store {
                 } else {
                     (None, None, false)
                 };
+            let media = if !is_deleted && (media_type == "image" || media_type == "video") {
+                if let Some(raw) = sticker_proto.as_deref()
+                    && let Some(meta) = super::media::inspect_media_proto(&msg_id, &media_type, raw)
+                {
+                    if text_content.is_none() && meta.caption.is_some() {
+                        text_content = meta.caption.clone();
+                    }
+                    let uri = if meta.is_view_once {
+                        None
+                    } else {
+                        super::media::cached_media_uri(meta.kind, &meta.cache_key)
+                    };
+                    let thumb_uri = if meta.is_view_once {
+                        None
+                    } else {
+                        meta.jpeg_thumbnail
+                            .as_deref()
+                            .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
+                    };
+                    Some(MediaAttachment {
+                        is_video: meta.kind == super::media::MediaKind::Video,
+                        uri,
+                        thumb_uri,
+                        width: meta.width,
+                        height: meta.height,
+                        duration_secs: meta.duration_secs,
+                        file_length: meta.file_length,
+                        is_gif: meta.is_gif,
+                        is_view_once: meta.is_view_once,
+                        downloading: false,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Ok(MessageItem {
                 id: msg_id,
                 is_from_me,
@@ -581,7 +620,7 @@ impl Store {
                 is_read: row.get::<_, i64>(3)? != 0,
                 sender_jid,
                 sender_avatar_uri,
-                text_content: row.get(5)?,
+                text_content,
                 timestamp: row.get(6)?,
                 push_name: sanitize_display_name(&push_name),
                 media_type,
@@ -594,6 +633,7 @@ impl Store {
                 sticker_uri,
                 sticker_audio_uri,
                 sticker_has_audio,
+                media,
             })
         };
 
@@ -1452,6 +1492,20 @@ impl Store {
             .ok()
             .flatten()
             .flatten()
+    }
+
+    pub fn get_message_media_proto(&self, message_id: &str) -> Option<(String, Vec<u8>)> {
+        let (media_type, raw): (String, Option<Vec<u8>>) = self
+            .conn
+            .query_row(
+                "SELECT media_type, raw_proto FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some((media_type, raw?))
     }
 }
 

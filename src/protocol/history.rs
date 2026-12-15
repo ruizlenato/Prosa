@@ -140,8 +140,12 @@ pub fn extract_message_content(
         return None;
     };
 
+    let caption = msg
+        .get_caption()
+        .filter(|c| !c.is_empty())
+        .map(crate::safety::sanitize_message_text);
     let raw_proto = msg.try_encode_to_vec().ok();
-    Some((None, kind, raw_proto))
+    Some((caption, kind, raw_proto))
 }
 
 pub fn extract_quoted_message(msg: Option<&Message>) -> Option<ParsedQuote> {

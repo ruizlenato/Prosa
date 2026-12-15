@@ -134,6 +134,20 @@ pub struct QuotedMessage {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct MediaAttachment {
+    pub is_video: bool,
+    pub uri: Option<String>,
+    pub thumb_uri: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_secs: Option<u32>,
+    pub file_length: Option<u64>,
+    pub is_gif: bool,
+    pub is_view_once: bool,
+    pub downloading: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct MessageItem {
     pub id: String,
     pub is_from_me: bool,
@@ -154,6 +168,7 @@ pub struct MessageItem {
     pub sticker_uri: Option<String>,
     pub sticker_audio_uri: Option<String>,
     pub sticker_has_audio: bool,
+    pub media: Option<MediaAttachment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

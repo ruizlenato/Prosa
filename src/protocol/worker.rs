@@ -20,6 +20,7 @@ use super::history::{
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
+use super::media::{self, MAX_CONCURRENT_MEDIA, MediaOutcome, MediaQueue};
 use super::models::{
     ChatListItem, MessageItem, NewChat, NewContact, NewMessage, TypingKind, TypingParticipant,
 };
@@ -102,6 +103,7 @@ pub enum Command {
         generation: u64,
     },
     SendText { jid: String, text: String },
+    DownloadMedia { message_id: String },
     SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
     HistoryChunkDecoded { session: u64, chunk: ParsedHistoryChunk },
@@ -120,6 +122,11 @@ pub enum Command {
         session: u64,
         message_id: String,
         outcome: StickerOutcome,
+    },
+    MediaFetched {
+        session: u64,
+        message_id: String,
+        outcome: MediaOutcome,
     },
     OnDemandHistoryRequested {
         session: u64,
@@ -263,6 +270,7 @@ struct Worker {
     lid_dir: LidDirectory,
     avatars: AvatarQueue,
     stickers: StickerQueue,
+    media: MediaQueue,
     contacts_syncing: bool,
     session_gen: u64,
     qr_gen: u64,
@@ -300,6 +308,7 @@ impl Worker {
             lid_dir: LidDirectory::default(),
             avatars: AvatarQueue::default(),
             stickers: StickerQueue::default(),
+            media: MediaQueue::default(),
             contacts_syncing: false,
             session_gen: 0,
             qr_gen: 0,
@@ -374,6 +383,11 @@ impl Worker {
                             self.handle_jump_to_message(jid, target_id, generation);
                         }
                         Command::SendText { .. } => {}
+                        Command::DownloadMedia { message_id } => {
+                            self.media.enqueue_priority(&message_id);
+                            self.pump_media();
+                            self.emit_open_chat_refresh();
+                        }
                         Command::SetLeftPanelRatio(ratio) => {
                             if ratio.is_finite()
                                 && let Some(ref store) = self.store
@@ -451,6 +465,17 @@ impl Worker {
                                     self.open_chat_dirty = true;
                                 }
                                 self.pump_stickers();
+                            }
+                        }
+                        Command::MediaFetched {
+                            session,
+                            message_id,
+                            outcome,
+                        } => {
+                            if session == self.session_gen {
+                                self.media.finish(&message_id, outcome);
+                                self.open_chat_dirty = true;
+                                self.pump_media();
                             }
                         }
                         Command::OnDemandHistoryRequested { session, jid, ok } => {
@@ -541,6 +566,7 @@ impl Worker {
         self.group_meta_fetched.clear();
         self.avatars.clear();
         self.stickers.clear();
+        self.media.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
         let msg_path = messages_db_path();
@@ -680,6 +706,7 @@ impl Worker {
                 self.avatars.enqueue_stale(chat_jids);
                 self.pump_avatars();
                 self.pump_stickers();
+                self.pump_media();
                 if let Some(open_jid) = self.open_chat.as_ref().map(|o| o.jid.clone())
                     && open_jid.ends_with("@g.us")
                 {
@@ -1676,6 +1703,65 @@ impl Worker {
         }
     }
 
+    fn stamp_media_downloading(&self, messages: &mut [MessageItem]) {
+        for msg in messages {
+            if let Some(ref mut att) = msg.media {
+                att.downloading = att.uri.is_none() && self.media.is_in_flight(&msg.id);
+            }
+        }
+    }
+
+    fn enqueue_auto_images(&mut self, messages: &[MessageItem]) {
+        let mut added = false;
+        for msg in messages {
+            if !msg.is_deleted
+                && msg.media_type == "image"
+                && msg
+                    .media
+                    .as_ref()
+                    .is_some_and(|m| !m.is_video && !m.is_view_once && m.uri.is_none())
+            {
+                self.media.enqueue(&msg.id);
+                added = true;
+            }
+        }
+        if added {
+            self.pump_media();
+        }
+    }
+
+    fn pump_media(&mut self) {
+        if !self.connected {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        while let Some(message_id) = self.media.pop_next(MAX_CONCURRENT_MEDIA) {
+            let Some((media_type, raw_proto)) = self
+                .store
+                .as_ref()
+                .and_then(|s| s.get_message_media_proto(&message_id))
+            else {
+                self.media.finish(&message_id, MediaOutcome::Unsupported);
+                continue;
+            };
+            let client = Arc::clone(&client);
+            let session = self.session_gen;
+            let cmd_tx = self.cmd_tx.clone();
+            tokio::spawn(async move {
+                let outcome =
+                    media::fetch_media_to_cache(&client, &message_id, &media_type, &raw_proto)
+                        .await;
+                let _ = cmd_tx.send(Command::MediaFetched {
+                    session,
+                    message_id,
+                    outcome,
+                });
+            });
+        }
+    }
+
     fn handle_open_chat(&mut self, jid: String, generation: u64) {
         self.open_chat = Some(OpenChatState {
             jid: jid.clone(),
@@ -1685,7 +1771,7 @@ impl Worker {
         let Some(ref store) = self.store else {
             return;
         };
-        let messages = store.get_recent_messages(&jid, INITIAL_MESSAGE_PAGE);
+        let mut messages = store.get_recent_messages(&jid, INITIAL_MESSAGE_PAGE);
         let senders = collect_group_senders(&jid, &messages);
         let older_available = self.compute_older_available(store, &jid, &messages);
         let sticker_ids: Vec<String> = messages
@@ -1693,6 +1779,12 @@ impl Worker {
             .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
             .map(|m| m.id.clone())
             .collect();
+        let read_update = store
+            .mark_chat_read_all(&jid)
+            .ok()
+            .map(|(targets, max_ts)| (targets, max_ts, store.get_chat_list()));
+        self.enqueue_auto_images(&messages);
+        self.stamp_media_downloading(&mut messages);
         self.emit(BackendEvent::MessagesLoaded {
             jid: jid.clone(),
             generation,
@@ -1700,8 +1792,7 @@ impl Worker {
             older_available,
         });
 
-        if let Ok((targets, max_ts)) = store.mark_chat_read_all(&jid) {
-            let chats = store.get_chat_list();
+        if let Some((targets, max_ts, chats)) = read_update {
             self.emit(BackendEvent::ChatsUpdated(chats));
             self.spawn_mark_as_read(&jid, targets);
             self.queue_read_sync(&jid, max_ts);
@@ -1735,7 +1826,7 @@ impl Worker {
                 to: canonical.clone(),
             });
         }
-        let messages = store.get_recent_messages(&canonical, loaded_limit);
+        let mut messages = store.get_recent_messages(&canonical, loaded_limit);
         let senders = collect_group_senders(&canonical, &messages);
         let older_available = self.compute_older_available(store, &canonical, &messages);
         let sticker_ids: Vec<String> = messages
@@ -1743,6 +1834,8 @@ impl Worker {
             .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
             .map(|m| m.id.clone())
             .collect();
+        self.enqueue_auto_images(&messages);
+        self.stamp_media_downloading(&mut messages);
         self.emit(BackendEvent::MessagesUpdated {
             jid: canonical,
             generation,
@@ -1843,7 +1936,7 @@ impl Worker {
         let Some(ref store) = self.store else {
             return;
         };
-        let messages = store.get_messages_before(&jid, before_ts, &before_id, OLDER_MESSAGE_PAGE);
+        let mut messages = store.get_messages_before(&jid, before_ts, &before_id, OLDER_MESSAGE_PAGE);
         if messages.is_empty() {
             if self.connected
                 && !self.on_demand_in_flight.contains(&jid)
@@ -1884,6 +1977,8 @@ impl Worker {
             .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
             .map(|m| m.id.clone())
             .collect();
+        self.enqueue_auto_images(&messages);
+        self.stamp_media_downloading(&mut messages);
         if let Some(ref mut open) = self.open_chat
             && open.jid == jid
             && open.generation == generation
@@ -1918,7 +2013,7 @@ impl Worker {
         };
         open.loaded_limit = open.loaded_limit.max(needed);
         let loaded_limit = open.loaded_limit;
-        let messages = store.get_recent_messages(&canonical, loaded_limit);
+        let mut messages = store.get_recent_messages(&canonical, loaded_limit);
         let senders = collect_group_senders(&canonical, &messages);
         let older_available = self.compute_older_available(store, &canonical, &messages);
         let sticker_ids: Vec<String> = messages
@@ -1926,6 +2021,8 @@ impl Worker {
             .filter(|m| !m.is_deleted && m.media_type == "sticker" && m.sticker_uri.is_none())
             .map(|m| m.id.clone())
             .collect();
+        self.enqueue_auto_images(&messages);
+        self.stamp_media_downloading(&mut messages);
         self.emit(BackendEvent::JumpToMessageReady {
             jid: canonical,
             generation,
@@ -1991,6 +2088,7 @@ impl Worker {
         self.group_meta_fetched.clear();
         self.avatars.clear();
         self.stickers.clear();
+        self.media.clear();
         self.clear_qr_file();
 
         if let Some(client) = self.client.take() {
@@ -2006,6 +2104,7 @@ impl Worker {
         remove_session_files_with_retry().await;
         avatars::clear_avatar_cache();
         stickers::clear_sticker_cache();
+        media::clear_media_cache();
         let _ = keyring::delete_key();
         tracing::info!("Session and databases cleared");
 
