@@ -2163,6 +2163,7 @@ struct MessageList {
     open_ready: bool,
     loading_older: bool,
     last_first_message_id: Option<String>,
+    last_newest_message_id: Option<String>,
     _load_older_timer: Option<ComponentTimer>,
     pending_prepend: Option<PrependAnchor>,
     last_jump_seq: u64,
@@ -2424,6 +2425,7 @@ impl Component for MessageList {
             open_ready: false,
             loading_older: false,
             last_first_message_id: input.messages.first().map(|m| m.id.clone()),
+            last_newest_message_id: input.messages.last().map(|m| m.id.clone()),
             _load_older_timer: None,
             pending_prepend: None,
             scroll_request,
@@ -2446,7 +2448,9 @@ impl Component for MessageList {
     }
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        let mut chat_or_gen_changed = false;
         if self.chat_jid != input.chat_jid {
+            chat_or_gen_changed = true;
             self.chat_jid = input.chat_jid.clone();
             self.scroll_request = None;
             self.pending_open = false;
@@ -2454,6 +2458,7 @@ impl Component for MessageList {
             self.loading_older = false;
             self._load_older_timer = None;
             self.last_first_message_id = input.messages.first().map(|m| m.id.clone());
+            self.last_newest_message_id = input.messages.last().map(|m| m.id.clone());
             self.pending_prepend = None;
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
@@ -2480,6 +2485,7 @@ impl Component for MessageList {
             self.start_audio_uri(&pending_id, &uri, dur, context);
         }
         if self.open_generation != input.open_generation {
+            chat_or_gen_changed = true;
             self.open_generation = input.open_generation;
             self.scroll_request = (!input.messages.is_empty()).then_some(input.open_generation);
             self.pending_open = self.scroll_request.is_some();
@@ -2487,11 +2493,25 @@ impl Component for MessageList {
             self.loading_older = false;
             self._load_older_timer = None;
             self.last_first_message_id = input.messages.first().map(|m| m.id.clone());
+            self.last_newest_message_id = input.messages.last().map(|m| m.id.clone());
             self.pending_prepend = None;
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
             self.highlighted_id = None;
             self._highlight_timer = None;
+        }
+        let newest = input.messages.last();
+        let newest_id = newest.map(|m| m.id.as_str());
+        if !chat_or_gen_changed && newest_id != self.last_newest_message_id.as_deref() {
+            if newest.is_some_and(|m| m.is_from_me) {
+                self.pending_open = true;
+                self.open_ready = false;
+                let next_req = self.scroll_request.unwrap_or(0).wrapping_add(1).max(1);
+                self.scroll_request = Some(next_req);
+            }
+            self.last_newest_message_id = newest_id.map(ToString::to_string);
+        } else if chat_or_gen_changed {
+            self.last_newest_message_id = newest_id.map(ToString::to_string);
         }
         let first_id = input.messages.first().map(|m| m.id.as_str());
         if first_id != self.last_first_message_id.as_deref() || !input.has_older {
@@ -2880,6 +2900,156 @@ fn composer_icon_button(glyph: &str, col: i32, right_margin: f64, scheme: ColorS
         .into()
 }
 
+#[derive(Clone)]
+struct MessageComposerProps {
+    chat_jid: String,
+    on_send_text: Callback<(String, String)>,
+    scheme: ColorScheme,
+}
+
+impl PartialEq for MessageComposerProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.chat_jid == other.chat_jid && self.scheme == other.scheme
+    }
+}
+
+#[derive(Clone)]
+enum ComposerMessage {
+    TextChanged(String),
+    Submit,
+}
+
+struct MessageComposer {
+    chat_jid: String,
+    draft: String,
+    drafts: std::collections::HashMap<String, String>,
+}
+
+impl Component for MessageComposer {
+    type Input = MessageComposerProps;
+    type Message = ComposerMessage;
+
+    fn create(input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+        Self {
+            chat_jid: input.chat_jid.clone(),
+            draft: String::new(),
+            drafts: std::collections::HashMap::new(),
+        }
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
+        if self.chat_jid != input.chat_jid {
+            if self.draft.trim().is_empty() {
+                self.drafts.remove(&self.chat_jid);
+            } else {
+                self.drafts.insert(self.chat_jid.clone(), std::mem::take(&mut self.draft));
+            }
+            self.chat_jid = input.chat_jid.clone();
+            self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
+        }
+    }
+
+    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
+        match message {
+            ComposerMessage::TextChanged(text) => self.draft = text,
+            ComposerMessage::Submit => {
+                if let Some(trimmed) = crate::protocol::worker::normalize_outgoing_text(&self.draft) {
+                    context
+                        .input()
+                        .on_send_text
+                        .call((self.chat_jid.clone(), trimmed));
+                    self.draft.clear();
+                    self.drafts.remove(&self.chat_jid);
+                }
+            }
+        }
+    }
+
+    fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
+        let scheme = input.scheme;
+        let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
+        let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
+
+        let key_sender = context.sender();
+        let message_input = Border::new()
+            .background(Color::transparent())
+            .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
+            .grid_column(2)
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+                if info.key == VirtualKey::ENTER && !info.modifiers.contains(InputModifiers::SHIFT) {
+                    let _ = key_sender.send(ComposerMessage::Submit);
+                    true
+                } else {
+                    false
+                }
+            }))
+            .content(
+                TextBox::new()
+                    .text(&self.draft)
+                    .background(Color::transparent())
+                    .border_brush(Color::transparent())
+                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                    .placeholder_text("Type a message")
+                    .text_wrapping(TextWrapping::Wrap)
+                    .accepts_return(true)
+                    .min_height(36.0)
+                    .max_height(120.0)
+                    .on_text_changed(context.callback(|text: std::rc::Rc<str>| {
+                        ComposerMessage::TextChanged(text.to_string())
+                    })),
+            );
+
+        let trailing_btn: View = if self.draft.trim().is_empty() {
+            composer_icon_button("\u{E720}", 3, 0.0, scheme)
+        } else {
+            let send_sender = context.sender();
+            let send_color = match scheme {
+                ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
+                ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
+            };
+            Border::new()
+                .width(38.0)
+                .height(38.0)
+                .corner_radius(4.0)
+                .background(Color::transparent())
+                .grid_column(3)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .on_pointer_released(move |_| {
+                    let _ = send_sender.send(ComposerMessage::Submit);
+                })
+                .content(
+                    FontIcon::new()
+                        .glyph("\u{E724}")
+                        .font_size(16.0)
+                        .foreground(send_color)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into()
+        };
+
+        Border::new()
+            .background(chat_list_background(scheme))
+            .border_brush(layer_fill(scheme))
+            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+            .min_height(50.0)
+            .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
+            .grid_row(2)
+            .content(
+                Grid::new()
+                    .columns([
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::STAR,
+                        GridLength::Auto,
+                    ])
+                    .children((emoji_btn, attach_btn, message_input, trailing_btn)),
+            )
+            .into()
+    }
+}
+
 pub fn chat_detail(
     selected_chat_name: Option<&str>,
     selected_chat_avatar: Option<&str>,
@@ -2892,6 +3062,7 @@ pub fn chat_detail(
     on_jump_to_message: &Callback<(String, String)>,
     on_download_media: &Callback<String>,
     on_open_media: &Callback<String>,
+    on_send_text: &Callback<(String, String)>,
     chat_jid: &str,
     contact_saved: bool,
     admins_only: bool,
@@ -2986,43 +3157,11 @@ pub fn chat_detail(
                 )
                 .into()
         } else {
-            let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
-            let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
-
-            let message_input = TextBox::new()
-                .text("")
-                .background(Color::transparent())
-                .border_brush(Color::transparent())
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-                .placeholder_text("Type a message")
-                .text_wrapping(TextWrapping::Wrap)
-                .accepts_return(true)
-                .min_height(36.0)
-                .max_height(120.0)
-                .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
-                .grid_column(2)
-                .vertical_alignment(VerticalAlignment::Center);
-
-            let mic_btn = composer_icon_button("\u{E720}", 3, 0.0, scheme);
-
-            Border::new()
-                .background(chat_list_background(scheme))
-                .border_brush(layer_fill(scheme))
-                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-                .min_height(50.0)
-                .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
-                .grid_row(2)
-                .content(
-                    Grid::new()
-                        .columns([
-                            GridLength::Auto,
-                            GridLength::Auto,
-                            GridLength::STAR,
-                            GridLength::Auto,
-                        ])
-                        .children((emoji_btn, attach_btn, message_input, mic_btn)),
-                )
-                .into()
+            View::component::<MessageComposer>(MessageComposerProps {
+                chat_jid: chat_jid.to_string(),
+                on_send_text: on_send_text.clone(),
+                scheme,
+            })
         };
 
         Grid::new()

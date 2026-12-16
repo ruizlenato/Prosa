@@ -36,6 +36,7 @@ pub struct HomeProps {
     pub on_load_older: Callback<String>,
     pub on_jump_to_message: Callback<(String, String)>,
     pub on_download_media: Callback<String>,
+    pub on_send_text: Callback<(String, String)>,
     pub on_left_panel_ratio_changed: Callback<f64>,
 }
 
@@ -286,6 +287,7 @@ impl Component for HomeScreen {
                 &input.on_jump_to_message,
                 &input.on_download_media,
                 &on_open_media,
+                &input.on_send_text,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 true,
@@ -369,6 +371,7 @@ impl Component for HomeScreen {
                 &input.on_jump_to_message,
                 &input.on_download_media,
                 &on_open_media,
+                &input.on_send_text,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 selected_chat_admins_only,

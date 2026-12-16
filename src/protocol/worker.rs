@@ -33,6 +33,16 @@ const INITIAL_MESSAGE_PAGE: i64 = 40;
 const OLDER_MESSAGE_PAGE: i64 = 40;
 const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
 const TYPING_TTL: Duration = Duration::from_secs(25);
+const MAX_OUTGOING_TEXT_BYTES: usize = 65_536;
+
+pub(crate) fn normalize_outgoing_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_OUTGOING_TEXT_BYTES {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 fn prune_typing_map(
     states: &mut HashMap<String, HashMap<String, (TypingKind, Instant)>>,
@@ -103,6 +113,13 @@ pub enum Command {
         generation: u64,
     },
     SendText { jid: String, text: String },
+    TextSent {
+        session: u64,
+        jid: String,
+        text: String,
+        message_id: Option<String>,
+        timestamp_ms: i64,
+    },
     DownloadMedia { message_id: String },
     SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
@@ -391,7 +408,18 @@ impl Worker {
                         } => {
                             self.handle_jump_to_message(jid, target_id, generation);
                         }
-                        Command::SendText { .. } => {}
+                        Command::SendText { jid, text } => {
+                            self.handle_send_text(jid, text);
+                        }
+                        Command::TextSent {
+                            session,
+                            jid,
+                            text,
+                            message_id,
+                            timestamp_ms,
+                        } => {
+                            self.handle_text_sent(session, jid, text, message_id, timestamp_ms);
+                        }
                         Command::DownloadMedia { message_id } => {
                             self.media.enqueue_priority(&message_id);
                             self.pump_media();
@@ -2219,6 +2247,95 @@ impl Worker {
         self.enqueue_sticker_ids(sticker_ids);
     }
 
+    fn handle_send_text(&self, jid: String, text: String) {
+        if !self.connected {
+            return;
+        }
+        let Some(trimmed) = normalize_outgoing_text(&text) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(parsed_jid) = jid.parse::<Jid>() else {
+            return;
+        };
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let message_id = match client.send_text(parsed_jid, trimmed.clone()).await {
+                Ok(res) => Some(res.message_id.to_string()),
+                Err(_) => {
+                    tracing::warn!("Failed to send text message");
+                    None
+                }
+            };
+            let timestamp_ms = chrono::Utc::now().timestamp_millis();
+            let _ = cmd_tx.send(Command::TextSent {
+                session,
+                jid,
+                text: trimmed,
+                message_id,
+                timestamp_ms,
+            });
+        });
+    }
+
+    fn handle_text_sent(
+        &mut self,
+        session: u64,
+        jid: String,
+        text: String,
+        message_id: Option<String>,
+        timestamp_ms: i64,
+    ) {
+        if session != self.session_gen {
+            return;
+        }
+        let Some(msg_id) = message_id else {
+            return;
+        };
+        let canonical = self.lid_dir.canonical_str(&jid);
+        let sender_jid = self.own_jid_str().unwrap_or_else(|| "me".to_string());
+        let new_msg = NewMessage {
+            id: msg_id.clone(),
+            chat_jid: canonical.clone(),
+            sender_jid,
+            is_from_me: true,
+            is_delivered: false,
+            is_read: false,
+            text_content: Some(crate::safety::sanitize_message_text(&text)),
+            message_type: "text".to_string(),
+            media_type: "text".to_string(),
+            timestamp: timestamp_ms,
+            push_name: String::new(),
+            edited_at: None,
+            raw_proto: None,
+            quoted_message_id: None,
+            quoted_sender_jid: None,
+            quoted_text: None,
+            quoted_media_type: None,
+        };
+        let early_receipt = self.early_events.take_receipt(&canonical, &msg_id);
+        let Some(ref store) = self.store else {
+            return;
+        };
+        if !store.save_message(&new_msg, early_receipt).unwrap_or(false) {
+            return;
+        }
+        let _ = store.mark_read_through(&canonical, timestamp_ms);
+        let chats = store.get_chat_list();
+        if !chats.is_empty() {
+            self.emit(BackendEvent::ChatsUpdated(chats));
+        }
+        if let Some(ref mut open) = self.open_chat
+            && self.lid_dir.canonical_str(&open.jid) == canonical
+        {
+            open.loaded_limit = open.loaded_limit.saturating_add(1);
+            self.emit_open_chat_refresh();
+        }
+    }
+
     async fn check_link_health(&mut self) {
         if !self.connected {
             return;
@@ -2630,5 +2747,17 @@ mod tests {
         assert_ne!(attrs, INVALID_FILE_ATTRIBUTES);
         assert_ne!(attrs & FILE_ATTRIBUTE_HIDDEN.0, 0);
         assert_ne!(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0, 0);
+    }
+
+    #[test]
+    fn normalize_outgoing_text_trims_and_rejects_empty_or_oversized() {
+        assert_eq!(normalize_outgoing_text(""), None);
+        assert_eq!(normalize_outgoing_text("   \n\t "), None);
+        assert_eq!(
+            normalize_outgoing_text("  Hello world\n ").as_deref(),
+            Some("Hello world")
+        );
+        let too_long = "a".repeat(MAX_OUTGOING_TEXT_BYTES + 1);
+        assert_eq!(normalize_outgoing_text(&too_long), None);
     }
 }

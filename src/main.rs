@@ -44,6 +44,7 @@ enum Message {
     LoadOlder(String),
     JumpToMessage(String, String),
     DownloadMedia(String),
+    SendText(String, String),
     LeftPanelRatioChanged(f64),
 }
 
@@ -311,6 +312,9 @@ impl Component for ProsaApp {
             Message::DownloadMedia(message_id) => {
                 self.backend.send(Command::DownloadMedia { message_id });
             }
+            Message::SendText(jid, text) => {
+                self.backend.send(Command::SendText { jid, text });
+            }
             Message::LeftPanelRatioChanged(ratio) => {
                 self.left_panel_ratio = ratio;
                 self.backend.send(Command::SetLeftPanelRatio(ratio));
@@ -384,6 +388,7 @@ impl Component for ProsaApp {
                 let older_cb = context.callback(Message::LoadOlder);
                 let jump_cb = context.callback(|(jid, target_id)| Message::JumpToMessage(jid, target_id));
                 let download_cb = context.callback(Message::DownloadMedia);
+                let send_text_cb = context.callback(|(jid, text)| Message::SendText(jid, text));
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
@@ -402,6 +407,7 @@ impl Component for ProsaApp {
                     on_load_older: older_cb,
                     on_jump_to_message: jump_cb,
                     on_download_media: download_cb,
+                    on_send_text: send_text_cb,
                     on_left_panel_ratio_changed: ratio_cb,
                 })
             }
