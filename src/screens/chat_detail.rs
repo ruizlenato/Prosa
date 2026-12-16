@@ -448,11 +448,28 @@ fn build_quoted_card(
         .background(quote_background_color(scheme))
         .corner_radius(6.0)
         .margin(Thickness::new(0.0, 2.0, 0.0, 4.0))
-        .content(
+        .content(if let Some(ref thumb_uri) = quoted.thumb_uri {
+            let thumb = Border::new()
+                .width(50.0)
+                .height(50.0)
+                .corner_radius(4.0)
+                .margin(Thickness::new(4.0, 2.0, 2.0, 2.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(2)
+                .content(
+                    image(thumb_uri)
+                        .stretch(Stretch::UniformToFill)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_alignment(HorizontalAlignment::Center),
+                );
+            Grid::new()
+                .columns([GridLength::Pixel(4.0), GridLength::STAR, GridLength::Auto])
+                .children((bar, content, thumb))
+        } else {
             Grid::new()
                 .columns([GridLength::Pixel(4.0), GridLength::STAR])
-                .children((bar, content)),
-        );
+                .children((bar, content))
+        });
     if !quoted.message_id.is_empty() {
         let jid = chat_jid.to_string();
         let target_id = quoted.message_id.clone();
@@ -2227,6 +2244,7 @@ mod tests {
             is_from_me: true,
             text_content: Some("line1\n  line2\tline3".to_string()),
             media_type: "text".to_string(),
+            thumb_uri: None,
         };
         assert_eq!(quote_sender_label(&self_quote).as_deref(), Some("You"));
         assert_eq!(quote_preview_text(&self_quote), "line1 line2 line3");
@@ -2239,6 +2257,7 @@ mod tests {
             is_from_me: false,
             text_content: Some("caption text".to_string()),
             media_type: "image".to_string(),
+            thumb_uri: None,
         };
         assert_eq!(quote_sender_label(&unsaved).as_deref(), Some("~ Carlos"));
         assert_eq!(quote_preview_text(&unsaved), "🖼 Image caption text");
@@ -2251,6 +2270,7 @@ mod tests {
             is_from_me: false,
             text_content: None,
             media_type: "audio".to_string(),
+            thumb_uri: None,
         };
         assert_eq!(quote_sender_label(&bare_lid), None);
         assert_eq!(quote_preview_text(&bare_lid), "🎤 Voice message");
@@ -2263,6 +2283,7 @@ mod tests {
             is_from_me: false,
             text_content: None,
             media_type: "text".to_string(),
+            thumb_uri: None,
         };
         assert!(quote_sender_label(&pn_fallback).as_deref().is_some_and(|s| s.starts_with("+55")));
         assert_eq!(quote_preview_text(&pn_fallback), "Message");

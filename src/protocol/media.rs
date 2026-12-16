@@ -389,6 +389,80 @@ pub fn inspect_media_proto(
     None
 }
 
+pub fn extract_quoted_preview_uri(
+    quoted_message_id: &str,
+    quoted_media_type: &str,
+    reply_raw_proto: Option<&[u8]>,
+    quoted_raw_proto: Option<&[u8]>,
+) -> Option<String> {
+    if quoted_media_type != "image" && quoted_media_type != "video" {
+        return None;
+    }
+
+    if let Some(raw) = quoted_raw_proto
+        && let Some(meta) = inspect_media_proto(quoted_message_id, quoted_media_type, raw)
+    {
+        if meta.is_view_once {
+            return None;
+        }
+        if meta.kind == MediaKind::Image
+            && let Some(uri) = cached_media_uri(MediaKind::Image, &meta.cache_key)
+        {
+            return Some(uri);
+        }
+        if let Some(thumb) = meta.jpeg_thumbnail.as_deref()
+            && let Some(uri) = ensure_thumbnail_uri(&meta.cache_key, thumb)
+        {
+            return Some(uri);
+        }
+    }
+
+    let reply_raw = reply_raw_proto?;
+    let msg = whatsapp_rust::waproto::codec::message_decode(reply_raw).ok()?;
+    let qm = msg.context_info()?.quoted_message.as_option()?;
+    let outer_view_once = qm.view_once_message.is_set()
+        || qm.view_once_message_v2.is_set()
+        || qm.view_once_message_v2_extension.is_set();
+    let base = qm.get_base_message();
+    let fallback_id = if quoted_message_id.is_empty() {
+        "q_quote".to_string()
+    } else {
+        format!("q_{quoted_message_id}")
+    };
+
+    if quoted_media_type == "image"
+        && let Some(img) = base.image_message.as_option()
+    {
+        if outer_view_once || img.view_once.unwrap_or(false) {
+            return None;
+        }
+        let key = media_cache_key(img.file_sha256.as_deref(), &fallback_id);
+        return cached_media_uri(MediaKind::Image, &key).or_else(|| {
+            img.jpeg_thumbnail
+                .as_deref()
+                .and_then(|b| ensure_thumbnail_uri(&key, b))
+        });
+    }
+
+    if quoted_media_type == "video"
+        && let Some(vid) = base
+            .video_message
+            .as_option()
+            .or_else(|| base.ptv_message.as_option())
+    {
+        if outer_view_once || vid.view_once.unwrap_or(false) {
+            return None;
+        }
+        let key = media_cache_key(vid.file_sha256.as_deref(), &fallback_id);
+        return vid
+            .jpeg_thumbnail
+            .as_deref()
+            .and_then(|b| ensure_thumbnail_uri(&key, b));
+    }
+
+    None
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
@@ -618,5 +692,53 @@ mod tests {
         assert_eq!(format_file_size(512), "512 B");
         assert_eq!(format_file_size(25_600), "25 KB");
         assert_eq!(format_file_size(2_621_440), "2.5 MB");
+    }
+
+    #[test]
+    fn extract_quoted_preview_uri_reads_embedded_thumb_and_skips_view_once() {
+        let mut q_img = wa::message::ImageMessage::default();
+        q_img.file_sha256 = Some(vec![0xde, 0xad, 0xbe, 0xef]);
+        q_img.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff, 0xd9]);
+        let mut q_msg = wa::Message::default();
+        q_msg.image_message = Some(q_img).into();
+
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("q-img-1".to_string());
+        ctx.quoted_message = Some(q_msg).into();
+
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some("nice photo".to_string());
+        ext.context_info = Some(ctx).into();
+
+        let mut reply = wa::Message::default();
+        reply.extended_text_message = Some(ext).into();
+        let reply_raw = reply.try_encode_to_vec().unwrap();
+
+        let uri = extract_quoted_preview_uri("q-img-1", "image", Some(&reply_raw), None);
+        assert!(uri.as_deref().is_some_and(|u| u.ends_with("deadbeef.jpg")));
+
+        let mut vo_img = wa::message::ImageMessage::default();
+        vo_img.file_sha256 = Some(vec![0xca, 0xfe, 0xba, 0xbe]);
+        vo_img.view_once = Some(true);
+        vo_img.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff, 0xd9]);
+        let mut vo_q_msg = wa::Message::default();
+        vo_q_msg.image_message = Some(vo_img).into();
+
+        let mut vo_ctx = wa::ContextInfo::default();
+        vo_ctx.stanza_id = Some("q-vo-1".to_string());
+        vo_ctx.quoted_message = Some(vo_q_msg).into();
+
+        let mut vo_ext = wa::message::ExtendedTextMessage::default();
+        vo_ext.text = Some("secret".to_string());
+        vo_ext.context_info = Some(vo_ctx).into();
+
+        let mut vo_reply = wa::Message::default();
+        vo_reply.extended_text_message = Some(vo_ext).into();
+        let vo_raw = vo_reply.try_encode_to_vec().unwrap();
+
+        assert_eq!(
+            extract_quoted_preview_uri("q-vo-1", "image", Some(&vo_raw), None),
+            None
+        );
     }
 }

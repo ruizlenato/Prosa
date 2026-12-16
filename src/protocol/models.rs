@@ -132,6 +132,7 @@ pub struct QuotedMessage {
     pub is_from_me: bool,
     pub text_content: Option<String>,
     pub media_type: String,
+    pub thumb_uri: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

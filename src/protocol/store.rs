@@ -490,9 +490,16 @@ impl Store {
                     ELSE 0
                 END AS quoted_is_from_me,
                 CASE
-                    WHEN m.media_type IN ('sticker', 'image', 'video') THEN m.raw_proto
+                    WHEN m.media_type IN ('sticker', 'image', 'video')
+                      OR COALESCE(NULLIF(m.quoted_media_type, ''), qm.media_type, '') IN ('image', 'video')
+                    THEN m.raw_proto
                     ELSE NULL
-                END AS sticker_proto
+                END AS sticker_proto,
+                CASE
+                    WHEN COALESCE(qm.is_deleted, 0) = 0 AND qm.media_type IN ('image', 'video')
+                    THEN qm.raw_proto
+                    ELSE NULL
+                END AS quoted_proto
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -556,9 +563,16 @@ impl Store {
                     ELSE 0
                 END AS quoted_is_from_me,
                 CASE
-                    WHEN m.media_type IN ('sticker', 'image', 'video') THEN m.raw_proto
+                    WHEN m.media_type IN ('sticker', 'image', 'video')
+                      OR COALESCE(NULLIF(m.quoted_media_type, ''), qm.media_type, '') IN ('image', 'video')
+                    THEN m.raw_proto
                     ELSE NULL
-                END AS sticker_proto
+                END AS sticker_proto,
+                CASE
+                    WHEN COALESCE(qm.is_deleted, 0) = 0 AND qm.media_type IN ('image', 'video')
+                    THEN qm.raw_proto
+                    ELSE NULL
+                END AS quoted_proto
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -593,22 +607,33 @@ impl Store {
             let quoted_sender_name: String = row.get(17)?;
             let quoted_sender_saved = row.get::<_, i64>(18)? != 0;
             let quoted_is_from_me = row.get::<_, i64>(19)? != 0;
-            let has_quote = quoted_message_id.as_deref().is_some_and(|s| !s.is_empty())
-                || quoted_text.as_deref().is_some_and(|s| !s.is_empty())
-                || !quoted_media_type.is_empty();
-            let quoted = has_quote.then(|| QuotedMessage {
-                message_id: quoted_message_id.unwrap_or_default(),
-                sender_jid: quoted_sender_jid,
-                sender_name: sanitize_display_name(&quoted_sender_name),
-                sender_saved: quoted_sender_saved,
-                is_from_me: quoted_is_from_me,
-                text_content: quoted_text,
-                media_type: quoted_media_type,
-            });
             let msg_id: String = row.get(0)?;
             let media_type: String = row.get(8)?;
             let is_deleted = row.get::<_, i64>(12)? != 0;
             let sticker_proto: Option<Vec<u8>> = row.get(20)?;
+            let quoted_proto: Option<Vec<u8>> = row.get(21)?;
+            let has_quote = quoted_message_id.as_deref().is_some_and(|s| !s.is_empty())
+                || quoted_text.as_deref().is_some_and(|s| !s.is_empty())
+                || !quoted_media_type.is_empty();
+            let quoted = has_quote.then(|| {
+                let qid = quoted_message_id.unwrap_or_default();
+                let thumb_uri = super::media::extract_quoted_preview_uri(
+                    &qid,
+                    &quoted_media_type,
+                    sticker_proto.as_deref(),
+                    quoted_proto.as_deref(),
+                );
+                QuotedMessage {
+                    message_id: qid,
+                    sender_jid: quoted_sender_jid,
+                    sender_name: sanitize_display_name(&quoted_sender_name),
+                    sender_saved: quoted_sender_saved,
+                    is_from_me: quoted_is_from_me,
+                    text_content: quoted_text,
+                    media_type: quoted_media_type,
+                    thumb_uri,
+                }
+            });
             let mut text_content: Option<String> = row.get(5)?;
             let (sticker_uri, sticker_audio_uri, sticker_has_audio) =
                 if !is_deleted && media_type == "sticker" {
