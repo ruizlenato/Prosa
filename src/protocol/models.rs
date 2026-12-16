@@ -109,6 +109,7 @@ pub struct ChatListItem {
     pub contact_saved: bool,
     pub muted: bool,
     pub pinned: bool,
+    pub admins_only: bool,
     pub last_message_timestamp: i64,
     pub last_message: Option<String>,
     pub last_media_type: String,

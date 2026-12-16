@@ -1892,6 +1892,7 @@ pub fn chat_detail(
     on_open_media: &Callback<String>,
     chat_jid: &str,
     contact_saved: bool,
+    admins_only: bool,
     scheme: ColorScheme,
 ) -> View {
     if let Some(name) = selected_chat_name {
@@ -1964,42 +1965,63 @@ pub fn chat_detail(
             scheme,
         });
 
-        let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
-        let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
+        let input_bar: View = if admins_only {
+            Border::new()
+                .background(chrome_background(scheme))
+                .border_brush(layer_fill(scheme))
+                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                .min_height(50.0)
+                .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
+                .grid_row(2)
+                .content(
+                    TextBlock::new()
+                        .text("Only admins can send messages")
+                        .font_size(13.0)
+                        .foreground(secondary_text(scheme))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .into()
+        } else {
+            let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
+            let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
 
-        let message_input = TextBox::new()
-            .text("")
-            .background(Color::transparent())
-            .border_brush(Color::transparent())
-            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-            .placeholder_text("Type a message")
-            .text_wrapping(TextWrapping::Wrap)
-            .accepts_return(true)
-            .min_height(36.0)
-            .max_height(120.0)
-            .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
-            .grid_column(2)
-            .vertical_alignment(VerticalAlignment::Center);
+            let message_input = TextBox::new()
+                .text("")
+                .background(Color::transparent())
+                .border_brush(Color::transparent())
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                .placeholder_text("Type a message")
+                .text_wrapping(TextWrapping::Wrap)
+                .accepts_return(true)
+                .min_height(36.0)
+                .max_height(120.0)
+                .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
+                .grid_column(2)
+                .vertical_alignment(VerticalAlignment::Center);
 
-        let mic_btn = composer_icon_button("\u{E720}", 3, 0.0, scheme);
+            let mic_btn = composer_icon_button("\u{E720}", 3, 0.0, scheme);
 
-        let input_bar = Border::new()
-            .background(chrome_background(scheme))
-            .border_brush(layer_fill(scheme))
-            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-            .min_height(50.0)
-            .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
-            .grid_row(2)
-            .content(
-                Grid::new()
-                    .columns([
-                        GridLength::Auto,
-                        GridLength::Auto,
-                        GridLength::STAR,
-                        GridLength::Auto,
-                    ])
-                    .children((emoji_btn, attach_btn, message_input, mic_btn)),
-            );
+            Border::new()
+                .background(chrome_background(scheme))
+                .border_brush(layer_fill(scheme))
+                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                .min_height(50.0)
+                .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
+                .grid_row(2)
+                .content(
+                    Grid::new()
+                        .columns([
+                            GridLength::Auto,
+                            GridLength::Auto,
+                            GridLength::STAR,
+                            GridLength::Auto,
+                        ])
+                        .children((emoji_btn, attach_btn, message_input, mic_btn)),
+                )
+                .into()
+        };
 
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])

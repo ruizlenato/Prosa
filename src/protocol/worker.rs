@@ -137,6 +137,7 @@ pub enum Command {
         session: u64,
         jid: String,
         participant_count: Option<i64>,
+        admins_only: Option<bool>,
     },
     UserInfoFetched {
         session: u64,
@@ -502,14 +503,22 @@ impl Worker {
                             session,
                             jid,
                             participant_count,
+                            admins_only,
                         } => {
                             if session == self.session_gen {
                                 self.group_meta_in_flight.remove(&jid);
-                                if let Some(count) = participant_count
-                                    && count > 0
-                                {
+                                if participant_count.is_some() || admins_only.is_some() {
                                     self.group_meta_fetched.insert(jid.clone());
-                                    if let Some(ref store) = self.store {
+                                }
+                                if let Some(ref store) = self.store {
+                                    if let Some(ao) = admins_only
+                                        && store.set_chat_admins_only(&jid, ao).is_ok()
+                                    {
+                                        self.chats_dirty = true;
+                                    }
+                                    if let Some(count) = participant_count
+                                        && count > 0
+                                    {
                                         let _ = store.set_chat_participant_count(&jid, count);
                                         if store.recompute_group_receipts(&jid).unwrap_or(false) {
                                             self.chats_dirty = true;
@@ -871,7 +880,11 @@ impl Worker {
                         }
                     }
                     GroupNotificationAction::Add { .. }
-                    | GroupNotificationAction::Remove { .. } => {
+                    | GroupNotificationAction::Remove { .. }
+                    | GroupNotificationAction::Promote { .. }
+                    | GroupNotificationAction::Demote { .. }
+                    | GroupNotificationAction::Announce
+                    | GroupNotificationAction::NotAnnounce => {
                         self.group_meta_fetched.remove(&chat_jid);
                         self.request_group_metadata(&chat_jid);
                     }
@@ -1716,28 +1729,56 @@ impl Worker {
         };
         let jid = group_jid.to_string();
         self.group_meta_in_flight.insert(jid.clone());
+        let own_pn = self.own_jid_str();
+        let own_lid = self.own_lid_str();
         let session = self.session_gen;
         let cmd_tx = self.cmd_tx.clone();
         tokio::spawn(async move {
-            let participant_count = match client.groups().fetch_metadata(&parsed_jid).await {
+            use whatsapp_rust::wacore::iq::groups::ParticipantType;
+            let (participant_count, admins_only) = match client.groups().fetch_metadata(&parsed_jid).await {
                 Ok(meta) => {
                     let count = meta
                         .participant_count
                         .map(i64::from)
                         .unwrap_or(0)
                         .max(meta.participants.len() as i64);
-                    (count > 0).then_some(count)
+                    let is_own_admin = meta.participants.iter().any(|p| {
+                        if !matches!(
+                            p.participant_type,
+                            ParticipantType::Admin | ParticipantType::SuperAdmin
+                        ) {
+                            return false;
+                        }
+                        let candidates = [
+                            Some(normalize_bare_jid(&p.jid.to_non_ad().to_string())),
+                            p.phone_number
+                                .as_ref()
+                                .map(|j| normalize_bare_jid(&j.to_non_ad().to_string())),
+                            p.lid
+                                .as_ref()
+                                .map(|j| normalize_bare_jid(&j.to_non_ad().to_string())),
+                        ];
+                        candidates.into_iter().flatten().any(|cand| {
+                            own_pn.as_deref() == Some(cand.as_str())
+                                || own_lid.as_deref() == Some(cand.as_str())
+                        })
+                    });
+                    (
+                        (count > 0).then_some(count),
+                        Some(meta.is_announcement && !is_own_admin),
+                    )
                 }
                 Err(err) => {
                     let summary = protocol_summary(&err.to_string());
                     tracing::debug!(reason = %summary, "Group metadata fetch failed");
-                    None
+                    (None, None)
                 }
             };
             let _ = cmd_tx.send(Command::GroupMetadataFetched {
                 session,
                 jid,
                 participant_count,
+                admins_only,
             });
         });
     }

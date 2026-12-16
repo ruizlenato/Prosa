@@ -109,7 +109,8 @@ impl Store {
                 archived INTEGER NOT NULL DEFAULT 0,
                 unread_count INTEGER NOT NULL DEFAULT 0,
                 read_through INTEGER,
-                participant_count INTEGER
+                participant_count INTEGER,
+                admins_only INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -183,14 +184,18 @@ impl Store {
 
     fn ensure_chat_columns(&self) -> Result<(), StoreError> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(chats)")?;
-        let has_col = stmt
+        let existing: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(Result::ok)
-            .any(|name| name == "participant_count");
+            .collect();
         drop(stmt);
-        if !has_col {
+        if !existing.iter().any(|name| name == "participant_count") {
             self.conn
                 .execute("ALTER TABLE chats ADD COLUMN participant_count INTEGER", [])?;
+        }
+        if !existing.iter().any(|name| name == "admins_only") {
+            self.conn
+                .execute("ALTER TABLE chats ADD COLUMN admins_only INTEGER NOT NULL DEFAULT 0", [])?;
         }
         Ok(())
     }
@@ -311,7 +316,8 @@ impl Store {
                 COALESCE(m.is_delivered, 0),
                 COALESCE(m.is_read, 0),
                 c.unread_count,
-                COALESCE(m.is_deleted, 0)
+                COALESCE(m.is_deleted, 0),
+                COALESCE(c.admins_only, 0)
             FROM chats c
             LEFT JOIN contacts ct ON ct.jid = c.jid
             LEFT JOIN messages m ON m.id = (
@@ -355,6 +361,7 @@ impl Store {
                 contact_saved,
                 muted: row.get::<_, i64>(3)? != 0,
                 pinned: row.get::<_, i64>(4)? != 0,
+                admins_only: row.get::<_, i64>(16)? != 0,
                 last_message_timestamp: row.get(5)?,
                 last_message,
                 last_media_type,
@@ -1445,6 +1452,14 @@ impl Store {
              VALUES (?1, '', 0, 0, 0, 0, ?2)
              ON CONFLICT(jid) DO UPDATE SET participant_count = excluded.participant_count",
             params![chat_jid, count],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_admins_only(&self, chat_jid: &str, admins_only: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE chats SET admins_only = ?2 WHERE jid = ?1",
+            params![chat_jid, if admins_only { 1 } else { 0 }],
         )?;
         Ok(())
     }
@@ -2558,5 +2573,30 @@ mod tests {
             .unwrap();
         let chats_after = store.get_chat_list();
         assert_eq!(chats_after[0].display_name, "Vehlor Estágios");
+    }
+
+    #[test]
+    fn chat_admins_only_persists_in_chat_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x97u8; 32]).unwrap();
+        let group = "120363000000000009@g.us";
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: group.to_string(),
+                    name: "Avisos".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!store.get_chat_list()[0].admins_only);
+        store.set_chat_admins_only(group, true).unwrap();
+        assert!(store.get_chat_list()[0].admins_only);
+        store.set_chat_admins_only(group, false).unwrap();
+        assert!(!store.get_chat_list()[0].admins_only);
     }
 }

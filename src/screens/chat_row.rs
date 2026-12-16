@@ -468,6 +468,7 @@ mod tests {
             contact_saved: false,
             muted: false,
             pinned: false,
+            admins_only: false,
             last_message_timestamp: 1000,
             last_message: Some("Hello".to_string()),
             last_media_type: "text".to_string(),

@@ -285,6 +285,7 @@ impl Component for HomeScreen {
                 &on_open_media,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
+                true,
                 scheme,
             );
 
@@ -322,6 +323,17 @@ impl Component for HomeScreen {
                         .map(|item| item.contact_saved)
                 })
                 .unwrap_or(false);
+            let selected_chat_admins_only = self
+                .selected_chat
+                .as_ref()
+                .and_then(|jid| {
+                    input
+                        .chat_list
+                        .iter()
+                        .find(|item| &item.jid == jid)
+                        .map(|item| item.admins_only)
+                })
+                .unwrap_or(false);
 
             let chat_list_panel = View::component::<chat_list::ChatListPanel>(chat_list::ChatListPanelProps {
                 title: "Chats".to_string(),
@@ -356,6 +368,7 @@ impl Component for HomeScreen {
                 &on_open_media,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
+                selected_chat_admins_only,
                 scheme,
             );
 
