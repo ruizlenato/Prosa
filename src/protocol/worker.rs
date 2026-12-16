@@ -29,7 +29,7 @@ use super::stickers::{self, MAX_CONCURRENT_STICKERS, StickerOutcome, StickerQueu
 use super::store::Store;
 use crate::diagnostics::protocol_summary;
 
-const INITIAL_MESSAGE_PAGE: i64 = 14;
+const INITIAL_MESSAGE_PAGE: i64 = 40;
 const OLDER_MESSAGE_PAGE: i64 = 40;
 const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
 const TYPING_TTL: Duration = Duration::from_secs(25);
@@ -2144,6 +2144,13 @@ impl Worker {
                         jid: chat,
                         ok,
                     });
+                });
+            } else if !self.on_demand_in_flight.contains(&jid) {
+                self.emit(BackendEvent::OlderMessagesLoaded {
+                    jid,
+                    generation,
+                    messages: Vec::new(),
+                    older_available: false,
                 });
             }
             return;

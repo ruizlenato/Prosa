@@ -1517,6 +1517,7 @@ enum MessageListMessage {
     OpenReady,
     JumpReady,
     LoadOlder(String),
+    LoadOlderTimeout,
     JumpToQuote(String, String),
     DownloadMedia(String),
     OpenMedia(String),
@@ -1525,6 +1526,26 @@ enum MessageListMessage {
     AudioSeek(String, f64),
     AudioTick,
     ClearHighlight,
+}
+
+const AUTO_LOAD_OLDER_THRESHOLD: f64 = 240.0;
+
+fn should_auto_load_older(
+    has_older: bool,
+    pending_open: bool,
+    loading_older: bool,
+    has_pending_prepend: bool,
+    has_pending_jump: bool,
+    metrics: ScrollViewMetrics,
+) -> bool {
+    has_older
+        && !pending_open
+        && !loading_older
+        && !has_pending_prepend
+        && !has_pending_jump
+        && metrics.viewport_height > 0.0
+        && metrics.extent_height > metrics.viewport_height + 24.0
+        && metrics.vertical_offset <= AUTO_LOAD_OLDER_THRESHOLD
 }
 
 struct PrependAnchor {
@@ -1543,6 +1564,9 @@ struct MessageList {
     scroll_request: Option<u64>,
     pending_open: bool,
     open_ready: bool,
+    loading_older: bool,
+    last_first_message_id: Option<String>,
+    _load_older_timer: Option<ComponentTimer>,
     pending_prepend: Option<PrependAnchor>,
     last_jump_seq: u64,
     pending_jump_id: Option<String>,
@@ -1674,25 +1698,25 @@ impl MessageList {
             .request_scroll_to(0.0, 1_000_000.0, false, |_| {});
     }
 
-    fn try_restore_prepend(&mut self, input: &MessageListProps) {
+    fn try_restore_prepend(&mut self, input: &MessageListProps) -> bool {
         let Some(anchor) = self.pending_prepend.as_mut() else {
-            return;
+            return false;
         };
         let first_id = input.messages.first().map(|message| message.id.as_str());
         if first_id == anchor.first_message_id.as_deref() {
             anchor.message_count = input.messages.len();
             anchor.vertical_offset = self.metrics.vertical_offset;
             anchor.extent_height = self.metrics.extent_height;
-            return;
+            return false;
         }
         if input.messages.len() <= anchor.message_count
             || self.metrics.extent_height <= anchor.extent_height
         {
-            return;
+            return false;
         }
         let anchor = self.pending_prepend.take().unwrap();
         if anchor.vertical_offset > 0.5 {
-            return;
+            return true;
         }
         let target = anchor.vertical_offset + self.metrics.extent_height - anchor.extent_height;
         let accepted = self
@@ -1701,6 +1725,28 @@ impl MessageList {
         if !accepted {
             self.pending_prepend = Some(anchor);
         }
+        accepted
+    }
+
+    fn request_load_older(&mut self, input: &MessageListProps, context: &ComponentContext<Self>) {
+        if self.loading_older
+            || !input.has_older
+            || self.pending_open
+            || self.pending_jump_id.is_some()
+        {
+            return;
+        }
+        self.loading_older = true;
+        self.pending_prepend = Some(PrependAnchor {
+            first_message_id: input.messages.first().map(|message| message.id.clone()),
+            message_count: input.messages.len(),
+            vertical_offset: self.metrics.vertical_offset,
+            extent_height: self.metrics.extent_height,
+        });
+        self._load_older_timer = Some(
+            context.set_timeout(Duration::from_secs(6), MessageListMessage::LoadOlderTimeout),
+        );
+        input.on_load_older.call(input.chat_jid.clone());
     }
 
     fn try_jump_to_target(&mut self, input: &MessageListProps) {
@@ -1746,6 +1792,9 @@ impl Component for MessageList {
             open_generation: input.open_generation,
             pending_open: scroll_request.is_some(),
             open_ready: false,
+            loading_older: false,
+            last_first_message_id: input.messages.first().map(|m| m.id.clone()),
+            _load_older_timer: None,
             pending_prepend: None,
             scroll_request,
             last_jump_seq: input.jump_request.as_ref().map_or(0, |(seq, _)| *seq),
@@ -1772,6 +1821,9 @@ impl Component for MessageList {
             self.scroll_request = None;
             self.pending_open = false;
             self.open_ready = false;
+            self.loading_older = false;
+            self._load_older_timer = None;
+            self.last_first_message_id = input.messages.first().map(|m| m.id.clone());
             self.pending_prepend = None;
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
@@ -1802,11 +1854,20 @@ impl Component for MessageList {
             self.scroll_request = (!input.messages.is_empty()).then_some(input.open_generation);
             self.pending_open = self.scroll_request.is_some();
             self.open_ready = false;
+            self.loading_older = false;
+            self._load_older_timer = None;
+            self.last_first_message_id = input.messages.first().map(|m| m.id.clone());
             self.pending_prepend = None;
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
             self.highlighted_id = None;
             self._highlight_timer = None;
+        }
+        let first_id = input.messages.first().map(|m| m.id.as_str());
+        if first_id != self.last_first_message_id.as_deref() || !input.has_older {
+            self.loading_older = false;
+            self._load_older_timer = None;
+            self.last_first_message_id = first_id.map(ToString::to_string);
         }
         if let Some((seq, target_id)) = &input.jump_request
             && *seq != self.last_jump_seq
@@ -1825,6 +1886,7 @@ impl Component for MessageList {
     }
 
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
+        let is_view_update = matches!(message, MessageListMessage::View(_));
         match message {
             MessageListMessage::View(metrics) => {
                 if self.jump_needs_layout && (metrics.extent_height - self.metrics.extent_height).abs() > 1.0 {
@@ -1834,15 +1896,13 @@ impl Component for MessageList {
             }
             MessageListMessage::OpenReady => self.open_ready = true,
             MessageListMessage::JumpReady => {}
-            MessageListMessage::LoadOlder(jid) => {
-                let input = context.input();
-                self.pending_prepend = Some(PrependAnchor {
-                    first_message_id: input.messages.first().map(|message| message.id.clone()),
-                    message_count: input.messages.len(),
-                    vertical_offset: self.metrics.vertical_offset,
-                    extent_height: self.metrics.extent_height,
-                });
-                input.on_load_older.call(jid);
+            MessageListMessage::LoadOlder(_jid) => {
+                self.request_load_older(context.input(), context);
+            }
+            MessageListMessage::LoadOlderTimeout => {
+                self.loading_older = false;
+                self.pending_prepend = None;
+                self._load_older_timer = None;
             }
             MessageListMessage::JumpToQuote(jid, target_id) => {
                 context.input().on_jump_to_message.call((jid, target_id));
@@ -1930,8 +1990,21 @@ impl Component for MessageList {
             }
         }
         self.try_scroll_to_latest();
-        self.try_restore_prepend(context.input());
+        let restored_prepend = self.try_restore_prepend(context.input());
         self.try_jump_to_target(context.input());
+        if is_view_update && !restored_prepend {
+            let input = context.input();
+            if should_auto_load_older(
+                input.has_older,
+                self.pending_open,
+                self.loading_older,
+                self.pending_prepend.is_some(),
+                self.pending_jump_id.is_some(),
+                self.metrics,
+            ) {
+                self.request_load_older(input, context);
+            }
+        }
     }
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
@@ -1977,14 +2050,39 @@ impl Component for MessageList {
             let mut bubbles: Vec<KeyedView> = Vec::new();
 
             if has_older {
-                let jid = chat_jid.to_string();
-                let load_older = context.sender();
-                bubbles.push(KeyedView::new(
-                    "load-older",
+                let pill: View = if self.loading_older {
                     Border::new()
                         .background(chat_list_background(scheme))
                         .corner_radius(8.0)
-                        .padding(Thickness::new(7.0, 6.0, 7.0, 6.0))
+                        .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .content(
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(6.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((
+                                    ProgressRing::new()
+                                        .is_active(true)
+                                        .width(14.0)
+                                        .height(14.0)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new()
+                                        .text("Loading earlier messages...")
+                                        .font_size(12.0)
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .foreground(secondary_text(scheme))
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                )),
+                        )
+                        .into()
+                } else {
+                    let jid = chat_jid.to_string();
+                    let load_older = context.sender();
+                    Border::new()
+                        .background(chat_list_background(scheme))
+                        .corner_radius(8.0)
+                        .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .on_pointer_released(move |_| {
                             let _ = load_older.send(MessageListMessage::LoadOlder(jid.clone()));
@@ -1995,8 +2093,10 @@ impl Component for MessageList {
                                 .font_size(12.0)
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .foreground(ThemeBrush::PrimaryText),
-                        ),
-                ));
+                        )
+                        .into()
+                };
+                bubbles.push(KeyedView::new("load-older", pill));
             }
 
             let is_group = chat_jid.ends_with("@g.us");
@@ -2902,5 +3002,81 @@ mod tests {
         assert_eq!(next_playback_rate(1.0), 1.5);
         assert_eq!(next_playback_rate(1.5), 2.0);
         assert_eq!(next_playback_rate(2.0), 1.0);
+    }
+
+    #[test]
+    fn should_auto_load_older_only_when_scrolled_near_top_and_idle() {
+        let scrollable_top = ScrollViewMetrics {
+            vertical_offset: 120.0,
+            extent_height: 2000.0,
+            viewport_height: 600.0,
+            ..ScrollViewMetrics::default()
+        };
+        assert!(should_auto_load_older(
+            true,
+            false,
+            false,
+            false,
+            false,
+            scrollable_top
+        ));
+        assert!(!should_auto_load_older(
+            false,
+            false,
+            false,
+            false,
+            false,
+            scrollable_top
+        ));
+        assert!(!should_auto_load_older(
+            true,
+            true,
+            false,
+            false,
+            false,
+            scrollable_top
+        ));
+        assert!(!should_auto_load_older(
+            true,
+            false,
+            true,
+            false,
+            false,
+            scrollable_top
+        ));
+        assert!(!should_auto_load_older(
+            true,
+            false,
+            false,
+            true,
+            false,
+            scrollable_top
+        ));
+        assert!(!should_auto_load_older(
+            true,
+            false,
+            false,
+            false,
+            true,
+            scrollable_top
+        ));
+
+        let mid_scroll = ScrollViewMetrics {
+            vertical_offset: 600.0,
+            ..scrollable_top
+        };
+        assert!(!should_auto_load_older(
+            true, false, false, false, false, mid_scroll
+        ));
+
+        let short_list = ScrollViewMetrics {
+            vertical_offset: 0.0,
+            extent_height: 500.0,
+            viewport_height: 600.0,
+            ..ScrollViewMetrics::default()
+        };
+        assert!(!should_auto_load_older(
+            true, false, false, false, false, short_list
+        ));
     }
 }
