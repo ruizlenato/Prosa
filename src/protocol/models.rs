@@ -138,6 +138,8 @@ pub struct QuotedMessage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaAttachment {
     pub is_video: bool,
+    pub is_audio: bool,
+    pub is_ptt: bool,
     pub uri: Option<String>,
     pub thumb_uri: Option<String>,
     pub width: Option<u32>,
@@ -147,6 +149,7 @@ pub struct MediaAttachment {
     pub is_gif: bool,
     pub is_view_once: bool,
     pub downloading: bool,
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

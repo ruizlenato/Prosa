@@ -10,6 +10,7 @@ use whatsapp_rust::wacore::proto_helpers::MessageExt;
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
+const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_THUMB_BYTES: usize = 512 * 1024;
 pub const MAX_CONCURRENT_MEDIA: usize = 4;
 const MEDIA_MAX_ATTEMPTS: u32 = 2;
@@ -17,6 +18,7 @@ const MAX_MEDIA_URI_CACHE: usize = 4096;
 
 static IMAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 static VIDEOS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static AUDIOS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static THUMBS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static MEDIA_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static THUMB_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -26,6 +28,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum MediaKind {
     Image,
     Video,
+    Audio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +48,11 @@ pub struct MediaMeta {
     pub duration_secs: Option<u32>,
     pub file_length: Option<u64>,
     pub is_gif: bool,
+    pub is_ptt: bool,
     pub is_view_once: bool,
     pub caption: Option<String>,
     pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -135,6 +140,12 @@ pub fn videos_dir() -> PathBuf {
         .clone()
 }
 
+pub fn audios_dir() -> PathBuf {
+    AUDIOS_DIR
+        .get_or_init(|| ensure_hidden_media_subdir("audio"))
+        .clone()
+}
+
 pub fn thumbs_dir() -> PathBuf {
     THUMBS_DIR
         .get_or_init(|| ensure_hidden_media_subdir("thumbs"))
@@ -207,6 +218,23 @@ fn video_ext_from_mime(mime: Option<&str>) -> &'static str {
     }
 }
 
+fn audio_ext_from_mime(mime: Option<&str>) -> &'static str {
+    let lower = mime.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("ogg") || lower.contains("opus") {
+        "ogg"
+    } else if lower.contains("mpeg") || lower.contains("mp3") {
+        "mp3"
+    } else if lower.contains("mp4") || lower.contains("m4a") {
+        "m4a"
+    } else if lower.contains("aac") {
+        "aac"
+    } else if lower.contains("wav") {
+        "wav"
+    } else {
+        "ogg"
+    }
+}
+
 fn media_cache_key(file_sha256: Option<&[u8]>, message_id: &str) -> String {
     file_sha256
         .filter(|sha| !sha.is_empty())
@@ -218,6 +246,7 @@ fn find_cached_media_on_disk(kind: MediaKind, cache_key: &str) -> Option<String>
     let (dir, exts): (PathBuf, &[&str]) = match kind {
         MediaKind::Image => (images_dir(), &["jpg", "png", "webp", "gif"]),
         MediaKind::Video => (videos_dir(), &["mp4", "mov", "webm"]),
+        MediaKind::Audio => (audios_dir(), &["ogg", "m4a", "mp3", "aac", "wav", "opus"]),
     };
     for ext in exts {
         if let Some(uri) = non_empty_file_uri(dir.join(format!("{cache_key}.{ext}"))) {
@@ -231,6 +260,7 @@ fn media_cache_slot(kind: MediaKind, cache_key: &str) -> String {
     let prefix = match kind {
         MediaKind::Image => 'i',
         MediaKind::Video => 'v',
+        MediaKind::Audio => 'a',
     };
     format!("{prefix}:{cache_key}")
 }
@@ -294,7 +324,7 @@ pub fn clear_media_cache() {
     if let Ok(mut cache) = thumb_uri_cache().write() {
         cache.clear();
     }
-    for dir in [images_dir(), videos_dir(), thumbs_dir()] {
+    for dir in [images_dir(), videos_dir(), audios_dir(), thumbs_dir()] {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let _ = std::fs::remove_file(entry.path());
@@ -330,6 +360,7 @@ pub fn inspect_media_proto(
         || base.video_message.is_set()
         || base.ptv_message.is_set();
     let want_image = media_type == "image" || base.image_message.is_set();
+    let want_audio = media_type == "audio" || base.audio_message.is_set();
 
     if want_image && let Some(img) = base.image_message.as_option() {
         let is_view_once = outer_view_once || img.view_once.unwrap_or(false);
@@ -350,9 +381,11 @@ pub fn inspect_media_proto(
             duration_secs: None,
             file_length: img.file_length.filter(|&n| n > 0),
             is_gif: false,
+            is_ptt: false,
             is_view_once,
             caption: sanitize_caption(img.caption.as_deref()),
             jpeg_thumbnail: thumb,
+            waveform: None,
         });
     }
 
@@ -380,9 +413,38 @@ pub fn inspect_media_proto(
             duration_secs: vid.seconds.filter(|&s| s > 0),
             file_length: vid.file_length.filter(|&n| n > 0),
             is_gif: vid.gif_playback.unwrap_or(false),
+            is_ptt: false,
             is_view_once,
             caption: sanitize_caption(vid.caption.as_deref()),
             jpeg_thumbnail: thumb,
+            waveform: None,
+        });
+    }
+
+    if want_audio && let Some(aud) = base.audio_message.as_option() {
+        let is_view_once = outer_view_once || aud.view_once.unwrap_or(false);
+        let waveform = if is_view_once {
+            None
+        } else {
+            aud.waveform
+                .as_deref()
+                .filter(|w| !w.is_empty())
+                .map(|w| w.iter().take(64).copied().collect())
+        };
+        return Some(MediaMeta {
+            kind: MediaKind::Audio,
+            cache_key: media_cache_key(aud.file_sha256.as_deref(), message_id),
+            ext: audio_ext_from_mime(aud.mimetype.as_deref()),
+            width: None,
+            height: None,
+            duration_secs: aud.seconds.filter(|&s| s > 0),
+            file_length: aud.file_length.filter(|&n| n > 0),
+            is_gif: false,
+            is_ptt: aud.ptt.unwrap_or(false),
+            is_view_once,
+            caption: None,
+            jpeg_thumbnail: None,
+            waveform,
         });
     }
 
@@ -570,6 +632,35 @@ pub async fn fetch_media_to_cache(
             let _ = cached_media_uri(MediaKind::Video, &meta.cache_key);
             MediaOutcome::Cached
         }
+        MediaKind::Audio => {
+            let Some(aud) = base.audio_message.as_option().cloned() else {
+                return MediaOutcome::Unsupported;
+            };
+            if aud.file_length.is_some_and(|n| n as usize > MAX_AUDIO_BYTES) {
+                return MediaOutcome::Unsupported;
+            }
+            let Ok(bytes) = client.download(&aud, DownloadLimits::default()).await else {
+                return MediaOutcome::Failed;
+            };
+            if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
+                return MediaOutcome::Failed;
+            }
+            let key = meta.cache_key.clone();
+            let ext = meta.ext;
+            let saved = tokio::task::spawn_blocking(move || {
+                write_file_atomic(&audios_dir().join(format!("{key}.{ext}")), &bytes).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+            if !saved {
+                return MediaOutcome::Failed;
+            }
+            invalidate_media_uri(MediaKind::Audio, &meta.cache_key);
+            let _ = cached_media_uri(MediaKind::Audio, &meta.cache_key);
+            MediaOutcome::Cached
+        }
     }
 }
 
@@ -740,5 +831,29 @@ mod tests {
             extract_quoted_preview_uri("q-vo-1", "image", Some(&vo_raw), None),
             None
         );
+    }
+
+    #[test]
+    fn inspect_media_proto_extracts_audio_ptt_and_waveform() {
+        let mut aud = wa::message::AudioMessage::default();
+        aud.file_sha256 = Some(vec![0x12, 0x34, 0x56]);
+        aud.mimetype = Some("audio/ogg; codecs=opus".to_string());
+        aud.seconds = Some(19);
+        aud.file_length = Some(18_432);
+        aud.ptt = Some(true);
+        aud.waveform = Some(vec![10, 45, 90, 60, 20]);
+        let mut msg = wa::Message::default();
+        msg.audio_message = Some(aud).into();
+        let raw = msg.try_encode_to_vec().unwrap();
+
+        let meta = inspect_media_proto("a1", "audio", &raw).unwrap();
+        assert_eq!(meta.kind, MediaKind::Audio);
+        assert_eq!(meta.cache_key, "123456");
+        assert_eq!(meta.ext, "ogg");
+        assert_eq!(meta.duration_secs, Some(19));
+        assert_eq!(meta.file_length, Some(18_432));
+        assert!(meta.is_ptt);
+        assert!(!meta.is_view_once);
+        assert_eq!(meta.waveform.as_deref(), Some(&[10, 45, 90, 60, 20][..]));
     }
 }

@@ -504,7 +504,7 @@ fn build_lightbox_items(messages: &[MessageItem], chat_jid: &str) -> Vec<lightbo
         .filter(|m| !m.is_deleted)
         .filter_map(|m| {
             let att = m.media.as_ref()?;
-            if att.is_view_once {
+            if att.is_view_once || att.is_audio {
                 return None;
             }
             let uri = att.uri.as_ref()?.clone();

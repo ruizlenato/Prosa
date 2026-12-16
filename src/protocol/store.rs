@@ -490,7 +490,7 @@ impl Store {
                     ELSE 0
                 END AS quoted_is_from_me,
                 CASE
-                    WHEN m.media_type IN ('sticker', 'image', 'video')
+                    WHEN m.media_type IN ('sticker', 'image', 'video', 'audio')
                       OR COALESCE(NULLIF(m.quoted_media_type, ''), qm.media_type, '') IN ('image', 'video')
                     THEN m.raw_proto
                     ELSE NULL
@@ -563,7 +563,7 @@ impl Store {
                     ELSE 0
                 END AS quoted_is_from_me,
                 CASE
-                    WHEN m.media_type IN ('sticker', 'image', 'video')
+                    WHEN m.media_type IN ('sticker', 'image', 'video', 'audio')
                       OR COALESCE(NULLIF(m.quoted_media_type, ''), qm.media_type, '') IN ('image', 'video')
                     THEN m.raw_proto
                     ELSE NULL
@@ -648,7 +648,9 @@ impl Store {
                 } else {
                     (None, None, false)
                 };
-            let media = if !is_deleted && (media_type == "image" || media_type == "video") {
+            let media = if !is_deleted
+                && matches!(media_type.as_str(), "image" | "video" | "audio")
+            {
                 if let Some(raw) = sticker_proto.as_deref()
                     && let Some(meta) = super::media::inspect_media_proto(&msg_id, &media_type, raw)
                 {
@@ -669,6 +671,8 @@ impl Store {
                     };
                     Some(MediaAttachment {
                         is_video: meta.kind == super::media::MediaKind::Video,
+                        is_audio: meta.kind == super::media::MediaKind::Audio,
+                        is_ptt: meta.is_ptt,
                         uri,
                         thumb_uri,
                         width: meta.width,
@@ -678,6 +682,7 @@ impl Store {
                         is_gif: meta.is_gif,
                         is_view_once: meta.is_view_once,
                         downloading: false,
+                        waveform: meta.waveform,
                     })
                 } else {
                     None
