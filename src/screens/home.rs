@@ -6,7 +6,10 @@ use crate::screens::chat_detail;
 use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
 use crate::screens::lightbox;
-use crate::screens::{badge_fill, badge_text, contact_display_title, jid_phone, layer_fill, secondary_text};
+use crate::screens::{
+    badge_fill, badge_text, chat_canvas_background, contact_display_title, jid_phone, layer_fill,
+    secondary_text,
+};
 use windows_reactor::*;
 
 pub const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
@@ -382,7 +385,7 @@ impl Component for HomeScreen {
             )
         } else {
             Border::new()
-                .background(ThemeBrush::CardBackground)
+                .background(chat_canvas_background(scheme))
                 .content(
                     StackPanel::new()
                         .spacing(16.0)

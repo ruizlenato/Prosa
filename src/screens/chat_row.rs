@@ -1,7 +1,7 @@
 use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
 use crate::protocol::models::{ChatListItem, TypingKind, TypingParticipant};
 use crate::screens::chat_detail::media_label;
-use crate::screens::{contact_display_title, image, jid_phone, secondary_text, subtle_fill};
+use crate::screens::{badge_text, contact_display_title, image, jid_phone, snippet_text, subtle_fill};
 use windows_reactor::*;
 
 fn format_timestamp(ts_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
@@ -91,7 +91,7 @@ fn preview_block(text: &str, bold: bool, scheme: ColorScheme) -> TextBlock {
         .text(text)
         .font_size(13.0)
         .font_weight(weight)
-        .foreground(secondary_text(scheme))
+        .foreground(snippet_text(scheme))
         .text_wrapping(TextWrapping::NoWrap)
         .text_trimming(TextTrimming::CharacterEllipsis)
         .max_lines(1)
@@ -160,13 +160,6 @@ fn timestamp_unread(scheme: ColorScheme) -> Color {
     match scheme {
         ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
         ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
-    }
-}
-
-fn badge_text_color(scheme: ColorScheme) -> Color {
-    match scheme {
-        ColorScheme::Light => Color::rgb(0xFF, 0xFF, 0xFF),
-        ColorScheme::Dark => Color::rgb(0x00, 0x00, 0x00),
     }
 }
 
@@ -274,16 +267,16 @@ pub fn chat_row(
     let unread = item.unread_count;
 
     let unread_badge: View = if unread > 0 {
-        let badge_text = if unread > 999 {
+        let badge_label = if unread > 999 {
             "999+".to_string()
         } else {
             unread.to_string()
         };
         TextBlock::new()
-            .text(&badge_text)
+            .text(&badge_label)
             .font_size(10.78)
             .font_weight(FontWeight::SEMI_BOLD)
-            .foreground(badge_text_color(scheme))
+            .foreground(badge_text(scheme))
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .into()
@@ -309,7 +302,7 @@ pub fn chat_row(
         FontIcon::new()
             .glyph("\u{E74F}")
             .font_size(14.0)
-            .foreground(secondary_text(scheme))
+            .foreground(snippet_text(scheme))
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .into()
@@ -321,7 +314,7 @@ pub fn chat_row(
         FontIcon::new()
             .glyph("\u{E718}")
             .font_size(14.0)
-            .foreground(secondary_text(scheme))
+            .foreground(snippet_text(scheme))
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .into()
@@ -340,7 +333,7 @@ pub fn chat_row(
     let timestamp_style = if unread > 0 {
         (timestamp_unread(scheme), FontWeight::SEMI_BOLD)
     } else {
-        (secondary_text(scheme), FontWeight::NORMAL)
+        (snippet_text(scheme), FontWeight::NORMAL)
     };
 
     let title_row = Grid::new()

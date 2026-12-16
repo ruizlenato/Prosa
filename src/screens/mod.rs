@@ -18,6 +18,13 @@ pub(crate) fn secondary_text(scheme: ColorScheme) -> Color {
     }
 }
 
+pub(crate) fn snippet_text(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x99, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x99, 0xFF, 0xFF, 0xFF),
+    }
+}
+
 pub(crate) fn subtle_fill(scheme: ColorScheme) -> Color {
     match scheme {
         ColorScheme::Light => Color::argb(0x09, 0x00, 0x00, 0x00),
@@ -46,10 +53,17 @@ pub(crate) fn chat_list_background(scheme: ColorScheme) -> Color {
     }
 }
 
-pub(crate) fn chrome_background(scheme: ColorScheme) -> Color {
+pub(crate) fn chat_header_background(scheme: ColorScheme) -> Color {
     match scheme {
-        ColorScheme::Light => Color::rgb(0xF0, 0xF0, 0xF0),
-        ColorScheme::Dark => Color::rgb(0x27, 0x27, 0x27),
+        ColorScheme::Light => Color::rgb(0xFE, 0xFE, 0xFE),
+        ColorScheme::Dark => Color::rgb(0x2C, 0x2C, 0x2C),
+    }
+}
+
+pub(crate) fn chat_canvas_background(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0xEF, 0xEA, 0xE2),
+        ColorScheme::Dark => Color::rgb(0x20, 0x20, 0x20),
     }
 }
 
@@ -62,8 +76,8 @@ pub(crate) fn badge_fill(scheme: ColorScheme) -> Color {
 
 pub(crate) fn badge_text(scheme: ColorScheme) -> Color {
     match scheme {
-        ColorScheme::Light => Color::argb(0xE6, 0x20, 0x20, 0x20),
-        ColorScheme::Dark => Color::argb(0xE6, 0xDF, 0xDF, 0xDF),
+        ColorScheme::Light => Color::rgb(0xFF, 0xFF, 0xFF),
+        ColorScheme::Dark => Color::rgb(0x00, 0x00, 0x00),
     }
 }
 

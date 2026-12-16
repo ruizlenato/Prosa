@@ -5,8 +5,8 @@ use crate::protocol::models::{
 };
 use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
 use crate::screens::{
-    chat_list_background, chrome_background, contact_display_title, image, intl_phone, jid_phone,
-    layer_fill, secondary_text, sender_color,
+    chat_canvas_background, chat_header_background, chat_list_background, contact_display_title,
+    image, intl_phone, jid_phone, layer_fill, secondary_text, sender_color,
 };
 use std::process::Command;
 use std::sync::Arc;
@@ -1933,7 +1933,7 @@ pub fn chat_detail(
 
         let header = Border::new()
             .height(63.0)
-            .background(chrome_background(scheme))
+            .background(chat_header_background(scheme))
             .border_brush(layer_fill(scheme))
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .padding(Thickness::new(16.0, 0.0, 16.0, 0.0))
@@ -1967,7 +1967,7 @@ pub fn chat_detail(
 
         let input_bar: View = if admins_only {
             Border::new()
-                .background(chrome_background(scheme))
+                .background(chat_list_background(scheme))
                 .border_brush(layer_fill(scheme))
                 .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
                 .min_height(50.0)
@@ -2004,7 +2004,7 @@ pub fn chat_detail(
             let mic_btn = composer_icon_button("\u{E720}", 3, 0.0, scheme);
 
             Border::new()
-                .background(chrome_background(scheme))
+                .background(chat_list_background(scheme))
                 .border_brush(layer_fill(scheme))
                 .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
                 .min_height(50.0)
@@ -2025,7 +2025,7 @@ pub fn chat_detail(
 
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .background(ThemeBrush::CardBackground)
+            .background(chat_canvas_background(scheme))
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Stretch)
             .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -2033,7 +2033,7 @@ pub fn chat_detail(
             .into()
     } else {
         Border::new()
-            .background(ThemeBrush::CardBackground)
+            .background(chat_canvas_background(scheme))
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(
