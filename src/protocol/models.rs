@@ -176,6 +176,38 @@ pub struct MessageItem {
     pub media: Option<MediaAttachment>,
 }
 
+pub const REVOKE_WINDOW_MS: i64 = 2 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageDeleteTarget {
+    pub message_id: String,
+    pub sender_jid: String,
+    pub is_from_me: bool,
+    pub timestamp: i64,
+}
+
+impl MessageItem {
+    pub fn can_revoke_for_everyone(&self, now_ms: i64) -> bool {
+        self.is_from_me
+            && !self.is_deleted
+            && now_ms.saturating_sub(self.timestamp) <= REVOKE_WINDOW_MS
+    }
+}
+
+pub fn selection_can_revoke_for_everyone(
+    messages: &[MessageItem],
+    ids: &[String],
+    now_ms: i64,
+) -> bool {
+    !ids.is_empty()
+        && ids.iter().all(|id| {
+            messages
+                .iter()
+                .find(|message| &message.id == id)
+                .is_some_and(|message| message.can_revoke_for_everyone(now_ms))
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypingKind {
     Typing,
@@ -189,4 +221,64 @@ pub struct TypingParticipant {
     pub saved: bool,
     pub avatar_uri: Option<String>,
     pub kind: TypingKind,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: &str, is_from_me: bool, is_deleted: bool, timestamp: i64) -> MessageItem {
+        MessageItem {
+            id: id.to_string(),
+            is_from_me,
+            is_delivered: false,
+            is_read: false,
+            sender_jid: "5511999887766@s.whatsapp.net".to_string(),
+            sender_avatar_uri: None,
+            text_content: Some("hi".to_string()),
+            timestamp,
+            push_name: String::new(),
+            media_type: "text".to_string(),
+            sender_name: String::new(),
+            sender_saved: false,
+            edited_at: None,
+            is_deleted,
+            reactions: Vec::new(),
+            quoted: None,
+            sticker_uri: None,
+            sticker_audio_uri: None,
+            sticker_has_audio: false,
+            media: None,
+        }
+    }
+
+    #[test]
+    fn revoke_window_allows_only_own_recent_messages() {
+        let now = 10 * REVOKE_WINDOW_MS;
+        assert!(message("a", true, false, now).can_revoke_for_everyone(now));
+        assert!(message("a", true, false, now - REVOKE_WINDOW_MS).can_revoke_for_everyone(now));
+        assert!(!message("a", true, false, now - REVOKE_WINDOW_MS - 1).can_revoke_for_everyone(now));
+        assert!(!message("a", false, false, now).can_revoke_for_everyone(now));
+        assert!(!message("a", true, true, now).can_revoke_for_everyone(now));
+    }
+
+    #[test]
+    fn selection_requires_every_message_to_be_revocable() {
+        let now = 10 * REVOKE_WINDOW_MS;
+        let messages = vec![
+            message("own", true, false, now),
+            message("old", true, false, now - REVOKE_WINDOW_MS - 1),
+            message("peer", false, false, now),
+            message("revoked", true, true, now),
+        ];
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+
+        assert!(selection_can_revoke_for_everyone(&messages, &ids(&["own"]), now));
+        assert!(selection_can_revoke_for_everyone(&messages, &ids(&["own", "own"]), now));
+        assert!(!selection_can_revoke_for_everyone(&messages, &[], now));
+        assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["own", "old"]), now));
+        assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["own", "peer"]), now));
+        assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["own", "revoked"]), now));
+        assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["missing"]), now));
+    }
 }

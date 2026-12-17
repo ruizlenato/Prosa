@@ -23,8 +23,8 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::DecodeError;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
-    Client, Freshness, GroupError, IqError, Jid, SendError, SendOptions, SendRequest,
-    wacore::store::DevicePropsOverride,
+    Client, Freshness, GroupError, IqError, Jid, MessageId, MessageRef, SendError, SendOptions,
+    SendRequest, wacore::store::DevicePropsOverride,
 };
 
 use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
@@ -38,8 +38,8 @@ use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
 use super::media::{self, MAX_CONCURRENT_MEDIA, MediaOutcome, MediaQueue};
 use super::models::{
-    ChatListItem, MessageItem, NewChat, NewContact, NewMessage, QuotedMessage, TypingKind,
-    TypingParticipant,
+    ChatListItem, MessageDeleteTarget, MessageItem, NewChat, NewContact, NewMessage, QuotedMessage,
+    TypingKind, TypingParticipant,
 };
 use super::read_sync::ReadSync;
 use super::stickers::{self, MAX_CONCURRENT_STICKERS, StickerOutcome, StickerQueue};
@@ -347,6 +347,17 @@ pub enum Command {
         message_id: Option<String>,
         timestamp_ms: i64,
     },
+    DeleteMessages {
+        jid: String,
+        targets: Vec<MessageDeleteTarget>,
+        for_everyone: bool,
+    },
+    MessagesDeleted {
+        session: u64,
+        jid: String,
+        for_everyone: bool,
+        results: Vec<(MessageDeleteTarget, Result<(), String>)>,
+    },
     DownloadMedia { message_id: String },
     SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
@@ -542,6 +553,43 @@ struct Worker {
     open_chat: Option<OpenChatState>,
 }
 
+async fn delete_message_target(
+    client: &Client,
+    chat: &Jid,
+    target: &MessageDeleteTarget,
+    for_everyone: bool,
+) -> Result<(), String> {
+    let id = MessageId::new(target.message_id.as_str()).map_err(|err| err.to_string())?;
+    if for_everyone {
+        if !target.is_from_me {
+            return Err("only your own messages can be deleted for everyone".to_string());
+        }
+        let reference = MessageRef::new(chat, id, None, true).map_err(|err| err.to_string())?;
+        client
+            .revoke_message(&reference)
+            .await
+            .map_err(|err| err.to_string())?;
+        return Ok(());
+    }
+    let sender = if !target.is_from_me && chat.is_group() {
+        Some(
+            target
+                .sender_jid
+                .parse::<Jid>()
+                .map_err(|_| "invalid sender".to_string())?,
+        )
+    } else {
+        None
+    };
+    let reference = MessageRef::new(chat, id, sender.as_ref(), target.is_from_me)
+        .map_err(|err| err.to_string())?;
+    client
+        .chat_actions()
+        .delete_message_for_me(&reference, true, Some(target.timestamp / 1000))
+        .await
+        .map_err(|err| err.to_string())
+}
+
 impl Worker {
     fn new(
         cmd_tx: tokio_mpsc::UnboundedSender<Command>,
@@ -654,6 +702,21 @@ impl Worker {
                                 message_id,
                                 timestamp_ms,
                             );
+                        }
+                        Command::DeleteMessages {
+                            jid,
+                            targets,
+                            for_everyone,
+                        } => {
+                            self.handle_delete_messages(jid, targets, for_everyone);
+                        }
+                        Command::MessagesDeleted {
+                            session,
+                            jid,
+                            for_everyone,
+                            results,
+                        } => {
+                            self.handle_messages_deleted(session, jid, for_everyone, results);
                         }
                         Command::DownloadMedia { message_id } => {
                             self.media.enqueue_priority(&message_id);
@@ -2637,6 +2700,110 @@ impl Worker {
         {
             open.loaded_limit = open.loaded_limit.saturating_add(1);
             self.emit_open_chat_refresh();
+        }
+    }
+
+    fn handle_delete_messages(
+        &self,
+        jid: String,
+        targets: Vec<MessageDeleteTarget>,
+        for_everyone: bool,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let client = self.connected.then(|| self.client.clone()).flatten();
+        let Some(client) = client else {
+            self.emit(BackendEvent::Error(
+                "Connect to WhatsApp to delete messages".to_string(),
+            ));
+            return;
+        };
+        let Ok(chat) = jid.parse::<Jid>() else {
+            self.emit(BackendEvent::Error(
+                "Could not delete the message: invalid chat".to_string(),
+            ));
+            return;
+        };
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let mut results = Vec::with_capacity(targets.len());
+            for target in targets {
+                let outcome = delete_message_target(&client, &chat, &target, for_everyone).await;
+                results.push((target, outcome));
+            }
+            let _ = cmd_tx.send(Command::MessagesDeleted {
+                session,
+                jid,
+                for_everyone,
+                results,
+            });
+        });
+    }
+
+    fn handle_messages_deleted(
+        &mut self,
+        session: u64,
+        jid: String,
+        for_everyone: bool,
+        results: Vec<(MessageDeleteTarget, Result<(), String>)>,
+    ) {
+        if session != self.session_gen {
+            return;
+        }
+        let canonical = self.lid_dir.canonical_str(&jid);
+        let mut changed = false;
+        let mut failures: Vec<String> = Vec::new();
+        if let Some(ref store) = self.store {
+            for (target, outcome) in &results {
+                if let Err(err) = outcome {
+                    tracing::warn!(
+                        message_id = %target.message_id,
+                        for_everyone,
+                        error = %err,
+                        "Failed to delete message"
+                    );
+                    failures.push(err.clone());
+                    continue;
+                }
+                let apply = |chat_jid: &str| {
+                    if for_everyone {
+                        store.apply_message_revoke(chat_jid, &target.message_id)
+                    } else {
+                        store.delete_message(chat_jid, &target.message_id)
+                    }
+                };
+                let applied = match apply(&canonical) {
+                    Ok(false) if canonical != jid => apply(&jid),
+                    other => other,
+                };
+                match applied {
+                    Ok(true) => changed = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            message_id = %target.message_id,
+                            for_everyone,
+                            error = %err,
+                            "Failed to apply message deletion locally"
+                        );
+                        failures.push(err.to_string());
+                    }
+                }
+            }
+        }
+        if changed {
+            self.chats_dirty = true;
+            self.open_chat_dirty = true;
+            self.flush_dirty_ui();
+        }
+        if !failures.is_empty() {
+            self.emit(BackendEvent::Error(if failures.len() == 1 {
+                format!("Could not delete the message: {}", failures[0])
+            } else {
+                format!("Could not delete {} messages", failures.len())
+            }));
         }
     }
 

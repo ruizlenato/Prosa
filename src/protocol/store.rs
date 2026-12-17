@@ -1420,6 +1420,22 @@ impl Store {
         Ok(updated)
     }
 
+    pub fn delete_message(&self, chat_jid: &str, target_id: &str) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM messages WHERE id = ?1 AND chat_jid = ?2",
+            params![target_id, chat_jid],
+        )? > 0;
+        if deleted {
+            self.conn
+                .execute("DELETE FROM reactions WHERE message_id = ?1", params![target_id])?;
+            self.conn.execute(
+                "DELETE FROM message_receipts WHERE message_id = ?1",
+                params![target_id],
+            )?;
+        }
+        Ok(deleted)
+    }
+
     pub fn apply_reaction(
         &self,
         message_id: &str,
@@ -2628,5 +2644,71 @@ mod tests {
         assert!(store.get_chat_list()[0].admins_only);
         store.set_chat_admins_only(group, false).unwrap();
         assert!(!store.get_chat_list()[0].admins_only);
+    }
+
+    #[test]
+    fn delete_message_removes_row_reactions_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x98u8; 32]).unwrap();
+        let group = "120363000000000021@g.us";
+        let peer = "5511999887766@s.whatsapp.net";
+
+        for (id, text, timestamp) in [("older", "older text", 1000), ("newer", "newer text", 2000)]
+        {
+            store
+                .save_message(
+                    &NewMessage {
+                        id: id.to_string(),
+                        chat_jid: group.to_string(),
+                        sender_jid: "me".to_string(),
+                        is_from_me: true,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some(text.to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp,
+                        push_name: String::new(),
+                        edited_at: None,
+                        raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        store.apply_reaction("newer", peer, "👍", 2000).unwrap();
+        store
+            .record_group_receipt(group, "newer", peer, true, false)
+            .unwrap();
+
+        assert!(store.delete_message(group, "newer").unwrap());
+        assert!(!store.delete_message(group, "newer").unwrap());
+        assert!(!store.delete_message(group, "missing").unwrap());
+
+        let messages = store.get_recent_messages(group, 10);
+        assert_eq!(
+            messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["older"]
+        );
+        let count = |table: &str| -> i64 {
+            store
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE message_id = ?1"),
+                    params!["newer"],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count("reactions"), 0);
+        assert_eq!(count("message_receipts"), 0);
+
+        let chats = store.get_chat_list();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].last_message.as_deref(), Some("older text"));
     }
 }
