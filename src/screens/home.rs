@@ -1,5 +1,5 @@
 use crate::components::assets::default_avatar_uri;
-use crate::protocol::models::{ChatListItem, MessageItem, TypingParticipant};
+use crate::protocol::models::{ChatListItem, MessageItem, QuotedMessage, TypingParticipant};
 use std::collections::HashMap;
 use std::sync::Arc;
 use crate::screens::chat_detail;
@@ -36,7 +36,7 @@ pub struct HomeProps {
     pub on_load_older: Callback<String>,
     pub on_jump_to_message: Callback<(String, String)>,
     pub on_download_media: Callback<String>,
-    pub on_send_text: Callback<(String, String)>,
+    pub on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
     pub on_left_panel_ratio_changed: Callback<f64>,
 }
 
@@ -74,6 +74,8 @@ pub enum HomeMessage {
     SplitterExited,
     DragEnd,
     DragMove { x: f64, pressed: bool },
+    StartReply(QuotedMessage),
+    CancelReply,
 }
 
 pub struct HomeScreen {
@@ -81,6 +83,8 @@ pub struct HomeScreen {
     selected_nav: String,
     search_text: String,
     selected_chat: Option<String>,
+    reply_by_chat: HashMap<String, QuotedMessage>,
+    reply_focus_gen: u64,
     lightbox_message_id: Option<String>,
     left_panel_ratio: f64,
     panel_width: f64,
@@ -105,6 +109,8 @@ impl Component for HomeScreen {
             selected_nav: "chats".to_string(),
             search_text: String::new(),
             selected_chat: None,
+            reply_by_chat: HashMap::new(),
+            reply_focus_gen: 0,
             lightbox_message_id: None,
             left_panel_ratio: input.left_panel_ratio,
             panel_width: 852.0,
@@ -197,6 +203,17 @@ impl Component for HomeScreen {
                     }
                 }
             }
+            HomeMessage::StartReply(quoted) => {
+                if let Some(ref jid) = self.selected_chat {
+                    self.reply_by_chat.insert(jid.clone(), quoted);
+                    self.reply_focus_gen = self.reply_focus_gen.wrapping_add(1);
+                }
+            }
+            HomeMessage::CancelReply => {
+                if let Some(ref jid) = self.selected_chat {
+                    self.reply_by_chat.remove(jid);
+                }
+            }
         }
     }
 
@@ -229,6 +246,12 @@ impl Component for HomeScreen {
         let set_search_text = context.callback(HomeMessage::SearchChanged);
         let set_selected_chat = context.callback(HomeMessage::SelectChat);
         let left_width = compute_left_panel_width(self.panel_width, self.left_panel_ratio);
+        let active_reply = self
+            .selected_chat
+            .as_ref()
+            .and_then(|jid| self.reply_by_chat.get(jid));
+        let on_reply = context.callback(HomeMessage::StartReply);
+        let on_cancel_reply = context.callback(|_| HomeMessage::CancelReply);
 
         let content: View = if self.selected_nav == "channels" {
             let active: &[ChatListItem] = &input.channel_list;
@@ -288,6 +311,10 @@ impl Component for HomeScreen {
                 &input.on_download_media,
                 &on_open_media,
                 &input.on_send_text,
+                active_reply,
+                self.reply_focus_gen,
+                &on_reply,
+                &on_cancel_reply,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 true,
@@ -372,6 +399,10 @@ impl Component for HomeScreen {
                 &input.on_download_media,
                 &on_open_media,
                 &input.on_send_text,
+                active_reply,
+                self.reply_focus_gen,
+                &on_reply,
+                &on_cancel_reply,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 selected_chat_admins_only,

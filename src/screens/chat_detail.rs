@@ -406,6 +406,32 @@ struct RowActions {
     on_audio_toggle: Callback<String>,
     on_audio_cycle_speed: Callback<String>,
     on_audio_seek: Callback<(String, f64)>,
+    on_reply: Callback<QuotedMessage>,
+}
+
+fn quoted_from_message(msg: &MessageItem) -> QuotedMessage {
+    let thumb_uri = if !msg.is_deleted && matches!(msg.media_type.as_str(), "image" | "video") {
+        msg.media
+            .as_ref()
+            .filter(|att| !att.is_view_once)
+            .and_then(|att| att.thumb_uri.clone().or_else(|| att.uri.clone()))
+    } else {
+        None
+    };
+    QuotedMessage {
+        message_id: msg.id.clone(),
+        sender_jid: if msg.is_from_me {
+            "me".to_string()
+        } else {
+            msg.sender_jid.clone()
+        },
+        sender_name: msg.sender_name.clone(),
+        sender_saved: msg.sender_saved,
+        is_from_me: msg.is_from_me,
+        text_content: msg.text_content.clone(),
+        media_type: msg.media_type.clone(),
+        thumb_uri,
+    }
 }
 
 fn build_quoted_card(
@@ -1660,10 +1686,12 @@ struct MessageListProps {
     has_older: bool,
     jump_request: Option<(u64, String)>,
     typing: Vec<TypingParticipant>,
+    can_reply: bool,
     on_load_older: Callback<String>,
     on_jump_to_message: Callback<(String, String)>,
     on_download_media: Callback<String>,
     on_open_media: Callback<String>,
+    on_reply: Callback<QuotedMessage>,
     scheme: ColorScheme,
 }
 
@@ -1675,6 +1703,7 @@ impl PartialEq for MessageListProps {
             && self.has_older == other.has_older
             && self.jump_request == other.jump_request
             && self.typing == other.typing
+            && self.can_reply == other.can_reply
             && self.scheme == other.scheme
     }
 }
@@ -1689,6 +1718,7 @@ enum MessageListMessage {
     JumpToQuote(String, String),
     DownloadMedia(String),
     OpenMedia(String),
+    Reply(QuotedMessage),
     AudioToggle(String),
     AudioCycleSpeed(String),
     AudioSeek(String, f64),
@@ -1759,6 +1789,7 @@ struct MessageRowProps {
     top_margin: f64,
     bubble_max_width: f64,
     is_highlighted: bool,
+    can_reply: bool,
     audio_playback: Option<AudioPlaybackView>,
     scheme: ColorScheme,
     actions: RowActions,
@@ -1773,6 +1804,7 @@ impl PartialEq for MessageRowProps {
             && self.top_margin.to_bits() == other.top_margin.to_bits()
             && self.bubble_max_width.to_bits() == other.bubble_max_width.to_bits()
             && self.is_highlighted == other.is_highlighted
+            && self.can_reply == other.can_reply
             && self.audio_playback == other.audio_playback
             && self.scheme == other.scheme
     }
@@ -2055,6 +2087,18 @@ impl Component for MessageRow {
                         .keyed_children(bubble_children),
                 )
                 .into()
+        };
+
+        let bubble: View = if !msg.is_deleted && input.can_reply {
+            let on_reply = actions.on_reply.clone();
+            let reply_target = quoted_from_message(msg);
+            bubble.menu(Menu::new([MenuItem::item("reply", "Reply")], move |key: Key| {
+                if key == Key::from("reply") {
+                    on_reply.call(reply_target.clone());
+                }
+            }))
+        } else {
+            bubble
         };
 
         let alignment = if msg.is_from_me {
@@ -2564,6 +2608,9 @@ impl Component for MessageList {
             MessageListMessage::OpenMedia(message_id) => {
                 context.input().on_open_media.call(message_id);
             }
+            MessageListMessage::Reply(quoted) => {
+                context.input().on_reply.call(quoted);
+            }
             MessageListMessage::AudioToggle(message_id) => {
                 if self.audio_playing_id.as_deref() == Some(message_id.as_str()) {
                     if self.audio_is_playing {
@@ -2763,6 +2810,7 @@ impl Component for MessageList {
                 on_audio_cycle_speed: context.callback(MessageListMessage::AudioCycleSpeed),
                 on_audio_seek: context
                     .callback(|(id, ratio)| MessageListMessage::AudioSeek(id, ratio)),
+                on_reply: context.callback(MessageListMessage::Reply),
             };
 
             for (message_index, msg) in messages.iter().enumerate() {
@@ -2839,6 +2887,7 @@ impl Component for MessageList {
                         top_margin,
                         bubble_max_width,
                         is_highlighted: self.highlighted_id.as_deref() == Some(msg.id.as_str()),
+                        can_reply: input.can_reply,
                         audio_playback,
                         scheme,
                         actions: actions.clone(),
@@ -2903,13 +2952,19 @@ fn composer_icon_button(glyph: &str, col: i32, right_margin: f64, scheme: ColorS
 #[derive(Clone)]
 struct MessageComposerProps {
     chat_jid: String,
-    on_send_text: Callback<(String, String)>,
+    reply_to: Option<QuotedMessage>,
+    reply_focus_gen: u64,
+    on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
+    on_cancel_reply: Callback<()>,
     scheme: ColorScheme,
 }
 
 impl PartialEq for MessageComposerProps {
     fn eq(&self, other: &Self) -> bool {
-        self.chat_jid == other.chat_jid && self.scheme == other.scheme
+        self.chat_jid == other.chat_jid
+            && self.reply_to == other.reply_to
+            && self.reply_focus_gen == other.reply_focus_gen
+            && self.scheme == other.scheme
     }
 }
 
@@ -2917,12 +2972,17 @@ impl PartialEq for MessageComposerProps {
 enum ComposerMessage {
     TextChanged(String),
     Submit,
+    CancelReply,
+    FocusInput,
 }
 
 struct MessageComposer {
     chat_jid: String,
     draft: String,
     drafts: std::collections::HashMap<String, String>,
+    input_ref: ElementRef<TextBox>,
+    last_focus_gen: u64,
+    _focus_timer: Option<ComponentTimer>,
 }
 
 impl Component for MessageComposer {
@@ -2934,10 +2994,13 @@ impl Component for MessageComposer {
             chat_jid: input.chat_jid.clone(),
             draft: String::new(),
             drafts: std::collections::HashMap::new(),
+            input_ref: ElementRef::new(),
+            last_focus_gen: input.reply_focus_gen,
+            _focus_timer: None,
         }
     }
 
-    fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
+    fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
         if self.chat_jid != input.chat_jid {
             if self.draft.trim().is_empty() {
                 self.drafts.remove(&self.chat_jid);
@@ -2947,6 +3010,12 @@ impl Component for MessageComposer {
             self.chat_jid = input.chat_jid.clone();
             self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
         }
+        if input.reply_focus_gen != self.last_focus_gen {
+            self.last_focus_gen = input.reply_focus_gen;
+            let _ = self.input_ref.request_focus();
+            self._focus_timer =
+                Some(context.set_timeout(Duration::from_millis(60), ComposerMessage::FocusInput));
+        }
     }
 
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
@@ -2954,13 +3023,24 @@ impl Component for MessageComposer {
             ComposerMessage::TextChanged(text) => self.draft = text,
             ComposerMessage::Submit => {
                 if let Some(trimmed) = crate::protocol::worker::normalize_outgoing_text(&self.draft) {
-                    context
-                        .input()
+                    let input = context.input();
+                    let reply_to = input.reply_to.clone();
+                    input
                         .on_send_text
-                        .call((self.chat_jid.clone(), trimmed));
+                        .call((self.chat_jid.clone(), trimmed, reply_to.clone()));
+                    if reply_to.is_some() {
+                        input.on_cancel_reply.call(());
+                    }
                     self.draft.clear();
                     self.drafts.remove(&self.chat_jid);
                 }
+            }
+            ComposerMessage::CancelReply => {
+                context.input().on_cancel_reply.call(());
+            }
+            ComposerMessage::FocusInput => {
+                let _ = self.input_ref.request_focus();
+                self._focus_timer = None;
             }
         }
     }
@@ -2969,6 +3049,7 @@ impl Component for MessageComposer {
         let scheme = input.scheme;
         let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
         let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
+        let has_reply = input.reply_to.is_some();
 
         let key_sender = context.sender();
         let message_input = Border::new()
@@ -2980,12 +3061,16 @@ impl Component for MessageComposer {
                 if info.key == VirtualKey::ENTER && !info.modifiers.contains(InputModifiers::SHIFT) {
                     let _ = key_sender.send(ComposerMessage::Submit);
                     true
+                } else if info.key == VirtualKey::ESCAPE && has_reply {
+                    let _ = key_sender.send(ComposerMessage::CancelReply);
+                    true
                 } else {
                     false
                 }
             }))
             .content(
                 TextBox::new()
+                    .element_ref(&self.input_ref)
                     .text(&self.draft)
                     .background(Color::transparent())
                     .border_brush(Color::transparent())
@@ -3029,6 +3114,123 @@ impl Component for MessageComposer {
                 .into()
         };
 
+        let input_row: View = Grid::new()
+            .columns([
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Auto,
+            ])
+            .children((emoji_btn, attach_btn, message_input, trailing_btn))
+            .into();
+
+        let body: View = if let Some(ref reply) = input.reply_to {
+            let accent = if reply.is_from_me {
+                quote_own_accent_color(scheme)
+            } else {
+                sender_color(&reply.sender_jid, scheme)
+            };
+            let bar = Border::new()
+                .width(4.0)
+                .corner_radius(CornerRadius::new(8.0, 0.0, 0.0, 8.0))
+                .background(accent)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .grid_column(0);
+
+            let mut text_children: Vec<KeyedView> = Vec::new();
+            if let Some(sender_label) = quote_sender_label(reply) {
+                text_children.push(KeyedView::new(
+                    "reply-sender",
+                    TextBlock::new()
+                        .text(&sender_label)
+                        .font_size(12.5)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .foreground(accent)
+                        .max_lines(1)
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                ));
+            }
+            text_children.push(KeyedView::new(
+                "reply-preview",
+                TextBlock::new()
+                    .text(&quote_preview_text(reply))
+                    .font_size(12.5)
+                    .foreground(quote_text_color(scheme))
+                    .max_lines(1)
+                    .text_wrapping(TextWrapping::NoWrap)
+                    .text_trimming(TextTrimming::CharacterEllipsis),
+            ));
+            let text_col = StackPanel::new()
+                .spacing(2.0)
+                .margin(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(1)
+                .keyed_children(text_children);
+
+            let cancel_sender = context.sender();
+            let close_btn = |col: i32| {
+                Border::new()
+                    .width(32.0)
+                    .height(32.0)
+                    .corner_radius(4.0)
+                    .background(Color::transparent())
+                    .margin(Thickness::new(0.0, 4.0, 4.0, 4.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(col)
+                    .on_pointer_released(move |_| {
+                        let _ = cancel_sender.send(ComposerMessage::CancelReply);
+                    })
+                    .content(
+                        FontIcon::new()
+                            .glyph("\u{E711}")
+                            .font_size(12.0)
+                            .foreground(secondary_text(scheme))
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+            };
+
+            let reply_banner = Border::new()
+                .background(quote_background_color(scheme))
+                .corner_radius(8.0)
+                .margin(Thickness::new(4.0, 2.0, 4.0, 2.0))
+                .content(if let Some(ref thumb_uri) = reply.thumb_uri {
+                    let thumb = Border::new()
+                        .width(44.0)
+                        .height(44.0)
+                        .corner_radius(4.0)
+                        .margin(Thickness::new(4.0, 4.0, 4.0, 4.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(2)
+                        .content(
+                            image(thumb_uri)
+                                .stretch(Stretch::UniformToFill)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .horizontal_alignment(HorizontalAlignment::Center),
+                        );
+                    Grid::new()
+                        .columns([
+                            GridLength::Pixel(4.0),
+                            GridLength::STAR,
+                            GridLength::Auto,
+                            GridLength::Auto,
+                        ])
+                        .children((bar, text_col, thumb, close_btn(3)))
+                } else {
+                    Grid::new()
+                        .columns([GridLength::Pixel(4.0), GridLength::STAR, GridLength::Auto])
+                        .children((bar, text_col, close_btn(2)))
+                });
+
+            StackPanel::new()
+                .spacing(4.0)
+                .children((reply_banner, input_row))
+                .into()
+        } else {
+            input_row
+        };
+
         Border::new()
             .background(chat_list_background(scheme))
             .border_brush(layer_fill(scheme))
@@ -3036,16 +3238,7 @@ impl Component for MessageComposer {
             .min_height(50.0)
             .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
             .grid_row(2)
-            .content(
-                Grid::new()
-                    .columns([
-                        GridLength::Auto,
-                        GridLength::Auto,
-                        GridLength::STAR,
-                        GridLength::Auto,
-                    ])
-                    .children((emoji_btn, attach_btn, message_input, trailing_btn)),
-            )
+            .content(body)
             .into()
     }
 }
@@ -3062,7 +3255,11 @@ pub fn chat_detail(
     on_jump_to_message: &Callback<(String, String)>,
     on_download_media: &Callback<String>,
     on_open_media: &Callback<String>,
-    on_send_text: &Callback<(String, String)>,
+    on_send_text: &Callback<(String, String, Option<QuotedMessage>)>,
+    reply_to: Option<&QuotedMessage>,
+    reply_focus_gen: u64,
+    on_reply: &Callback<QuotedMessage>,
+    on_cancel_reply: &Callback<()>,
     chat_jid: &str,
     contact_saved: bool,
     admins_only: bool,
@@ -3131,10 +3328,12 @@ pub fn chat_detail(
             has_older,
             jump_request: jump_request.cloned(),
             typing: typing.to_vec(),
+            can_reply: !admins_only,
             on_load_older: on_load_older.clone(),
             on_jump_to_message: on_jump_to_message.clone(),
             on_download_media: on_download_media.clone(),
             on_open_media: on_open_media.clone(),
+            on_reply: on_reply.clone(),
             scheme,
         });
 
@@ -3159,7 +3358,10 @@ pub fn chat_detail(
         } else {
             View::component::<MessageComposer>(MessageComposerProps {
                 chat_jid: chat_jid.to_string(),
+                reply_to: reply_to.cloned(),
+                reply_focus_gen,
                 on_send_text: on_send_text.clone(),
+                on_cancel_reply: on_cancel_reply.clone(),
                 scheme,
             })
         };
@@ -3563,5 +3765,42 @@ mod tests {
 
         gate.pending_open = true;
         assert!(should_notify_scroll_view(&mut gate, mid));
+    }
+
+    #[test]
+    fn quoted_from_message_captures_metadata_and_media_thumbnail() {
+        let mut msg = make_test_msg("5511999887766@s.whatsapp.net", "Ana", true);
+        msg.media_type = "image".to_string();
+        msg.text_content = Some("foto".to_string());
+        msg.media = Some(MediaAttachment {
+            is_video: false,
+            is_audio: false,
+            is_ptt: false,
+            uri: Some("file:///img.jpg".to_string()),
+            thumb_uri: Some("file:///thumb.jpg".to_string()),
+            width: Some(100),
+            height: Some(100),
+            duration_secs: None,
+            file_length: None,
+            is_gif: false,
+            is_view_once: false,
+            downloading: false,
+            waveform: None,
+        });
+
+        let quoted = quoted_from_message(&msg);
+        assert_eq!(quoted.message_id, "m1");
+        assert_eq!(quoted.sender_jid, "5511999887766@s.whatsapp.net");
+        assert_eq!(quoted.sender_name, "Ana");
+        assert!(quoted.sender_saved);
+        assert!(!quoted.is_from_me);
+        assert_eq!(quoted.text_content.as_deref(), Some("foto"));
+        assert_eq!(quoted.thumb_uri.as_deref(), Some("file:///thumb.jpg"));
+
+        msg.is_from_me = true;
+        msg.media.as_mut().unwrap().is_view_once = true;
+        let self_quoted = quoted_from_message(&msg);
+        assert_eq!(self_quoted.sender_jid, "me");
+        assert_eq!(self_quoted.thumb_uri, None);
     }
 }

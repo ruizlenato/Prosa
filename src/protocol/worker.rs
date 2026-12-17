@@ -38,7 +38,8 @@ use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
 use super::media::{self, MAX_CONCURRENT_MEDIA, MediaOutcome, MediaQueue};
 use super::models::{
-    ChatListItem, MessageItem, NewChat, NewContact, NewMessage, TypingKind, TypingParticipant,
+    ChatListItem, MessageItem, NewChat, NewContact, NewMessage, QuotedMessage, TypingKind,
+    TypingParticipant,
 };
 use super::read_sync::ReadSync;
 use super::stickers::{self, MAX_CONCURRENT_STICKERS, StickerOutcome, StickerQueue};
@@ -58,6 +59,25 @@ pub(crate) fn normalize_outgoing_text(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn build_outgoing_text_message(
+    text: &str,
+    reply_to: Option<&QuotedMessage>,
+    quoted_raw: Option<&[u8]>,
+    participant_jid: Option<&str>,
+) -> wa::Message {
+    let Some(quoted) = reply_to else {
+        return wa::Message::text(text);
+    };
+    let quoted_msg = quoted_raw
+        .and_then(|bytes| whatsapp_rust::waproto::codec::message_decode(bytes).ok())
+        .unwrap_or_else(|| wa::Message::text(quoted.text_content.as_deref().unwrap_or_default()));
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = Some(quoted.message_id.clone());
+    context.participant = participant_jid.map(str::to_string);
+    context.quoted_message = whatsapp_rust::protobuf::MessageField::some(quoted_msg);
+    wa::Message::text_with_context(text, context)
 }
 
 fn classify_send_internal_error(
@@ -314,11 +334,16 @@ pub enum Command {
         target_id: String,
         generation: u64,
     },
-    SendText { jid: String, text: String },
+    SendText {
+        jid: String,
+        text: String,
+        reply_to: Option<QuotedMessage>,
+    },
     TextSent {
         session: u64,
         jid: String,
         text: String,
+        reply_to: Option<QuotedMessage>,
         message_id: Option<String>,
         timestamp_ms: i64,
     },
@@ -610,17 +635,25 @@ impl Worker {
                         } => {
                             self.handle_jump_to_message(jid, target_id, generation);
                         }
-                        Command::SendText { jid, text } => {
-                            self.handle_send_text(jid, text);
+                        Command::SendText { jid, text, reply_to } => {
+                            self.handle_send_text(jid, text, reply_to);
                         }
                         Command::TextSent {
                             session,
                             jid,
                             text,
+                            reply_to,
                             message_id,
                             timestamp_ms,
                         } => {
-                            self.handle_text_sent(session, jid, text, message_id, timestamp_ms);
+                            self.handle_text_sent(
+                                session,
+                                jid,
+                                text,
+                                reply_to,
+                                message_id,
+                                timestamp_ms,
+                            );
                         }
                         Command::DownloadMedia { message_id } => {
                             self.media.enqueue_priority(&message_id);
@@ -2449,7 +2482,7 @@ impl Worker {
         self.enqueue_sticker_ids(sticker_ids);
     }
 
-    fn handle_send_text(&self, jid: String, text: String) {
+    fn handle_send_text(&self, jid: String, text: String, reply_to: Option<QuotedMessage>) {
         if !self.connected {
             return;
         }
@@ -2462,21 +2495,40 @@ impl Worker {
         let Ok(parsed_jid) = jid.parse::<Jid>() else {
             return;
         };
+        let is_group = parsed_jid.is_group();
+        let quoted_raw = reply_to
+            .as_ref()
+            .and_then(|q| self.store.as_ref().and_then(|s| s.get_message_raw_proto(&q.message_id)));
+        let participant_jid = reply_to.as_ref().and_then(|q| {
+            if q.is_from_me {
+                if is_group {
+                    self.own_lid_str().or_else(|| self.own_jid_str())
+                } else {
+                    self.own_jid_str()
+                }
+            } else {
+                (!q.sender_jid.is_empty() && q.sender_jid != "me").then(|| q.sender_jid.clone())
+            }
+        });
+        let outgoing = build_outgoing_text_message(
+            &trimmed,
+            reply_to.as_ref(),
+            quoted_raw.as_deref(),
+            participant_jid.as_deref(),
+        );
         let session = self.session_gen;
         let cmd_tx = self.cmd_tx.clone();
-        let is_group = parsed_jid.is_group();
         tokio::spawn(async move {
             let started = Instant::now();
             let mut retried = false;
-            let result = match client.send_text(parsed_jid.clone(), trimmed.clone()).await {
+            let result = match client.send(SendRequest::new(&parsed_jid, outgoing.clone())).await {
                 Ok(res) => Ok(res),
                 Err(err) if should_retry_send_with_refresh(&err, is_group) => {
                     retried = true;
                     let options = SendOptions::default()
                         .with_group_metadata_freshness(Freshness::Refresh)
                         .with_device_freshness(Freshness::Refresh);
-                    let request = SendRequest::new(&parsed_jid, wa::Message::text(trimmed.clone()))
-                        .with_options(options);
+                    let request = SendRequest::new(&parsed_jid, outgoing).with_options(options);
                     client.send(request).await
                 }
                 Err(err) => Err(err),
@@ -2506,6 +2558,7 @@ impl Worker {
                 session,
                 jid,
                 text: trimmed,
+                reply_to,
                 message_id,
                 timestamp_ms,
             });
@@ -2517,6 +2570,7 @@ impl Worker {
         session: u64,
         jid: String,
         text: String,
+        reply_to: Option<QuotedMessage>,
         message_id: Option<String>,
         timestamp_ms: i64,
     ) {
@@ -2528,6 +2582,25 @@ impl Worker {
         };
         let canonical = self.lid_dir.canonical_str(&jid);
         let sender_jid = self.own_jid_str().unwrap_or_else(|| "me".to_string());
+        let (quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type) = match reply_to {
+            Some(q) => {
+                let q_sender = if q.is_from_me {
+                    Some("me".to_string())
+                } else if !q.sender_jid.is_empty() {
+                    Some(self.lid_dir.canonical_str(&q.sender_jid))
+                } else {
+                    None
+                };
+                (
+                    Some(q.message_id),
+                    q_sender,
+                    q.text_content
+                        .map(|t| crate::safety::sanitize_message_text(&t)),
+                    Some(q.media_type),
+                )
+            }
+            None => (None, None, None, None),
+        };
         let new_msg = NewMessage {
             id: msg_id.clone(),
             chat_jid: canonical.clone(),
@@ -2542,10 +2615,10 @@ impl Worker {
             push_name: String::new(),
             edited_at: None,
             raw_proto: None,
-            quoted_message_id: None,
-            quoted_sender_jid: None,
-            quoted_text: None,
-            quoted_media_type: None,
+            quoted_message_id,
+            quoted_sender_jid,
+            quoted_text,
+            quoted_media_type,
         };
         let early_receipt = self.early_events.take_receipt(&canonical, &msg_id);
         let Some(ref store) = self.store else {
@@ -3051,5 +3124,45 @@ mod tests {
             "inner",
         ))));
         assert_eq!(classify_send_error(&nested_io), ("internal_io_error", None));
+    }
+
+    #[test]
+    fn build_outgoing_text_message_populates_quote_context_when_replying() {
+        let plain = build_outgoing_text_message("hello", None, None, None);
+        assert_eq!(plain.conversation.as_deref(), Some("hello"));
+        assert!(plain.extended_text_message.as_option().is_none());
+
+        let reply_target = QuotedMessage {
+            message_id: "MSG-123".to_string(),
+            sender_jid: "5511999887766@s.whatsapp.net".to_string(),
+            sender_name: "Ana".to_string(),
+            sender_saved: true,
+            is_from_me: false,
+            text_content: Some("original text".to_string()),
+            media_type: "text".to_string(),
+            thumb_uri: None,
+        };
+        let replied = build_outgoing_text_message(
+            "my reply",
+            Some(&reply_target),
+            None,
+            Some("5511999887766@s.whatsapp.net"),
+        );
+        let ext = replied
+            .extended_text_message
+            .as_option()
+            .expect("reply uses extended_text_message");
+        assert_eq!(ext.text.as_deref(), Some("my reply"));
+        let ctx = ext.context_info.as_option().expect("reply sets context_info");
+        assert_eq!(ctx.stanza_id.as_deref(), Some("MSG-123"));
+        assert_eq!(
+            ctx.participant.as_deref(),
+            Some("5511999887766@s.whatsapp.net")
+        );
+        let quoted_proto = ctx
+            .quoted_message
+            .as_option()
+            .expect("reply embeds quoted_message");
+        assert_eq!(quoted_proto.conversation.as_deref(), Some("original text"));
     }
 }

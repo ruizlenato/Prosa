@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use protocol::models::{ChatListItem, MessageItem, TypingParticipant};
+use protocol::models::{ChatListItem, MessageItem, QuotedMessage, TypingParticipant};
 use protocol::{BackendEvent, BackendHandle, Command, LinkStatus};
 use windows_reactor::*;
 
@@ -44,7 +44,7 @@ enum Message {
     LoadOlder(String),
     JumpToMessage(String, String),
     DownloadMedia(String),
-    SendText(String, String),
+    SendText(String, String, Option<QuotedMessage>),
     LeftPanelRatioChanged(f64),
 }
 
@@ -312,8 +312,12 @@ impl Component for ProsaApp {
             Message::DownloadMedia(message_id) => {
                 self.backend.send(Command::DownloadMedia { message_id });
             }
-            Message::SendText(jid, text) => {
-                self.backend.send(Command::SendText { jid, text });
+            Message::SendText(jid, text, reply_to) => {
+                self.backend.send(Command::SendText {
+                    jid,
+                    text,
+                    reply_to,
+                });
             }
             Message::LeftPanelRatioChanged(ratio) => {
                 self.left_panel_ratio = ratio;
@@ -388,7 +392,8 @@ impl Component for ProsaApp {
                 let older_cb = context.callback(Message::LoadOlder);
                 let jump_cb = context.callback(|(jid, target_id)| Message::JumpToMessage(jid, target_id));
                 let download_cb = context.callback(Message::DownloadMedia);
-                let send_text_cb = context.callback(|(jid, text)| Message::SendText(jid, text));
+                let send_text_cb = context
+                    .callback(|(jid, text, reply_to)| Message::SendText(jid, text, reply_to));
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
