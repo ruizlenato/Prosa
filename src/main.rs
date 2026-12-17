@@ -50,6 +50,9 @@ enum Message {
     DeleteMessages(String, Vec<MessageDeleteTarget>, bool),
     DismissError,
     LeftPanelRatioChanged(f64),
+    OpenMedia(String),
+    CloseMedia,
+    SelectMedia(String),
 }
 
 struct ProsaApp {
@@ -75,6 +78,7 @@ struct ProsaApp {
     jump_request: Option<(u64, String)>,
     left_panel_ratio: f64,
     render_gen: u64,
+    lightbox_message_id: Option<String>,
 }
 
 fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<ProsaApp>) {
@@ -101,6 +105,7 @@ impl ProsaApp {
                         self.typing_by_chat = Arc::new(HashMap::new());
                         self.messages = Arc::from([]);
                         self.selected_chat_jid = None;
+                        self.lightbox_message_id = None;
                     }
                     LinkStatus::Starting | LinkStatus::Connecting => {
                         self.error = None;
@@ -130,6 +135,7 @@ impl ProsaApp {
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
                         self.typing_by_chat = Arc::new(HashMap::new());
+                        self.lightbox_message_id = None;
                         self.screen = AppScreen::Welcome;
                     }
                 },
@@ -224,6 +230,11 @@ impl ProsaApp {
                 }
             }
         }
+        if let Some(active_id) = self.lightbox_message_id.as_deref()
+            && !self.messages.iter().any(|message| message.id == active_id)
+        {
+            self.lightbox_message_id = None;
+        }
     }
 }
 
@@ -262,6 +273,7 @@ impl Component for ProsaApp {
             jump_request: None,
             left_panel_ratio: screens::home::DEFAULT_LEFT_PANEL_RATIO,
             render_gen: 0,
+            lightbox_message_id: None,
         }
     }
 
@@ -284,6 +296,7 @@ impl Component for ProsaApp {
                 self.chat_open_generation = self.chat_open_generation.wrapping_add(1);
                 self.older_available = false;
                 self.jump_request = None;
+                self.lightbox_message_id = None;
                 self.backend.send(Command::OpenChat {
                     jid,
                     generation: self.chat_open_generation,
@@ -334,6 +347,13 @@ impl Component for ProsaApp {
             Message::LeftPanelRatioChanged(ratio) => {
                 self.left_panel_ratio = ratio;
                 self.backend.send(Command::SetLeftPanelRatio(ratio));
+            }
+            Message::OpenMedia(message_id) => self.lightbox_message_id = Some(message_id),
+            Message::CloseMedia => self.lightbox_message_id = None,
+            Message::SelectMedia(message_id) => {
+                if self.messages.iter().any(|message| message.id == message_id) {
+                    self.lightbox_message_id = Some(message_id);
+                }
             }
         }
     }
@@ -411,6 +431,8 @@ impl Component for ProsaApp {
                     Message::DeleteMessages(jid, targets, for_everyone)
                 });
                 let dismiss_error_cb = context.message(Message::DismissError);
+                let open_media_cb = context.callback(Message::OpenMedia);
+                let close_media_cb = context.message(Message::CloseMedia);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
                     channel_list: Arc::clone(&self.channel_list),
@@ -433,6 +455,8 @@ impl Component for ProsaApp {
                     on_dismiss_error: dismiss_error_cb,
                     error: self.error.clone(),
                     on_left_panel_ratio_changed: ratio_cb,
+                    on_open_media: open_media_cb,
+                    on_close_media: close_media_cb,
                 })
             }
         };
@@ -447,10 +471,38 @@ impl Component for ProsaApp {
             .margin(Thickness::new(frame, 0.0, frame, frame))
             .content(content);
 
+        let mut root_children = vec![
+            KeyedView::new("chrome", chrome),
+            KeyedView::new("body", body),
+        ];
+        if is_main
+            && let Some(active_id) = self.lightbox_message_id.as_deref()
+        {
+            let chat_jid = self.selected_chat_jid.as_deref().unwrap_or_default();
+            let items = screens::lightbox::build_items(&self.messages, chat_jid);
+            if let Some(current_index) = items
+                .iter()
+                .position(|item| item.message_id == active_id)
+            {
+                let overlay = View::component::<screens::lightbox::LightboxOverlay>(
+                    screens::lightbox::LightboxProps {
+                        items: Arc::from(items),
+                        current_index,
+                        on_close: context.message(Message::CloseMedia),
+                        on_select_message: context.callback(Message::SelectMedia),
+                    },
+                );
+                root_children.push(KeyedView::new(
+                    "lightbox",
+                    Border::new().grid_row(0).grid_row_span(2).content(overlay),
+                ));
+            }
+        }
+
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .background(screens::main_background(self.scheme))
-            .children((chrome, body))
+            .keyed_children(root_children)
             .into()
     }
 }

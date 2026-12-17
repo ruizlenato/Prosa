@@ -9,10 +9,8 @@ use std::sync::Arc;
 use crate::screens::chat_detail;
 use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
-use crate::screens::lightbox;
 use crate::screens::{
-    badge_fill, badge_text, chat_canvas_background, contact_display_title, jid_phone, layer_fill,
-    secondary_text,
+    badge_fill, badge_text, chat_canvas_background, layer_fill, secondary_text,
 };
 use windows_reactor::*;
 
@@ -45,6 +43,8 @@ pub struct HomeProps {
     pub on_dismiss_error: Callback<()>,
     pub error: Option<String>,
     pub on_left_panel_ratio_changed: Callback<f64>,
+    pub on_open_media: Callback<String>,
+    pub on_close_media: Callback<()>,
 }
 
 impl PartialEq for HomeProps {
@@ -74,8 +74,6 @@ pub enum HomeMessage {
     SearchChanged(String),
     SelectChat(String),
     OpenMedia(String),
-    CloseLightbox,
-    SelectLightboxIndex(usize),
     PanelMetrics(ScrollViewMetrics),
     DragStart,
     DragEnter(bool),
@@ -102,7 +100,6 @@ pub struct HomeScreen {
     composer_focus_gen: u64,
     typed_char_event: Option<(u64, char)>,
     composer_focused: Arc<AtomicBool>,
-    lightbox_message_id: Option<String>,
     left_panel_ratio: f64,
     panel_width: f64,
     panel_probe: ElementRef<ScrollView>,
@@ -114,6 +111,8 @@ pub struct HomeScreen {
     delete_request: Option<Vec<String>>,
     on_chat_selected: Callback<String>,
     on_left_panel_ratio_changed: Callback<f64>,
+    on_open_media: Callback<String>,
+    on_close_media: Callback<()>,
 }
 
 impl HomeScreen {
@@ -141,7 +140,6 @@ impl Component for HomeScreen {
             composer_focus_gen: 0,
             typed_char_event: None,
             composer_focused: Arc::new(AtomicBool::new(false)),
-            lightbox_message_id: None,
             left_panel_ratio: input.left_panel_ratio,
             panel_width: 852.0,
             panel_probe,
@@ -153,12 +151,16 @@ impl Component for HomeScreen {
             delete_request: None,
             on_chat_selected: input.on_chat_selected.clone(),
             on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
+            on_open_media: input.on_open_media.clone(),
+            on_close_media: input.on_close_media.clone(),
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
         self.on_chat_selected = input.on_chat_selected.clone();
         self.on_left_panel_ratio_changed = input.on_left_panel_ratio_changed.clone();
+        self.on_open_media = input.on_open_media.clone();
+        self.on_close_media = input.on_close_media.clone();
         if !self.is_dragging {
             self.left_panel_ratio = input.left_panel_ratio;
         }
@@ -177,14 +179,14 @@ impl Component for HomeScreen {
             HomeMessage::NavSelected(tag) => {
                 if let Some(tag) = tag {
                     self.selected_nav = tag;
-                    self.lightbox_message_id = None;
+                    (self.on_close_media).call(());
                     self.cancel_selection();
                 }
             }
             HomeMessage::SearchChanged(text) => self.search_text = text,
             HomeMessage::SelectChat(jid) => {
                 self.selected_chat = Some(jid.clone());
-                self.lightbox_message_id = None;
+                (self.on_close_media).call(());
                 self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
                 self.typed_char_event = None;
                 self.composer_focused.store(false, Ordering::Release);
@@ -192,27 +194,7 @@ impl Component for HomeScreen {
                 (self.on_chat_selected).call(jid);
             }
             HomeMessage::OpenMedia(message_id) => {
-                self.lightbox_message_id = Some(message_id);
-            }
-            HomeMessage::CloseLightbox => {
-                self.lightbox_message_id = None;
-            }
-            HomeMessage::SelectLightboxIndex(index) => {
-                let target_id = context
-                    .input()
-                    .messages
-                    .iter()
-                    .filter(|m| {
-                        !m.is_deleted
-                            && m.media
-                                .as_ref()
-                                .is_some_and(|a| !a.is_view_once && a.uri.is_some())
-                    })
-                    .nth(index)
-                    .map(|m| m.id.clone());
-                if target_id.is_some() {
-                    self.lightbox_message_id = target_id;
-                }
+                (self.on_open_media).call(message_id);
             }
             HomeMessage::PanelMetrics(metrics) => {
                 if metrics.viewport_width > 0.0
@@ -266,7 +248,7 @@ impl Component for HomeScreen {
             HomeMessage::StartSelect(message_id) => {
                 self.selection_mode = true;
                 self.selected_message_ids = vec![message_id];
-                self.lightbox_message_id = None;
+                (self.on_close_media).call(());
             }
             HomeMessage::ToggleSelect(message_id) => {
                 if !self.selection_mode {
@@ -626,20 +608,6 @@ impl Component for HomeScreen {
                     .margin(Thickness::new(12.0, 0.0, 12.0, 12.0)),
             ));
         }
-        if let Some(active_id) = &self.lightbox_message_id {
-            let chat_jid = self.selected_chat.as_deref().unwrap_or_default();
-            let items = build_lightbox_items(&input.messages, chat_jid);
-            if let Some(current_index) = items.iter().position(|item| &item.message_id == active_id) {
-                let overlay = View::component::<lightbox::LightboxOverlay>(lightbox::LightboxProps {
-                    items: Arc::from(items),
-                    current_index,
-                    on_close: context.message(HomeMessage::CloseLightbox),
-                    on_select_index: context.callback(HomeMessage::SelectLightboxIndex),
-                });
-                root_children.push(KeyedView::new("lightbox", overlay));
-            }
-        }
-
         let delete_ids = self.delete_request.clone().unwrap_or_default();
         let can_revoke = selection_can_revoke_for_everyone(
             &input.messages,
@@ -679,58 +647,6 @@ impl Component for HomeScreen {
             .content_dialog(delete_dialog)
             .into()
     }
-}
-
-fn lightbox_sender_label(msg: &MessageItem, chat_jid: &str) -> String {
-    if msg.is_from_me {
-        return "You".to_string();
-    }
-    let fallback = if msg.sender_name.is_empty() {
-        msg.push_name.as_str()
-    } else {
-        msg.sender_name.as_str()
-    };
-    let jid = if chat_jid.ends_with("@g.us") {
-        msg.sender_jid.as_str()
-    } else {
-        chat_jid
-    };
-    let title = contact_display_title(jid, fallback, msg.sender_saved);
-    if !title.is_empty() {
-        return title;
-    }
-    let phone = jid_phone(jid);
-    if !phone.is_empty() {
-        phone
-    } else {
-        "Unknown contact".to_string()
-    }
-}
-
-fn build_lightbox_items(messages: &[MessageItem], chat_jid: &str) -> Vec<lightbox::LightboxItem> {
-    messages
-        .iter()
-        .filter(|m| !m.is_deleted)
-        .filter_map(|m| {
-            let att = m.media.as_ref()?;
-            if att.is_view_once || att.is_audio {
-                return None;
-            }
-            let uri = att.uri.as_ref()?.clone();
-            Some(lightbox::LightboxItem {
-                message_id: m.id.clone(),
-                is_video: att.is_video,
-                uri,
-                sender_name: lightbox_sender_label(m, chat_jid),
-                timestamp: m.timestamp,
-                caption: m.text_content.clone(),
-                width: att.width,
-                height: att.height,
-                duration_secs: att.duration_secs,
-                is_gif: att.is_gif,
-            })
-        })
-        .collect()
 }
 
 fn profile_footer(scheme: ColorScheme, profile_uri: &str, pane_open: bool) -> View {

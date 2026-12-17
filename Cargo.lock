@@ -2376,6 +2376,7 @@ dependencies = [
  "usvg",
  "whatsapp-rust",
  "windows",
+ "windows-collections",
  "windows-composition",
  "windows-reactor",
  "windows-reactor-setup",
