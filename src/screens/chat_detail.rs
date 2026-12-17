@@ -2951,21 +2951,20 @@ impl Component for MessageList {
 }
 
 fn composer_icon_button(glyph: &str, col: i32, right_margin: f64, scheme: ColorScheme) -> View {
-    Border::new()
-        .width(38.0)
-        .height(38.0)
-        .corner_radius(4.0)
-        .background(Color::transparent())
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .width(40.0)
+        .height(40.0)
+        .padding(Thickness::new(0.0, 0.0, 0.0, 0.0))
         .margin(Thickness::new(0.0, 0.0, right_margin, 0.0))
+        .grid_row(1)
         .grid_column(col)
         .vertical_alignment(VerticalAlignment::Bottom)
         .content(
             FontIcon::new()
                 .glyph(glyph)
                 .font_size(16.0)
-                .foreground(secondary_text(scheme))
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
+                .foreground(secondary_text(scheme)),
         )
         .into()
 }
@@ -3095,7 +3094,8 @@ impl Component for MessageComposer {
         let lost_focus_flag = Arc::clone(&input.focused_flag);
         let message_input = Border::new()
             .background(Color::transparent())
-            .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
+            .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+            .grid_row(1)
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Center)
             .on_got_focus(move |_info: FocusEventInfo| {
@@ -3122,9 +3122,11 @@ impl Component for MessageComposer {
                     .background(Color::transparent())
                     .border_brush(Color::transparent())
                     .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                    .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
                     .placeholder_text("Type a message")
                     .text_wrapping(TextWrapping::Wrap)
                     .accepts_return(true)
+                    .min_width(40.0)
                     .min_height(36.0)
                     .max_height(120.0)
                     .on_text_changed(context.callback(|text: std::rc::Rc<str>| {
@@ -3140,38 +3142,28 @@ impl Component for MessageComposer {
                 ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
                 ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
             };
-            Border::new()
-                .width(38.0)
-                .height(38.0)
-                .corner_radius(4.0)
-                .background(Color::transparent())
+            Button::new()
+                .style(ButtonStyle::Subtle)
+                .width(40.0)
+                .height(40.0)
+                .padding(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                .grid_row(1)
                 .grid_column(3)
                 .vertical_alignment(VerticalAlignment::Bottom)
-                .on_pointer_released(move |_| {
+                .on_click(move || {
                     let _ = send_sender.send(ComposerMessage::Submit);
                 })
                 .content(
                     FontIcon::new()
                         .glyph("\u{E724}")
                         .font_size(16.0)
-                        .foreground(send_color)
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .vertical_alignment(VerticalAlignment::Center),
+                        .foreground(send_color),
                 )
                 .into()
         };
 
-        let input_row: View = Grid::new()
-            .columns([
-                GridLength::Auto,
-                GridLength::Auto,
-                GridLength::STAR,
-                GridLength::Auto,
-            ])
-            .children((emoji_btn, attach_btn, message_input, trailing_btn))
-            .into();
-
-        let body: View = if let Some(ref reply) = input.reply_to {
+        let cancel_sender = context.sender();
+        let reply_banner: Option<View> = input.reply_to.as_ref().map(|reply| {
             let accent = if reply.is_from_me {
                 quote_own_accent_color(scheme)
             } else {
@@ -3215,7 +3207,6 @@ impl Component for MessageComposer {
                 .grid_column(1)
                 .keyed_children(text_children);
 
-            let cancel_sender = context.sender();
             let close_btn = |col: i32| {
                 Border::new()
                     .width(32.0)
@@ -3238,10 +3229,14 @@ impl Component for MessageComposer {
                     )
             };
 
-            let reply_banner = Border::new()
+            Border::new()
                 .background(quote_background_color(scheme))
                 .corner_radius(8.0)
-                .margin(Thickness::new(4.0, 2.0, 4.0, 2.0))
+                .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                .grid_row(0)
+                .grid_column(2)
+                .grid_column_span(2)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .content(if let Some(ref thumb_uri) = reply.thumb_uri {
                     let thumb = Border::new()
                         .width(44.0)
@@ -3268,24 +3263,38 @@ impl Component for MessageComposer {
                     Grid::new()
                         .columns([GridLength::Pixel(4.0), GridLength::STAR, GridLength::Auto])
                         .children((bar, text_col, close_btn(2)))
-                });
-
-            StackPanel::new()
-                .spacing(4.0)
-                .children((reply_banner, input_row))
+                })
                 .into()
-        } else {
-            input_row
-        };
+        });
+
+        let mut composer_children: Vec<KeyedView> = Vec::with_capacity(5);
+        if let Some(banner) = reply_banner {
+            composer_children.push(KeyedView::new("composer-reply", banner));
+        }
+        composer_children.push(KeyedView::new("composer-emoji", emoji_btn));
+        composer_children.push(KeyedView::new("composer-attach", attach_btn));
+        composer_children.push(KeyedView::new("composer-input", message_input));
+        composer_children.push(KeyedView::new("composer-trailing", trailing_btn));
 
         Border::new()
             .background(chat_list_background(scheme))
             .border_brush(layer_fill(scheme))
             .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-            .min_height(50.0)
-            .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
+            .corner_radius(CornerRadius::new(0.0, 0.0, 7.0, 0.0))
+            .min_height(49.0)
+            .padding(Thickness::new(8.0, 4.0, 8.0, 5.0))
             .grid_row(2)
-            .content(body)
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::Auto])
+                    .columns([
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::STAR,
+                        GridLength::Auto,
+                    ])
+                    .keyed_children(composer_children),
+            )
             .into()
     }
 }
