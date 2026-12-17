@@ -488,10 +488,14 @@ fn selection_actions_bar(selection: &MessageSelection, scheme: ColorScheme) -> V
     let on_cancel = selection.on_cancel.clone();
     let selected: Vec<String> = selection.selected.to_vec();
     let delete_button = icon_label_button("\u{E74D}", "Delete")
+        .grid_column(1)
+        .vertical_alignment(VerticalAlignment::Center)
         .is_enabled(count > 0)
         .on_click(move || on_delete.call(selected.clone()));
-    let cancel_button =
-        icon_label_button("\u{E711}", "Cancel").on_click(move || on_cancel.call(()));
+    let cancel_button = icon_label_button("\u{E711}", "Cancel")
+        .grid_column(2)
+        .vertical_alignment(VerticalAlignment::Center)
+        .on_click(move || on_cancel.call(()));
 
     Border::new()
         .height(63.0)
@@ -508,6 +512,7 @@ fn selection_actions_bar(selection: &MessageSelection, scheme: ColorScheme) -> V
                 .children((
                     TextBlock::new()
                         .text(count.to_string())
+                        .grid_column(0)
                         .font_size(16.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .foreground(ThemeBrush::PrimaryText)
