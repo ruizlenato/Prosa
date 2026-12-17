@@ -434,6 +434,12 @@ fn quoted_from_message(msg: &MessageItem) -> QuotedMessage {
     }
 }
 
+fn is_primary_press(info: &PointerEventInfo) -> bool {
+    info.is_left_button_pressed
+        && !info.is_right_button_pressed
+        && !info.is_middle_button_pressed
+}
+
 fn build_quoted_card(
     quoted: &QuotedMessage,
     chat_jid: &str,
@@ -514,8 +520,10 @@ fn build_quoted_card(
         let jid = chat_jid.to_string();
         let target_id = quoted.message_id.clone();
         let on_jump = actions.on_jump_to_quote.clone();
-        card = card.on_pointer_released(move |_| {
-            on_jump.call((jid.clone(), target_id.clone()));
+        card = card.on_pointer_pressed(move |info: PointerEventInfo| {
+            if is_primary_press(&info) {
+                on_jump.call((jid.clone(), target_id.clone()));
+            }
         });
     }
     card.into()
@@ -614,8 +622,10 @@ fn build_sticker_bubble(
             Border::new()
                 .background(Color::transparent())
                 .horizontal_alignment(alignment)
-                .on_pointer_released(move |_| {
-                    crate::protocol::stickers::toggle_sticker_audio(&audio_uri);
+                .on_pointer_pressed(move |info: PointerEventInfo| {
+                    if is_primary_press(&info) {
+                        crate::protocol::stickers::toggle_sticker_audio(&audio_uri);
+                    }
                 })
                 .content(grid)
                 .into()
@@ -843,9 +853,11 @@ impl Component for AudioWaveform {
             .width(AUDIO_WAVE_WIDTH)
             .height(AUDIO_WAVE_HEIGHT)
             .background(Color::transparent())
-            .on_pointer_released(move |info: PointerEventInfo| {
-                let ratio = (info.x / AUDIO_WAVE_WIDTH).clamp(0.0, 1.0);
-                on_seek.call((msg_id.clone(), ratio));
+            .on_pointer_pressed(move |info: PointerEventInfo| {
+                if is_primary_press(&info) {
+                    let ratio = (info.x / AUDIO_WAVE_WIDTH).clamp(0.0, 1.0);
+                    on_seek.call((msg_id.clone(), ratio));
+                }
             })
             .content(
                 Grid::new()
@@ -1000,8 +1012,10 @@ fn build_audio_bubble(
             .background(pill_bg)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .on_pointer_released(move |_| {
-                on_speed.call(msg_id.clone());
+            .on_pointer_pressed(move |info: PointerEventInfo| {
+                if is_primary_press(&info) {
+                    on_speed.call(msg_id.clone());
+                }
             })
             .content(
                 TextBlock::new()
@@ -1101,8 +1115,8 @@ fn build_audio_bubble(
             .background(Color::transparent())
             .grid_column(1)
             .vertical_alignment(VerticalAlignment::Center)
-            .on_pointer_released(move |_| {
-                if !downloading {
+            .on_pointer_pressed(move |info: PointerEventInfo| {
+                if is_primary_press(&info) && !downloading {
                     on_toggle.call(msg_id.clone());
                 }
             })
@@ -1420,14 +1434,18 @@ fn build_media_bubble(
     if att.uri.is_some() {
         let on_open = actions.on_open_media.clone();
         let message_id = msg.id.clone();
-        media_box = media_box.on_pointer_released(move |_| {
-            on_open.call(message_id.clone());
+        media_box = media_box.on_pointer_pressed(move |info: PointerEventInfo| {
+            if is_primary_press(&info) {
+                on_open.call(message_id.clone());
+            }
         });
     } else if !att.downloading {
         let on_download = actions.on_download_media.clone();
         let message_id = msg.id.clone();
-        media_box = media_box.on_pointer_released(move |_| {
-            on_download.call(message_id.clone());
+        media_box = media_box.on_pointer_pressed(move |info: PointerEventInfo| {
+            if is_primary_press(&info) {
+                on_download.call(message_id.clone());
+            }
         });
     }
 
@@ -1982,10 +2000,12 @@ impl Component for MessageRow {
                     let clickable: View = Border::new()
                         .background(Color::transparent())
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .on_pointer_released(move |_| {
-                            let _ = Command::new("rundll32.exe")
-                                .args(["url.dll,FileProtocolHandler", &url])
-                                .spawn();
+                        .on_pointer_pressed(move |info: PointerEventInfo| {
+                            if is_primary_press(&info) {
+                                let _ = Command::new("rundll32.exe")
+                                    .args(["url.dll,FileProtocolHandler", &url])
+                                    .spawn();
+                            }
                         })
                         .content(label)
                         .into();
@@ -3802,5 +3822,26 @@ mod tests {
         let self_quoted = quoted_from_message(&msg);
         assert_eq!(self_quoted.sender_jid, "me");
         assert_eq!(self_quoted.thumb_uri, None);
+    }
+
+    #[test]
+    fn is_primary_press_only_matches_left_mouse_button() {
+        let mut info = PointerEventInfo::default();
+        assert!(!is_primary_press(&info));
+
+        info.is_left_button_pressed = true;
+        assert!(is_primary_press(&info));
+
+        info.is_right_button_pressed = true;
+        assert!(!is_primary_press(&info));
+
+        info.is_right_button_pressed = false;
+        info.is_middle_button_pressed = true;
+        assert!(!is_primary_press(&info));
+
+        info.is_left_button_pressed = false;
+        info.is_middle_button_pressed = false;
+        info.is_right_button_pressed = true;
+        assert!(!is_primary_press(&info));
     }
 }
