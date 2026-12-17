@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use protocol::models::{ChatListItem, MessageItem, QuotedMessage, TypingParticipant};
+use protocol::models::{
+    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, TypingParticipant,
+};
 use protocol::{BackendEvent, BackendHandle, Command, LinkStatus};
 use windows_reactor::*;
 
@@ -45,6 +47,8 @@ enum Message {
     JumpToMessage(String, String),
     DownloadMedia(String),
     SendText(String, String, Option<QuotedMessage>),
+    DeleteMessages(String, Vec<MessageDeleteTarget>, bool),
+    DismissError,
     LeftPanelRatioChanged(f64),
 }
 
@@ -319,6 +323,14 @@ impl Component for ProsaApp {
                     reply_to,
                 });
             }
+            Message::DeleteMessages(jid, targets, for_everyone) => {
+                self.backend.send(Command::DeleteMessages {
+                    jid,
+                    targets,
+                    for_everyone,
+                });
+            }
+            Message::DismissError => self.error = None,
             Message::LeftPanelRatioChanged(ratio) => {
                 self.left_panel_ratio = ratio;
                 self.backend.send(Command::SetLeftPanelRatio(ratio));
@@ -395,6 +407,10 @@ impl Component for ProsaApp {
                 let send_text_cb = context
                     .callback(|(jid, text, reply_to)| Message::SendText(jid, text, reply_to));
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
+                let delete_cb = context.callback(|(jid, targets, for_everyone)| {
+                    Message::DeleteMessages(jid, targets, for_everyone)
+                });
+                let dismiss_error_cb = context.message(Message::DismissError);
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
                     channel_list: Arc::clone(&self.channel_list),
@@ -413,6 +429,9 @@ impl Component for ProsaApp {
                     on_jump_to_message: jump_cb,
                     on_download_media: download_cb,
                     on_send_text: send_text_cb,
+                    on_delete_messages: delete_cb,
+                    on_dismiss_error: dismiss_error_cb,
+                    error: self.error.clone(),
                     on_left_panel_ratio_changed: ratio_cb,
                 })
             }

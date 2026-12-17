@@ -5,8 +5,8 @@ use crate::protocol::models::{
 };
 use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
 use crate::screens::{
-    chat_canvas_background, chat_header_background, chat_list_background, contact_display_title,
-    image, intl_phone, jid_phone, layer_fill, secondary_text, sender_color,
+    badge_fill, badge_text, chat_canvas_background, chat_header_background, chat_list_background,
+    contact_display_title, image, intl_phone, jid_phone, layer_fill, secondary_text, sender_color,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -400,6 +400,22 @@ fn estimate_message_scroll_offset(
 }
 
 #[derive(Clone)]
+pub struct MessageSelection {
+    pub active: bool,
+    pub selected: Arc<[String]>,
+    pub on_start: Callback<String>,
+    pub on_toggle: Callback<String>,
+    pub on_cancel: Callback<()>,
+    pub on_delete: Callback<Vec<String>>,
+}
+
+impl PartialEq for MessageSelection {
+    fn eq(&self, other: &Self) -> bool {
+        self.active == other.active && self.selected == other.selected
+    }
+}
+
+#[derive(Clone)]
 struct RowActions {
     on_jump_to_quote: Callback<(String, String)>,
     on_download_media: Callback<String>,
@@ -408,6 +424,99 @@ struct RowActions {
     on_audio_cycle_speed: Callback<String>,
     on_audio_seek: Callback<(String, f64)>,
     on_reply: Callback<QuotedMessage>,
+    on_start_select: Callback<String>,
+    on_toggle_select: Callback<String>,
+    on_delete_message: Callback<String>,
+}
+
+fn selection_checkbox(checked: bool, scheme: ColorScheme) -> View {
+    let fill = if checked {
+        badge_fill(scheme)
+    } else {
+        Color::transparent()
+    };
+    let outline = if checked {
+        badge_fill(scheme)
+    } else {
+        secondary_text(scheme)
+    };
+    let mut checkbox = Border::new()
+        .width(20.0)
+        .height(20.0)
+        .corner_radius(4.0)
+        .background(fill)
+        .border_brush(outline)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
+        .grid_column(0);
+    if checked {
+        checkbox = checkbox.content(
+            FontIcon::new()
+                .glyph("\u{E73E}")
+                .font_size(12.0)
+                .foreground(badge_text(scheme))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),
+        );
+    }
+    checkbox.into()
+}
+
+fn icon_label_button(glyph: &str, label: &str) -> Button {
+    Button::new().style(ButtonStyle::Subtle).content(
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                FontIcon::new()
+                    .glyph(glyph)
+                    .font_size(16.0)
+                    .foreground(ThemeBrush::PrimaryText),
+                TextBlock::new()
+                    .text(label)
+                    .font_size(14.0)
+                    .foreground(ThemeBrush::PrimaryText),
+            )),
+    )
+}
+
+fn selection_actions_bar(selection: &MessageSelection, scheme: ColorScheme) -> View {
+    let count = selection.selected.len();
+    let on_delete = selection.on_delete.clone();
+    let on_cancel = selection.on_cancel.clone();
+    let selected: Vec<String> = selection.selected.to_vec();
+    let delete_button = icon_label_button("\u{E74D}", "Delete")
+        .is_enabled(count > 0)
+        .on_click(move || on_delete.call(selected.clone()));
+    let cancel_button =
+        icon_label_button("\u{E711}", "Cancel").on_click(move || on_cancel.call(()));
+
+    Border::new()
+        .height(63.0)
+        .background(chat_header_background(scheme))
+        .border_brush(layer_fill(scheme))
+        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+        .padding(Thickness::new(20.0, 10.0, 20.0, 10.0))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .grid_row(0)
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                .column_spacing(8.0)
+                .children((
+                    TextBlock::new()
+                        .text(count.to_string())
+                        .font_size(16.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .foreground(ThemeBrush::PrimaryText)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    delete_button,
+                    cancel_button,
+                )),
+        )
+        .into()
 }
 
 fn quoted_from_message(msg: &MessageItem) -> QuotedMessage {
@@ -1711,6 +1820,7 @@ struct MessageListProps {
     on_download_media: Callback<String>,
     on_open_media: Callback<String>,
     on_reply: Callback<QuotedMessage>,
+    selection: MessageSelection,
     scheme: ColorScheme,
 }
 
@@ -1723,6 +1833,7 @@ impl PartialEq for MessageListProps {
             && self.jump_request == other.jump_request
             && self.typing == other.typing
             && self.can_reply == other.can_reply
+            && self.selection == other.selection
             && self.scheme == other.scheme
     }
 }
@@ -1738,6 +1849,9 @@ enum MessageListMessage {
     DownloadMedia(String),
     OpenMedia(String),
     Reply(QuotedMessage),
+    StartSelect(String),
+    ToggleSelect(String),
+    DeleteMessage(String),
     AudioToggle(String),
     AudioCycleSpeed(String),
     AudioSeek(String, f64),
@@ -1809,6 +1923,8 @@ struct MessageRowProps {
     bubble_max_width: f64,
     is_highlighted: bool,
     can_reply: bool,
+    selection_active: bool,
+    is_selected: bool,
     audio_playback: Option<AudioPlaybackView>,
     scheme: ColorScheme,
     actions: RowActions,
@@ -1824,6 +1940,8 @@ impl PartialEq for MessageRowProps {
             && self.bubble_max_width.to_bits() == other.bubble_max_width.to_bits()
             && self.is_highlighted == other.is_highlighted
             && self.can_reply == other.can_reply
+            && self.selection_active == other.selection_active
+            && self.is_selected == other.is_selected
             && self.audio_playback == other.audio_playback
             && self.scheme == other.scheme
     }
@@ -2110,16 +2228,32 @@ impl Component for MessageRow {
                 .into()
         };
 
-        let bubble: View = if !msg.is_deleted && input.can_reply {
-            let on_reply = actions.on_reply.clone();
-            let reply_target = quoted_from_message(msg);
-            bubble.menu(Menu::new([MenuItem::item("reply", "Reply")], move |key: Key| {
-                if key == Key::from("reply") {
-                    on_reply.call(reply_target.clone());
-                }
-            }))
-        } else {
+        let bubble: View = if msg.is_deleted || input.selection_active {
             bubble
+        } else {
+            let mut items = Vec::with_capacity(3);
+            if input.can_reply {
+                items.push(MenuItem::item("reply", "Reply"));
+            }
+            if !chat_jid.ends_with("@newsletter") {
+                items.push(MenuItem::item("select", "Select"));
+                items.push(MenuItem::item("delete", "Delete"));
+            }
+            if items.is_empty() {
+                bubble
+            } else {
+                let on_reply = actions.on_reply.clone();
+                let on_select = actions.on_start_select.clone();
+                let on_delete = actions.on_delete_message.clone();
+                let reply_target = quoted_from_message(msg);
+                let message_id = msg.id.clone();
+                bubble.menu(Menu::new(items, move |key: Key| match key.as_str() {
+                    Some("reply") => on_reply.call(reply_target.clone()),
+                    Some("select") => on_select.call(message_id.clone()),
+                    Some("delete") => on_delete.call(message_id.clone()),
+                    _ => {}
+                }))
+            }
         };
 
         let alignment = if msg.is_from_me {
@@ -2202,7 +2336,7 @@ impl Component for MessageRow {
                 .into()
         };
 
-        if input.is_highlighted {
+        let row: View = if input.is_highlighted {
             Border::new()
                 .background(quote_highlight_color(scheme))
                 .corner_radius(6.0)
@@ -2212,7 +2346,31 @@ impl Component for MessageRow {
                 .into()
         } else {
             row_content
+        };
+
+        if !input.selection_active || msg.is_deleted {
+            return row;
         }
+
+        let on_toggle = actions.on_toggle_select.clone();
+        let message_id = msg.id.clone();
+        let overlay = Border::new()
+            .background(Color::transparent())
+            .grid_column(0)
+            .grid_column_span(2)
+            .on_pointer_pressed(move |info: PointerEventInfo| {
+                if is_primary_press(&info) {
+                    on_toggle.call(message_id.clone());
+                }
+            });
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .children((
+                selection_checkbox(input.is_selected, scheme),
+                Border::new().grid_column(1).content(row),
+                overlay,
+            ))
+            .into()
     }
 }
 
@@ -2549,6 +2707,11 @@ impl Component for MessageList {
             self.audio_pending_play_id = None;
             self.start_audio_uri(&pending_id, &uri, dur, context);
         }
+        if let Some(playing_id) = self.audio_playing_id.clone()
+            && !input.messages.iter().any(|m| m.id == playing_id)
+        {
+            self.stop_audio();
+        }
         if self.open_generation != input.open_generation {
             chat_or_gen_changed = true;
             self.open_generation = input.open_generation;
@@ -2631,6 +2794,15 @@ impl Component for MessageList {
             }
             MessageListMessage::Reply(quoted) => {
                 context.input().on_reply.call(quoted);
+            }
+            MessageListMessage::StartSelect(message_id) => {
+                context.input().selection.on_start.call(message_id);
+            }
+            MessageListMessage::ToggleSelect(message_id) => {
+                context.input().selection.on_toggle.call(message_id);
+            }
+            MessageListMessage::DeleteMessage(message_id) => {
+                context.input().selection.on_delete.call(vec![message_id]);
             }
             MessageListMessage::AudioToggle(message_id) => {
                 if self.audio_playing_id.as_deref() == Some(message_id.as_str()) {
@@ -2832,6 +3004,9 @@ impl Component for MessageList {
                 on_audio_seek: context
                     .callback(|(id, ratio)| MessageListMessage::AudioSeek(id, ratio)),
                 on_reply: context.callback(MessageListMessage::Reply),
+                on_start_select: context.callback(MessageListMessage::StartSelect),
+                on_toggle_select: context.callback(MessageListMessage::ToggleSelect),
+                on_delete_message: context.callback(MessageListMessage::DeleteMessage),
             };
 
             for (message_index, msg) in messages.iter().enumerate() {
@@ -2909,6 +3084,8 @@ impl Component for MessageList {
                         bubble_max_width,
                         is_highlighted: self.highlighted_id.as_deref() == Some(msg.id.as_str()),
                         can_reply: input.can_reply,
+                        selection_active: input.selection.active && !msg.is_deleted,
+                        is_selected: input.selection.selected.iter().any(|id| id == &msg.id),
                         audio_playback,
                         scheme,
                         actions: actions.clone(),
@@ -3322,6 +3499,7 @@ pub fn chat_detail(
     chat_jid: &str,
     contact_saved: bool,
     admins_only: bool,
+    selection: &MessageSelection,
     scheme: ColorScheme,
 ) -> View {
     if let Some(name) = selected_chat_name {
@@ -3380,6 +3558,12 @@ pub fn chat_detail(
                     )),
             );
 
+        let header: View = if selection.active {
+            selection_actions_bar(selection, scheme)
+        } else {
+            header.into()
+        };
+
         let messages_list = View::component::<MessageList>(MessageListProps {
             chat_jid: chat_jid.to_string(),
             messages: Arc::clone(messages),
@@ -3393,6 +3577,7 @@ pub fn chat_detail(
             on_download_media: on_download_media.clone(),
             on_open_media: on_open_media.clone(),
             on_reply: on_reply.clone(),
+            selection: selection.clone(),
             scheme,
         });
 
@@ -3403,7 +3588,6 @@ pub fn chat_detail(
                 .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
                 .min_height(50.0)
                 .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
-                .grid_row(2)
                 .content(
                     TextBlock::new()
                         .text("Only admins can send messages")
@@ -3426,9 +3610,20 @@ pub fn chat_detail(
                 scheme,
             })
         };
+        let input_bar = Border::new().grid_row(2).content(input_bar);
+        let input_bar: View = if selection.active {
+            input_bar
+                .height(0.0)
+                .opacity(0.0)
+                .is_hit_test_visible(false)
+                .into()
+        } else {
+            input_bar.into()
+        };
 
         let pane_focused = Arc::clone(composer_focused);
         let type_to_focus = on_type_to_focus.clone();
+        let selection_active = selection.active;
         let pane_grid = Grid::new()
             .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
             .background(chat_canvas_background(scheme))
@@ -3438,7 +3633,7 @@ pub fn chat_detail(
             .vertical_alignment(VerticalAlignment::Stretch)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .on_character_received(RoutedCallback::new(move |info: CharacterEventInfo| {
-                if admins_only || pane_focused.load(Ordering::Acquire) {
+                if admins_only || selection_active || pane_focused.load(Ordering::Acquire) {
                     return false;
                 }
                 if let Some(ch) = printable_type_to_focus_char(info.character) {

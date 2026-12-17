@@ -1,5 +1,8 @@
 use crate::components::assets::default_avatar_uri;
-use crate::protocol::models::{ChatListItem, MessageItem, QuotedMessage, TypingParticipant};
+use crate::protocol::models::{
+    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, TypingParticipant,
+    selection_can_revoke_for_everyone,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +41,9 @@ pub struct HomeProps {
     pub on_jump_to_message: Callback<(String, String)>,
     pub on_download_media: Callback<String>,
     pub on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
+    pub on_delete_messages: Callback<(String, Vec<MessageDeleteTarget>, bool)>,
+    pub on_dismiss_error: Callback<()>,
+    pub error: Option<String>,
     pub on_left_panel_ratio_changed: Callback<f64>,
 }
 
@@ -57,6 +63,7 @@ impl PartialEq for HomeProps {
             && (self.left_panel_ratio - other.left_panel_ratio).abs() < 0.0001
             && self.pane_open == other.pane_open
             && self.scheme == other.scheme
+            && self.error == other.error
     }
 }
 
@@ -78,6 +85,12 @@ pub enum HomeMessage {
     StartReply(QuotedMessage),
     CancelReply,
     TypeToFocus(char),
+    StartSelect(String),
+    ToggleSelect(String),
+    CancelSelect,
+    RequestDelete(Vec<String>),
+    DeleteDialogClosed(ContentDialogResult),
+    DismissError,
 }
 
 pub struct HomeScreen {
@@ -96,8 +109,19 @@ pub struct HomeScreen {
     _panel_observation: ElementObservation,
     splitter_hovered: bool,
     is_dragging: bool,
+    selection_mode: bool,
+    selected_message_ids: Vec<String>,
+    delete_request: Option<Vec<String>>,
     on_chat_selected: Callback<String>,
     on_left_panel_ratio_changed: Callback<f64>,
+}
+
+impl HomeScreen {
+    fn cancel_selection(&mut self) {
+        self.selection_mode = false;
+        self.selected_message_ids.clear();
+        self.delete_request = None;
+    }
 }
 
 impl Component for HomeScreen {
@@ -124,6 +148,9 @@ impl Component for HomeScreen {
             _panel_observation: panel_observation,
             splitter_hovered: false,
             is_dragging: false,
+            selection_mode: false,
+            selected_message_ids: Vec::new(),
+            delete_request: None,
             on_chat_selected: input.on_chat_selected.clone(),
             on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
         }
@@ -135,6 +162,13 @@ impl Component for HomeScreen {
         if !self.is_dragging {
             self.left_panel_ratio = input.left_panel_ratio;
         }
+        if !self.selected_message_ids.is_empty() {
+            self.selected_message_ids
+                .retain(|id| input.messages.iter().any(|m| &m.id == id));
+            if self.selected_message_ids.is_empty() {
+                self.selection_mode = false;
+            }
+        }
     }
 
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
@@ -144,6 +178,7 @@ impl Component for HomeScreen {
                 if let Some(tag) = tag {
                     self.selected_nav = tag;
                     self.lightbox_message_id = None;
+                    self.cancel_selection();
                 }
             }
             HomeMessage::SearchChanged(text) => self.search_text = text,
@@ -153,6 +188,7 @@ impl Component for HomeScreen {
                 self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
                 self.typed_char_event = None;
                 self.composer_focused.store(false, Ordering::Release);
+                self.cancel_selection();
                 (self.on_chat_selected).call(jid);
             }
             HomeMessage::OpenMedia(message_id) => {
@@ -227,6 +263,64 @@ impl Component for HomeScreen {
                 self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
                 self.typed_char_event = Some((self.composer_focus_gen, ch));
             }
+            HomeMessage::StartSelect(message_id) => {
+                self.selection_mode = true;
+                self.selected_message_ids = vec![message_id];
+                self.lightbox_message_id = None;
+            }
+            HomeMessage::ToggleSelect(message_id) => {
+                if !self.selection_mode {
+                    return;
+                }
+                if let Some(index) = self
+                    .selected_message_ids
+                    .iter()
+                    .position(|id| id == &message_id)
+                {
+                    self.selected_message_ids.remove(index);
+                } else {
+                    self.selected_message_ids.push(message_id);
+                }
+            }
+            HomeMessage::CancelSelect => self.cancel_selection(),
+            HomeMessage::RequestDelete(ids) => {
+                if !ids.is_empty() {
+                    self.delete_request = Some(ids);
+                }
+            }
+            HomeMessage::DeleteDialogClosed(result) => {
+                let Some(ids) = self.delete_request.take() else {
+                    return;
+                };
+                let input = context.input();
+                let for_everyone = match result {
+                    ContentDialogResult::Primary => selection_can_revoke_for_everyone(
+                        &input.messages,
+                        &ids,
+                        chrono::Utc::now().timestamp_millis(),
+                    ),
+                    ContentDialogResult::Secondary => false,
+                    _ => return,
+                };
+                let targets: Vec<MessageDeleteTarget> = input
+                    .messages
+                    .iter()
+                    .filter(|m| !m.is_deleted && ids.contains(&m.id))
+                    .map(|m| MessageDeleteTarget {
+                        message_id: m.id.clone(),
+                        sender_jid: m.sender_jid.clone(),
+                        is_from_me: m.is_from_me,
+                        timestamp: m.timestamp,
+                    })
+                    .collect();
+                self.cancel_selection();
+                if !targets.is_empty()
+                    && let Some(jid) = self.selected_chat.clone()
+                {
+                    input.on_delete_messages.call((jid, targets, for_everyone));
+                }
+            }
+            HomeMessage::DismissError => context.input().on_dismiss_error.call(()),
         }
     }
 
@@ -266,6 +360,14 @@ impl Component for HomeScreen {
         let on_reply = context.callback(HomeMessage::StartReply);
         let on_cancel_reply = context.callback(|_| HomeMessage::CancelReply);
         let on_type_to_focus = context.callback(HomeMessage::TypeToFocus);
+        let selection = chat_detail::MessageSelection {
+            active: self.selection_mode,
+            selected: Arc::from(self.selected_message_ids.as_slice()),
+            on_start: context.callback(HomeMessage::StartSelect),
+            on_toggle: context.callback(HomeMessage::ToggleSelect),
+            on_cancel: context.message(HomeMessage::CancelSelect),
+            on_delete: context.callback(HomeMessage::RequestDelete),
+        };
 
         let content: View = if self.selected_nav == "channels" {
             let active: &[ChatListItem] = &input.channel_list;
@@ -335,6 +437,7 @@ impl Component for HomeScreen {
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 true,
+                &selection,
                 scheme,
             );
 
@@ -426,6 +529,7 @@ impl Component for HomeScreen {
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 selected_chat_admins_only,
+                &selection,
                 scheme,
             );
 
@@ -509,6 +613,19 @@ impl Component for HomeScreen {
             .into();
 
         let mut root_children = vec![KeyedView::new("main", base_view)];
+        if let Some(error) = &input.error {
+            root_children.push(KeyedView::new(
+                "error",
+                InfoBar::new()
+                    .severity(InfoBarSeverity::Error)
+                    .message(error)
+                    .is_open(true)
+                    .is_closable(true)
+                    .on_closed(context.message(HomeMessage::DismissError))
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .margin(Thickness::new(12.0, 0.0, 12.0, 12.0)),
+            ));
+        }
         if let Some(active_id) = &self.lightbox_message_id {
             let chat_jid = self.selected_chat.as_deref().unwrap_or_default();
             let items = build_lightbox_items(&input.messages, chat_jid);
@@ -522,7 +639,45 @@ impl Component for HomeScreen {
                 root_children.push(KeyedView::new("lightbox", overlay));
             }
         }
-        Grid::new().keyed_children(root_children).into()
+
+        let delete_ids = self.delete_request.clone().unwrap_or_default();
+        let can_revoke = selection_can_revoke_for_everyone(
+            &input.messages,
+            &delete_ids,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let delete_title = if delete_ids.len() > 1 {
+            format!("Delete {} messages?", delete_ids.len())
+        } else {
+            "Delete message?".to_string()
+        };
+        let delete_body = if can_revoke {
+            "You can delete messages for everyone or just for yourself."
+        } else {
+            "This has no effect on your recipients' chats."
+        };
+        let delete_dialog = ContentDialog::new()
+            .title(delete_title)
+            .content(
+                TextBlock::new()
+                    .text(delete_body)
+                    .text_wrapping(TextWrapping::Wrap),
+            )
+            .primary_button_text(if can_revoke {
+                "Delete for everyone"
+            } else {
+                "Delete for me"
+            })
+            .secondary_button_text(if can_revoke { "Delete for me" } else { "" })
+            .close_button_text("Cancel")
+            .default_button(ContentDialogButton::Close)
+            .is_open(self.delete_request.is_some())
+            .on_closed(context.callback(HomeMessage::DeleteDialogClosed));
+
+        Grid::new()
+            .keyed_children(root_children)
+            .content_dialog(delete_dialog)
+            .into()
     }
 }
 
