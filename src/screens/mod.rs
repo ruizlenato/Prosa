@@ -118,6 +118,41 @@ pub(crate) fn sender_color(sender_jid: &str, scheme: ColorScheme) -> Color {
     }
 }
 
+fn format_international_fallback(number: &rlibphonenumber::PhoneNumber, nsn: &str) -> Option<String> {
+    let util = &*rlibphonenumber::PHONE_NUMBER_UTIL;
+    let cc = number.country_code;
+    let region = util.get_region_for_country_code(cc)?;
+    let prefix = format!("+{cc} ");
+    for ty in [
+        rlibphonenumber::PhoneNumberType::FixedLine,
+        rlibphonenumber::PhoneNumberType::Mobile,
+    ] {
+        let Ok(example) = util.get_example_number_for_type_and_region(region, ty) else {
+            continue;
+        };
+        let ex_formatted = example.format_as(rlibphonenumber::PhoneNumberFormat::International);
+        let Some(template) = ex_formatted.strip_prefix(&prefix) else {
+            continue;
+        };
+        if template.chars().filter(|c| c.is_ascii_digit()).count() != nsn.len()
+            || template == digits_only(template)
+        {
+            continue;
+        }
+        let mut nsn_chars = nsn.chars();
+        let mut formatted_nsn = String::with_capacity(template.len());
+        for ch in template.chars() {
+            if ch.is_ascii_digit() {
+                formatted_nsn.push(nsn_chars.next()?);
+            } else {
+                formatted_nsn.push(ch);
+            }
+        }
+        return Some(format!("{prefix}{formatted_nsn}"));
+    }
+    None
+}
+
 pub(crate) fn intl_phone(digits: &str) -> String {
     let trimmed: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
     if trimmed.is_empty() {
@@ -131,9 +166,18 @@ pub(crate) fn intl_phone(digits: &str) -> String {
     }
     let candidate = format!("+{trimmed}");
     let formatted = match candidate.parse::<rlibphonenumber::PhoneNumber>() {
-        Ok(number) => number
-            .format_as(rlibphonenumber::PhoneNumberFormat::International)
-            .to_string(),
+        Ok(number) => {
+            let formatted = number
+                .format_as(rlibphonenumber::PhoneNumberFormat::International)
+                .into_owned();
+            let cc = number.country_code;
+            let nsn = rlibphonenumber::get_national_significant_number_owned(&number);
+            if formatted.strip_prefix(&format!("+{cc} ")) == Some(nsn.as_str()) {
+                format_international_fallback(&number, &nsn).unwrap_or(formatted)
+            } else {
+                formatted
+            }
+        }
         Err(_) => candidate,
     };
     PHONE_CACHE.with(|cache| {
@@ -248,5 +292,13 @@ mod tests {
     fn pn_formats_internationally_when_unsaved() {
         let title = contact_display_title("5511999887766@s.whatsapp.net", "Maria", false);
         assert_eq!(title, "~ Maria (+55 11 99988-7766)");
+    }
+
+    #[test]
+    fn intl_phone_formats_legacy_and_standard_international_numbers() {
+        assert_eq!(super::intl_phone("559188229771"), "+55 91 8822-9771");
+        assert_eq!(super::intl_phone("5511999887766"), "+55 11 99988-7766");
+        assert_eq!(super::intl_phone("554420181218"), "+55 44 2018-1218");
+        assert_eq!(super::intl_phone("16505550100"), "+1 650-555-0100");
     }
 }
