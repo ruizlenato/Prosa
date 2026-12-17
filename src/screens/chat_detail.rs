@@ -9,6 +9,7 @@ use crate::screens::{
     image, intl_phone, jid_phone, layer_fill, secondary_text, sender_color,
 };
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Foundation::Uri;
@@ -2969,11 +2970,18 @@ fn composer_icon_button(glyph: &str, col: i32, right_margin: f64, scheme: ColorS
         .into()
 }
 
+fn printable_type_to_focus_char(code_unit: u16) -> Option<char> {
+    let ch = char::from_u32(u32::from(code_unit))?;
+    (!ch.is_control()).then_some(ch)
+}
+
 #[derive(Clone)]
 struct MessageComposerProps {
     chat_jid: String,
     reply_to: Option<QuotedMessage>,
-    reply_focus_gen: u64,
+    composer_focus_gen: u64,
+    typed_char_event: Option<(u64, char)>,
+    focused_flag: Arc<AtomicBool>,
     on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
     on_cancel_reply: Callback<()>,
     scheme: ColorScheme,
@@ -2983,7 +2991,8 @@ impl PartialEq for MessageComposerProps {
     fn eq(&self, other: &Self) -> bool {
         self.chat_jid == other.chat_jid
             && self.reply_to == other.reply_to
-            && self.reply_focus_gen == other.reply_focus_gen
+            && self.composer_focus_gen == other.composer_focus_gen
+            && self.typed_char_event == other.typed_char_event
             && self.scheme == other.scheme
     }
 }
@@ -3002,6 +3011,7 @@ struct MessageComposer {
     drafts: std::collections::HashMap<String, String>,
     input_ref: ElementRef<TextBox>,
     last_focus_gen: u64,
+    last_typed_gen: u64,
     _focus_timer: Option<ComponentTimer>,
 }
 
@@ -3009,14 +3019,17 @@ impl Component for MessageComposer {
     type Input = MessageComposerProps;
     type Message = ComposerMessage;
 
-    fn create(input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         Self {
             chat_jid: input.chat_jid.clone(),
             draft: String::new(),
             drafts: std::collections::HashMap::new(),
             input_ref: ElementRef::new(),
-            last_focus_gen: input.reply_focus_gen,
-            _focus_timer: None,
+            last_focus_gen: input.composer_focus_gen,
+            last_typed_gen: input.typed_char_event.map_or(0, |(generation, _)| generation),
+            _focus_timer: Some(
+                context.set_timeout(Duration::from_millis(60), ComposerMessage::FocusInput),
+            ),
         }
     }
 
@@ -3030,8 +3043,14 @@ impl Component for MessageComposer {
             self.chat_jid = input.chat_jid.clone();
             self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
         }
-        if input.reply_focus_gen != self.last_focus_gen {
-            self.last_focus_gen = input.reply_focus_gen;
+        if let Some((generation, ch)) = input.typed_char_event {
+            if generation != self.last_typed_gen {
+                self.last_typed_gen = generation;
+                self.draft.push(ch);
+            }
+        }
+        if input.composer_focus_gen != self.last_focus_gen {
+            self.last_focus_gen = input.composer_focus_gen;
             let _ = self.input_ref.request_focus();
             self._focus_timer =
                 Some(context.set_timeout(Duration::from_millis(60), ComposerMessage::FocusInput));
@@ -3072,11 +3091,19 @@ impl Component for MessageComposer {
         let has_reply = input.reply_to.is_some();
 
         let key_sender = context.sender();
+        let got_focus_flag = Arc::clone(&input.focused_flag);
+        let lost_focus_flag = Arc::clone(&input.focused_flag);
         let message_input = Border::new()
             .background(Color::transparent())
             .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Center)
+            .on_got_focus(move |_info: FocusEventInfo| {
+                got_focus_flag.store(true, Ordering::Release);
+            })
+            .on_lost_focus(move |_info: FocusEventInfo| {
+                lost_focus_flag.store(false, Ordering::Release);
+            })
             .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
                 if info.key == VirtualKey::ENTER && !info.modifiers.contains(InputModifiers::SHIFT) {
                     let _ = key_sender.send(ComposerMessage::Submit);
@@ -3277,7 +3304,10 @@ pub fn chat_detail(
     on_open_media: &Callback<String>,
     on_send_text: &Callback<(String, String, Option<QuotedMessage>)>,
     reply_to: Option<&QuotedMessage>,
-    reply_focus_gen: u64,
+    composer_focus_gen: u64,
+    typed_char_event: Option<(u64, char)>,
+    composer_focused: &Arc<AtomicBool>,
+    on_type_to_focus: &Callback<char>,
     on_reply: &Callback<QuotedMessage>,
     on_cancel_reply: &Callback<()>,
     chat_jid: &str,
@@ -3379,20 +3409,37 @@ pub fn chat_detail(
             View::component::<MessageComposer>(MessageComposerProps {
                 chat_jid: chat_jid.to_string(),
                 reply_to: reply_to.cloned(),
-                reply_focus_gen,
+                composer_focus_gen,
+                typed_char_event,
+                focused_flag: Arc::clone(composer_focused),
                 on_send_text: on_send_text.clone(),
                 on_cancel_reply: on_cancel_reply.clone(),
                 scheme,
             })
         };
 
-        Grid::new()
+        let pane_focused = Arc::clone(composer_focused);
+        let type_to_focus = on_type_to_focus.clone();
+        let pane_grid = Grid::new()
             .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
             .background(chat_canvas_background(scheme))
+            .children((header, messages_list, input_bar));
+        Border::new()
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Stretch)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((header, messages_list, input_bar))
+            .on_character_received(RoutedCallback::new(move |info: CharacterEventInfo| {
+                if admins_only || pane_focused.load(Ordering::Acquire) {
+                    return false;
+                }
+                if let Some(ch) = printable_type_to_focus_char(info.character) {
+                    type_to_focus.call(ch);
+                    true
+                } else {
+                    false
+                }
+            }))
+            .content(pane_grid)
             .into()
     } else {
         Border::new()
@@ -3843,5 +3890,17 @@ mod tests {
         info.is_middle_button_pressed = false;
         info.is_right_button_pressed = true;
         assert!(!is_primary_press(&info));
+    }
+
+    #[test]
+    fn printable_type_to_focus_char_filters_control_and_surrogate_code_units() {
+        assert_eq!(printable_type_to_focus_char(b'a' as u16), Some('a'));
+        assert_eq!(printable_type_to_focus_char(0x00E7), Some('ç'));
+        assert_eq!(printable_type_to_focus_char(b' ' as u16), Some(' '));
+        assert_eq!(printable_type_to_focus_char(0x0D), None);
+        assert_eq!(printable_type_to_focus_char(0x1B), None);
+        assert_eq!(printable_type_to_focus_char(0x08), None);
+        assert_eq!(printable_type_to_focus_char(0x03), None);
+        assert_eq!(printable_type_to_focus_char(0xD800), None);
     }
 }

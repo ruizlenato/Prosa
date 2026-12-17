@@ -1,6 +1,7 @@
 use crate::components::assets::default_avatar_uri;
 use crate::protocol::models::{ChatListItem, MessageItem, QuotedMessage, TypingParticipant};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use crate::screens::chat_detail;
 use crate::screens::chat_list;
@@ -76,6 +77,7 @@ pub enum HomeMessage {
     DragMove { x: f64, pressed: bool },
     StartReply(QuotedMessage),
     CancelReply,
+    TypeToFocus(char),
 }
 
 pub struct HomeScreen {
@@ -84,7 +86,9 @@ pub struct HomeScreen {
     search_text: String,
     selected_chat: Option<String>,
     reply_by_chat: HashMap<String, QuotedMessage>,
-    reply_focus_gen: u64,
+    composer_focus_gen: u64,
+    typed_char_event: Option<(u64, char)>,
+    composer_focused: Arc<AtomicBool>,
     lightbox_message_id: Option<String>,
     left_panel_ratio: f64,
     panel_width: f64,
@@ -110,7 +114,9 @@ impl Component for HomeScreen {
             search_text: String::new(),
             selected_chat: None,
             reply_by_chat: HashMap::new(),
-            reply_focus_gen: 0,
+            composer_focus_gen: 0,
+            typed_char_event: None,
+            composer_focused: Arc::new(AtomicBool::new(false)),
             lightbox_message_id: None,
             left_panel_ratio: input.left_panel_ratio,
             panel_width: 852.0,
@@ -144,6 +150,9 @@ impl Component for HomeScreen {
             HomeMessage::SelectChat(jid) => {
                 self.selected_chat = Some(jid.clone());
                 self.lightbox_message_id = None;
+                self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
+                self.typed_char_event = None;
+                self.composer_focused.store(false, Ordering::Release);
                 (self.on_chat_selected).call(jid);
             }
             HomeMessage::OpenMedia(message_id) => {
@@ -206,13 +215,17 @@ impl Component for HomeScreen {
             HomeMessage::StartReply(quoted) => {
                 if let Some(ref jid) = self.selected_chat {
                     self.reply_by_chat.insert(jid.clone(), quoted);
-                    self.reply_focus_gen = self.reply_focus_gen.wrapping_add(1);
+                    self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
                 }
             }
             HomeMessage::CancelReply => {
                 if let Some(ref jid) = self.selected_chat {
                     self.reply_by_chat.remove(jid);
                 }
+            }
+            HomeMessage::TypeToFocus(ch) => {
+                self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
+                self.typed_char_event = Some((self.composer_focus_gen, ch));
             }
         }
     }
@@ -252,6 +265,7 @@ impl Component for HomeScreen {
             .and_then(|jid| self.reply_by_chat.get(jid));
         let on_reply = context.callback(HomeMessage::StartReply);
         let on_cancel_reply = context.callback(|_| HomeMessage::CancelReply);
+        let on_type_to_focus = context.callback(HomeMessage::TypeToFocus);
 
         let content: View = if self.selected_nav == "channels" {
             let active: &[ChatListItem] = &input.channel_list;
@@ -312,7 +326,10 @@ impl Component for HomeScreen {
                 &on_open_media,
                 &input.on_send_text,
                 active_reply,
-                self.reply_focus_gen,
+                self.composer_focus_gen,
+                self.typed_char_event,
+                &self.composer_focused,
+                &on_type_to_focus,
                 &on_reply,
                 &on_cancel_reply,
                 self.selected_chat.as_deref().unwrap_or_default(),
@@ -400,7 +417,10 @@ impl Component for HomeScreen {
                 &on_open_media,
                 &input.on_send_text,
                 active_reply,
-                self.reply_focus_gen,
+                self.composer_focus_gen,
+                self.typed_char_event,
+                &self.composer_focused,
+                &on_type_to_focus,
                 &on_reply,
                 &on_cancel_reply,
                 self.selected_chat.as_deref().unwrap_or_default(),
