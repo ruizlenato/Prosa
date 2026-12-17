@@ -9,7 +9,23 @@ use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::http::{HttpClient, UreqHttpClient};
 use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::types::events::{Event, EventHandler};
-use whatsapp_rust::{Client, Jid, wacore::store::DevicePropsOverride};
+use whatsapp_rust::proto_helpers::MessageBuilderExt;
+use whatsapp_rust::wacore::libsignal::protocol::SignalProtocolError;
+use whatsapp_rust::wacore::request::IqError as CoreIqError;
+use whatsapp_rust::wacore::send::{
+    DeviceIdentityError, DmStanzaError, GroupStanzaError, PairwiseRetryError, PeerStanzaError,
+    SessionSetupError,
+};
+use whatsapp_rust::wacore::store::cache::CacheError;
+use whatsapp_rust::wacore::store::error::StoreError;
+use whatsapp_rust::wacore::store::signal_cache::{IdentityPersistenceError, SenderKeyCacheError};
+use whatsapp_rust::wacore_binary::JidExt;
+use whatsapp_rust::waproto::protobuf::DecodeError;
+use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{
+    Client, Freshness, GroupError, IqError, Jid, SendError, SendOptions, SendRequest,
+    wacore::store::DevicePropsOverride,
+};
 
 use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
@@ -41,6 +57,192 @@ pub(crate) fn normalize_outgoing_text(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn classify_send_internal_error(
+    source: &(dyn std::error::Error + Send + Sync + 'static),
+) -> &'static str {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(source);
+    let mut depth = 0usize;
+    while let Some(err) = cur {
+        if let Some(group_err) = err.downcast_ref::<GroupStanzaError>() {
+            return match group_err {
+                GroupStanzaError::DeviceIdentity(_) => "internal_group_stanza_device_identity",
+                GroupStanzaError::Resolver(_) => "internal_group_stanza_resolver",
+                GroupStanzaError::MissingDistributionTargets => {
+                    "internal_group_stanza_missing_distribution_targets"
+                }
+                GroupStanzaError::MissingResolvedAddress => {
+                    "internal_group_stanza_missing_resolved_address"
+                }
+                GroupStanzaError::SessionSetup(_) => "internal_group_stanza_session_setup",
+                GroupStanzaError::RequiredDistribution(_) => {
+                    "internal_group_stanza_required_distribution"
+                }
+                GroupStanzaError::SenderKeyCreation(_) => {
+                    "internal_group_stanza_sender_key_creation"
+                }
+                GroupStanzaError::GroupEncrypt(_) => "internal_group_stanza_group_encrypt",
+                _ => "internal_group_stanza_other",
+            };
+        }
+        if err.downcast_ref::<SignalProtocolError>().is_some() {
+            return "internal_signal_protocol";
+        }
+        if err.downcast_ref::<SessionSetupError>().is_some() {
+            return "internal_session_setup";
+        }
+        if err.downcast_ref::<DeviceIdentityError>().is_some() {
+            return "internal_device_identity";
+        }
+        if err.downcast_ref::<GroupError>().is_some() {
+            return "internal_group_error";
+        }
+        if err.downcast_ref::<StoreError>().is_some() {
+            return "internal_store_error";
+        }
+        if err.downcast_ref::<CacheError>().is_some() {
+            return "internal_cache_error";
+        }
+        if err.downcast_ref::<SenderKeyCacheError>().is_some() {
+            return "internal_sender_key_cache_error";
+        }
+        if err.downcast_ref::<IdentityPersistenceError>().is_some() {
+            return "internal_identity_persistence_error";
+        }
+        if err.downcast_ref::<IqError>().is_some() || err.downcast_ref::<CoreIqError>().is_some() {
+            return "internal_iq_error";
+        }
+        if err.downcast_ref::<DmStanzaError>().is_some() {
+            return "internal_dm_stanza_error";
+        }
+        if err.downcast_ref::<PeerStanzaError>().is_some() {
+            return "internal_peer_stanza_error";
+        }
+        if err.downcast_ref::<PairwiseRetryError>().is_some() {
+            return "internal_pairwise_retry_error";
+        }
+        if err.downcast_ref::<DecodeError>().is_some() {
+            return "internal_proto_decode_error";
+        }
+        if err.downcast_ref::<std::io::Error>().is_some() {
+            return "internal_io_error";
+        }
+
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower == "lid not set, cannot send to group" {
+            return "internal_missing_own_lid_for_group";
+        } else if lower == "connection changed while preparing group message" {
+            return "internal_connection_changed_during_group_prepare";
+        } else if lower.contains("device-list refresh left no valid devices") {
+            return "internal_empty_device_list_for_user";
+        } else if lower.contains("device registry") {
+            return "internal_device_registry_conflict";
+        } else if lower == "unchecked device response was stale" {
+            return "internal_stale_device_response";
+        } else if lower.contains("ownership") || lower.contains("maintenance") {
+            return "internal_device_maintenance_or_ownership";
+        } else if lower.contains("adv")
+            || lower.contains("primary identity")
+            || lower.contains("companion device")
+            || lower.contains("account alias")
+            || lower.contains("device topology")
+            || lower.contains("hosted list")
+            || lower.contains("hosted identity")
+        {
+            return "internal_device_sync_adv";
+        } else if lower.contains("prekey")
+            || lower.contains("pre-key")
+            || lower.contains("pre key")
+        {
+            return "internal_prekey_fetch";
+        } else if lower.contains("sender key") || lower.contains("sender-key") {
+            return "internal_sender_key";
+        } else if lower.contains("session establishment") {
+            return "internal_session_ensure_abandoned";
+        } else if lower.contains("proven peer") || lower.contains("peer identity") {
+            return "internal_peer_session";
+        } else if lower.contains("shared group query") {
+            return "internal_shared_group_query";
+        } else if lower.contains("group-direct") {
+            return "internal_group_direct";
+        } else if lower.contains("group history") {
+            return "internal_group_history";
+        } else if lower.contains("group repair") {
+            return "internal_group_repair";
+        } else if lower.contains("sqlite") || lower.contains("database") || lower.contains("sql") {
+            return "internal_sqlite";
+        } else if lower.contains("timeout") || lower.contains("timed out") {
+            return "internal_timeout";
+        } else if lower.contains("not connected") || lower.contains("disconnect") {
+            return "internal_not_connected";
+        } else if lower.contains("mapping") || lower.contains("lid") {
+            return "internal_lid_mapping";
+        } else if lower.contains("device") {
+            return "internal_device_other";
+        } else if lower.contains("group") {
+            return "internal_group_other";
+        } else if lower.contains("session") {
+            return "internal_session_other";
+        }
+
+        depth += 1;
+        if depth >= 8 {
+            break;
+        }
+        cur = err.source();
+    }
+    "internal_other"
+}
+
+fn error_chain_depth(err: &(dyn std::error::Error + 'static)) -> usize {
+    let mut depth = 0usize;
+    let mut cur = Some(err);
+    while let Some(node) = cur {
+        depth += 1;
+        if depth >= 16 {
+            break;
+        }
+        cur = node.source();
+    }
+    depth
+}
+
+fn classify_send_error(err: &SendError) -> (&'static str, Option<u16>) {
+    match err {
+        SendError::NotLoggedIn => ("not_logged_in", None),
+        SendError::Iq(IqError::ServerError { code, .. }) => ("iq_server_error", Some(*code)),
+        SendError::Iq(IqError::Timeout) => ("iq_timeout", None),
+        SendError::Iq(IqError::NotConnected) => ("iq_not_connected", None),
+        SendError::Iq(IqError::Disconnected(_)) => ("iq_disconnected", None),
+        SendError::Iq(IqError::Socket(_)) => ("iq_socket", None),
+        SendError::Iq(IqError::EncryptSend(_)) => ("iq_encrypt_send", None),
+        SendError::Iq(IqError::ClientState(_)) => ("iq_client_state", None),
+        SendError::Iq(_) => ("iq_other", None),
+        SendError::Client(_) => ("client", None),
+        SendError::InvalidRequest(_) => ("invalid_request", None),
+        SendError::PrimaryDeviceRejected(_) => ("primary_device_rejected", None),
+        SendError::NoRecipientDevice(_) => ("no_recipient_device", None),
+        SendError::SenderKeyCache(_) => ("sender_key_cache", None),
+        SendError::Store(_) => ("store", None),
+        SendError::SignalMaintenance(_) => ("signal_maintenance", None),
+        SendError::Internal(source) => (classify_send_internal_error(source.as_ref()), None),
+        _ => ("other", None),
+    }
+}
+
+fn should_retry_send_with_refresh(err: &SendError, is_group: bool) -> bool {
+    match err {
+        SendError::PrimaryDeviceRejected(_) | SendError::NoRecipientDevice(_) => true,
+        SendError::Iq(IqError::ServerError { code, .. }) => {
+            is_group && !matches!(code, 401 | 403 | 404)
+        }
+        SendError::Iq(IqError::Timeout)
+        | SendError::SenderKeyCache(_)
+        | SendError::SignalMaintenance(_)
+        | SendError::Internal(_) => is_group,
+        _ => false,
     }
 }
 
@@ -2262,11 +2464,40 @@ impl Worker {
         };
         let session = self.session_gen;
         let cmd_tx = self.cmd_tx.clone();
+        let is_group = parsed_jid.is_group();
         tokio::spawn(async move {
-            let message_id = match client.send_text(parsed_jid, trimmed.clone()).await {
+            let started = Instant::now();
+            let mut retried = false;
+            let result = match client.send_text(parsed_jid.clone(), trimmed.clone()).await {
+                Ok(res) => Ok(res),
+                Err(err) if should_retry_send_with_refresh(&err, is_group) => {
+                    retried = true;
+                    let options = SendOptions::default()
+                        .with_group_metadata_freshness(Freshness::Refresh)
+                        .with_device_freshness(Freshness::Refresh);
+                    let request = SendRequest::new(&parsed_jid, wa::Message::text(trimmed.clone()))
+                        .with_options(options);
+                    client.send(request).await
+                }
+                Err(err) => Err(err),
+            };
+            let message_id = match result {
                 Ok(res) => Some(res.message_id.to_string()),
-                Err(_) => {
-                    tracing::warn!("Failed to send text message");
+                Err(err) => {
+                    let (kind, iq_code) = classify_send_error(&err);
+                    let has_own_lid = client.lid().is_some();
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let chain_depth = error_chain_depth(&err);
+                    tracing::warn!(
+                        kind,
+                        iq_code,
+                        is_group,
+                        retried,
+                        has_own_lid,
+                        elapsed_ms,
+                        chain_depth,
+                        "Failed to send text message"
+                    );
                     None
                 }
             };
@@ -2759,5 +2990,66 @@ mod tests {
         );
         let too_long = "a".repeat(MAX_OUTGOING_TEXT_BYTES + 1);
         assert_eq!(normalize_outgoing_text(&too_long), None);
+    }
+
+    #[test]
+    fn classify_send_error_and_retry_predicate_match_expected_variants() {
+        let not_logged_in = SendError::NotLoggedIn;
+        assert_eq!(classify_send_error(&not_logged_in), ("not_logged_in", None));
+        assert!(!should_retry_send_with_refresh(&not_logged_in, true));
+        assert!(!should_retry_send_with_refresh(&not_logged_in, false));
+
+        let iq_timeout = SendError::Iq(IqError::Timeout);
+        assert_eq!(classify_send_error(&iq_timeout), ("iq_timeout", None));
+        assert!(should_retry_send_with_refresh(&iq_timeout, true));
+        assert!(!should_retry_send_with_refresh(&iq_timeout, false));
+
+        let iq_not_connected = SendError::Iq(IqError::NotConnected);
+        assert_eq!(classify_send_error(&iq_not_connected), ("iq_not_connected", None));
+        assert!(!should_retry_send_with_refresh(&iq_not_connected, true));
+        assert!(!should_retry_send_with_refresh(&iq_not_connected, false));
+
+        let invalid_req = SendError::InvalidRequest("bad target".into());
+        assert_eq!(classify_send_error(&invalid_req), ("invalid_request", None));
+        assert!(!should_retry_send_with_refresh(&invalid_req, true));
+        assert!(!should_retry_send_with_refresh(&invalid_req, false));
+
+        let missing_targets = SendError::Internal(Box::new(GroupStanzaError::MissingDistributionTargets));
+        assert_eq!(
+            classify_send_error(&missing_targets),
+            ("internal_group_stanza_missing_distribution_targets", None)
+        );
+        assert!(should_retry_send_with_refresh(&missing_targets, true));
+
+        #[derive(Debug)]
+        struct OpaqueError;
+        impl std::fmt::Display for OpaqueError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("opaque")
+            }
+        }
+        impl std::error::Error for OpaqueError {}
+
+        let unknown_internal = SendError::Internal(Box::new(OpaqueError));
+        assert_eq!(classify_send_error(&unknown_internal), ("internal_other", None));
+        assert!(should_retry_send_with_refresh(&unknown_internal, true));
+
+        #[derive(Debug)]
+        struct WrappedIoError(std::io::Error);
+        impl std::fmt::Display for WrappedIoError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("outer wrapper")
+            }
+        }
+        impl std::error::Error for WrappedIoError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let nested_io = SendError::Internal(Box::new(WrappedIoError(std::io::Error::other(
+            "inner",
+        ))));
+        assert_eq!(classify_send_error(&nested_io), ("internal_io_error", None));
     }
 }

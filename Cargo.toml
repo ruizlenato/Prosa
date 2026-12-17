@@ -10,11 +10,12 @@ rust-version = "1.95"
 [dependencies]
 windows-reactor = "0.101"
 windows-composition = { version = "0.101", default-features = false, features = ["reactor"] }
-whatsapp-rust = { version = "0.8", default-features = false, features = [
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bc3493043c16783deb6971f81d81a66936fe8b31", default-features = false, features = [
     "tokio-runtime",
     "tokio-transport",
     "ureq-client",
     "sqlite-storage",
+    "ring",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 qrcode = { version = "0.15", features = ["image"] }
