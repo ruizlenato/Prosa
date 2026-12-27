@@ -1,12 +1,17 @@
 // SQLCipher encrypted local store with key verification adapted from ZapFast (MIT License).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use whatsapp_rust::wacore::proto_helpers::MessageExt;
+use whatsapp_rust::waproto::whatsapp as wa;
 use zeroize::Zeroizing;
+
+const MAX_MEDIA_META_CACHE: usize = 4096;
 
 use super::contacts::phone_digits_from_jid;
 use super::models::{
@@ -48,6 +53,7 @@ impl From<std::io::Error> for StoreError {
 
 pub struct Store {
     conn: Connection,
+    media_meta_cache: RefCell<HashMap<String, Option<super::media::MediaMeta>>>,
 }
 
 fn key_literal(key: &[u8; 32]) -> Zeroizing<String> {
@@ -92,7 +98,10 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            media_meta_cache: RefCell::new(HashMap::new()),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -110,7 +119,8 @@ impl Store {
                 unread_count INTEGER NOT NULL DEFAULT 0,
                 read_through INTEGER,
                 participant_count INTEGER,
-                admins_only INTEGER NOT NULL DEFAULT 0
+                admins_only INTEGER NOT NULL DEFAULT 0,
+                last_message_id TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -180,6 +190,7 @@ impl Store {
         self.ensure_contact_columns()?;
         self.clean_group_sender_push_names()?;
         self.clean_paired_media_duplicates()?;
+        self.backfill_chat_last_message_id()?;
         Ok(())
     }
 
@@ -198,6 +209,28 @@ impl Store {
             self.conn
                 .execute("ALTER TABLE chats ADD COLUMN admins_only INTEGER NOT NULL DEFAULT 0", [])?;
         }
+        if !existing.iter().any(|name| name == "last_message_id") {
+            self.conn
+                .execute("ALTER TABLE chats ADD COLUMN last_message_id TEXT", [])?;
+        }
+        Ok(())
+    }
+
+    fn backfill_chat_last_message_id(&self) -> Result<(), StoreError> {
+        if self.get_meta("chats_last_message_id_v1").is_some() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE chats
+             SET last_message_id = (
+                 SELECT m.id FROM messages m
+                 WHERE m.chat_jid = chats.jid
+                 ORDER BY m.timestamp DESC, m.id DESC
+                 LIMIT 1
+             )",
+            [],
+        )?;
+        self.set_meta("chats_last_message_id_v1", "1")?;
         Ok(())
     }
 
@@ -308,6 +341,20 @@ impl Store {
                 self.conn
                     .execute("DELETE FROM messages WHERE id = ?1", params![id])?;
             }
+            if !duplicate_ids.is_empty() {
+                self.conn.execute(
+                    "UPDATE chats
+                     SET last_message_id = (
+                         SELECT m.id FROM messages m
+                         WHERE m.chat_jid = chats.jid
+                         ORDER BY m.timestamp DESC, m.id DESC
+                         LIMIT 1
+                     )
+                     WHERE last_message_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = chats.last_message_id)",
+                    [],
+                )?;
+            }
             self.set_meta("paired_media_dedup_v1", "1")?;
             Ok(())
         })();
@@ -316,6 +363,7 @@ impl Store {
             Ok(()) => {
                 self.conn.execute_batch("RELEASE paired_media_dedup")?;
                 if !duplicate_ids.is_empty() {
+                    self.media_meta_cache.borrow_mut().clear();
                     tracing::info!(
                         removed = duplicate_ids.len(),
                         "Removed duplicate paired media message rows"
@@ -400,13 +448,7 @@ impl Store {
                 COALESCE(c.admins_only, 0)
             FROM chats c
             LEFT JOIN contacts ct ON ct.jid = c.jid
-            LEFT JOIN messages m ON m.id = (
-                SELECT m2.id
-                FROM messages m2
-                WHERE m2.chat_jid = c.jid
-                ORDER BY m2.timestamp DESC, m2.id DESC
-                LIMIT 1
-            )
+            LEFT JOIN messages m ON m.id = c.last_message_id
             LEFT JOIN contacts sct ON sct.jid = m.sender_jid
             WHERE c.archived = 0
               AND c.jid NOT LIKE '%@newsletter'
@@ -415,7 +457,7 @@ impl Store {
             ORDER BY c.pinned DESC, c.last_message_time DESC, c.jid ASC
         ";
 
-        let Ok(mut stmt) = self.conn.prepare(sql) else {
+        let Ok(mut stmt) = self.conn.prepare_cached(sql) else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map([], |row| {
@@ -481,37 +523,158 @@ impl Store {
 
     pub fn has_messages_before(&self, chat_jid: &str, before_ts: i64, before_id: &str) -> bool {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT EXISTS(
                     SELECT 1 FROM messages
                     WHERE chat_jid = ?1
                       AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))
                     LIMIT 1
                 )",
-                params![chat_jid, before_ts, before_id],
-                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![chat_jid, before_ts, before_id], |row| {
+                    row.get::<_, i64>(0).map(|v| v != 0)
+                })
+                .ok()
+            })
             .unwrap_or(false)
     }
 
     pub fn get_oldest_message_anchor(&self, chat_jid: &str) -> Option<(String, bool, i64)> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, is_from_me, timestamp FROM messages
                  WHERE chat_jid = ?1
                  ORDER BY timestamp ASC, id ASC
                  LIMIT 1",
-                params![chat_jid],
-                |row| {
-                    let id: String = row.get(0)?;
-                    let from_me: i64 = row.get(1)?;
-                    let ts: i64 = row.get(2)?;
-                    Ok((id, from_me != 0, ts))
-                },
             )
+            .ok()?
+            .query_row(params![chat_jid], |row| {
+                let id: String = row.get(0)?;
+                let from_me: i64 = row.get(1)?;
+                let ts: i64 = row.get(2)?;
+                Ok((id, from_me != 0, ts))
+            })
             .optional()
             .ok()
             .flatten()
+    }
+
+    fn invalidate_media_meta(&self, message_id: &str) {
+        self.media_meta_cache.borrow_mut().remove(message_id);
+    }
+
+    fn get_or_decode_media_meta(
+        &self,
+        message_id: &str,
+        media_type: &str,
+        raw_proto: &[u8],
+        decoded_slot: &mut Option<wa::Message>,
+    ) -> Option<super::media::MediaMeta> {
+        if let Some(cached) = self.media_meta_cache.borrow().get(message_id) {
+            return cached.clone();
+        }
+        if decoded_slot.is_none() {
+            *decoded_slot = whatsapp_rust::waproto::codec::message_decode(raw_proto).ok();
+        }
+        let meta = decoded_slot
+            .as_ref()
+            .and_then(|msg| super::media::inspect_media_message(message_id, media_type, msg));
+        let mut cache = self.media_meta_cache.borrow_mut();
+        if cache.len() >= MAX_MEDIA_META_CACHE {
+            cache.clear();
+        }
+        cache.insert(message_id.to_string(), meta.clone());
+        meta
+    }
+
+    fn extract_quoted_preview_uri_cached(
+        &self,
+        quoted_message_id: &str,
+        quoted_media_type: &str,
+        reply_raw_proto: Option<&[u8]>,
+        decoded_reply: &mut Option<wa::Message>,
+        quoted_raw_proto: Option<&[u8]>,
+    ) -> Option<String> {
+        if quoted_media_type != "image" && quoted_media_type != "video" {
+            return None;
+        }
+        if let Some(raw) = quoted_raw_proto {
+            let mut decoded_quoted = None;
+            let meta = if quoted_message_id.is_empty() {
+                whatsapp_rust::waproto::codec::message_decode(raw)
+                    .ok()
+                    .and_then(|msg| {
+                        super::media::inspect_media_message(
+                            quoted_message_id,
+                            quoted_media_type,
+                            &msg,
+                        )
+                    })
+            } else {
+                self.get_or_decode_media_meta(
+                    quoted_message_id,
+                    quoted_media_type,
+                    raw,
+                    &mut decoded_quoted,
+                )
+            };
+            if let Some(meta) = meta {
+                if meta.is_view_once {
+                    return None;
+                }
+                if meta.kind == super::media::MediaKind::Image
+                    && let Some(uri) = super::media::cached_media_uri(
+                        super::media::MediaKind::Image,
+                        &meta.cache_key,
+                    )
+                {
+                    return Some(uri);
+                }
+                if let Some(thumb) = meta.jpeg_thumbnail.as_deref()
+                    && let Some(uri) = super::media::ensure_thumbnail_uri(&meta.cache_key, thumb)
+                {
+                    return Some(uri);
+                }
+            }
+        }
+        if decoded_reply.is_none() {
+            let reply_raw = reply_raw_proto?;
+            *decoded_reply = whatsapp_rust::waproto::codec::message_decode(reply_raw).ok();
+        }
+        let qm = decoded_reply
+            .as_ref()?
+            .context_info()?
+            .quoted_message
+            .as_option()?;
+        let fallback_id = if quoted_message_id.is_empty() {
+            "q_quote".to_string()
+        } else {
+            format!("q_{quoted_message_id}")
+        };
+        let meta = super::media::inspect_media_message(&fallback_id, quoted_media_type, qm)?;
+        if meta.is_view_once {
+            return None;
+        }
+        if quoted_media_type == "image" {
+            return super::media::cached_media_uri(
+                super::media::MediaKind::Image,
+                &meta.cache_key,
+            )
+            .or_else(|| {
+                meta.jpeg_thumbnail
+                    .as_deref()
+                    .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
+            });
+        }
+        if quoted_media_type == "video" {
+            return meta
+                .jpeg_thumbnail
+                .as_deref()
+                .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b));
+        }
+        None
     }
 
     fn query_messages_desc(
@@ -667,7 +830,7 @@ impl Store {
             "
         };
 
-        let Ok(mut stmt) = self.conn.prepare(sql) else {
+        let Ok(mut stmt) = self.conn.prepare_cached(sql) else {
             return Vec::new();
         };
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MessageItem> {
@@ -692,28 +855,7 @@ impl Store {
             let is_deleted = row.get::<_, i64>(12)? != 0;
             let sticker_proto: Option<Vec<u8>> = row.get(20)?;
             let quoted_proto: Option<Vec<u8>> = row.get(21)?;
-            let has_quote = quoted_message_id.as_deref().is_some_and(|s| !s.is_empty())
-                || quoted_text.as_deref().is_some_and(|s| !s.is_empty())
-                || !quoted_media_type.is_empty();
-            let quoted = has_quote.then(|| {
-                let qid = quoted_message_id.unwrap_or_default();
-                let thumb_uri = super::media::extract_quoted_preview_uri(
-                    &qid,
-                    &quoted_media_type,
-                    sticker_proto.as_deref(),
-                    quoted_proto.as_deref(),
-                );
-                QuotedMessage {
-                    message_id: qid,
-                    sender_jid: quoted_sender_jid,
-                    sender_name: sanitize_display_name(&quoted_sender_name),
-                    sender_saved: quoted_sender_saved,
-                    is_from_me: quoted_is_from_me,
-                    text_content: quoted_text,
-                    media_type: quoted_media_type,
-                    thumb_uri,
-                }
-            });
+            let mut decoded_reply: Option<wa::Message> = None;
             let mut text_content: Option<String> = row.get(5)?;
             let (sticker_uri, sticker_audio_uri, sticker_has_audio) =
                 if !is_deleted && media_type == "sticker" {
@@ -732,7 +874,12 @@ impl Store {
                 && matches!(media_type.as_str(), "image" | "video" | "audio")
             {
                 if let Some(raw) = sticker_proto.as_deref()
-                    && let Some(meta) = super::media::inspect_media_proto(&msg_id, &media_type, raw)
+                    && let Some(meta) = self.get_or_decode_media_meta(
+                        &msg_id,
+                        &media_type,
+                        raw,
+                        &mut decoded_reply,
+                    )
                 {
                     if text_content.is_none() && meta.caption.is_some() {
                         text_content = meta.caption.clone();
@@ -771,6 +918,29 @@ impl Store {
             } else {
                 None
             };
+            let has_quote = quoted_message_id.as_deref().is_some_and(|s| !s.is_empty())
+                || quoted_text.as_deref().is_some_and(|s| !s.is_empty())
+                || !quoted_media_type.is_empty();
+            let quoted = has_quote.then(|| {
+                let qid = quoted_message_id.unwrap_or_default();
+                let thumb_uri = self.extract_quoted_preview_uri_cached(
+                    &qid,
+                    &quoted_media_type,
+                    sticker_proto.as_deref(),
+                    &mut decoded_reply,
+                    quoted_proto.as_deref(),
+                );
+                QuotedMessage {
+                    message_id: qid,
+                    sender_jid: quoted_sender_jid,
+                    sender_name: sanitize_display_name(&quoted_sender_name),
+                    sender_saved: quoted_sender_saved,
+                    is_from_me: quoted_is_from_me,
+                    text_content: quoted_text,
+                    media_type: quoted_media_type,
+                    thumb_uri,
+                }
+            });
             Ok(MessageItem {
                 id: msg_id,
                 is_from_me,
@@ -890,24 +1060,25 @@ impl Store {
             .filter(|_| phone_digits_from_jid(&contact.jid).is_some())
             .or_else(|| phone_digits_from_jid(&contact.jid));
 
-        self.conn.execute(
-            "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, saved)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(jid) DO UPDATE SET
-                 full_name = COALESCE(excluded.full_name, contacts.full_name),
-                 first_name = COALESCE(excluded.first_name, contacts.first_name),
-                 push_name = COALESCE(excluded.push_name, contacts.push_name),
-                 phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
-                 saved = MAX(contacts.saved, excluded.saved)",
-            params![
+        self.conn
+            .prepare_cached(
+                "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, saved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(jid) DO UPDATE SET
+                     full_name = COALESCE(excluded.full_name, contacts.full_name),
+                     first_name = COALESCE(excluded.first_name, contacts.first_name),
+                     push_name = COALESCE(excluded.push_name, contacts.push_name),
+                     phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
+                     saved = MAX(contacts.saved, excluded.saved)",
+            )?
+            .execute(params![
                 contact.jid,
                 full_name,
                 first_name,
                 push_name,
                 phone_number,
                 i32::from(contact.saved),
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -917,14 +1088,15 @@ impl Store {
             return Ok(());
         }
         let phone_number = phone_digits_from_jid(jid);
-        self.conn.execute(
-            "INSERT INTO contacts (jid, push_name, phone_number, saved)
-             VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(jid) DO UPDATE SET
-                 push_name = excluded.push_name,
-                 phone_number = COALESCE(contacts.phone_number, excluded.phone_number)",
-            params![jid, clean, phone_number],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO contacts (jid, push_name, phone_number, saved)
+                 VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(jid) DO UPDATE SET
+                     push_name = excluded.push_name,
+                     phone_number = COALESCE(contacts.phone_number, excluded.phone_number)",
+            )?
+            .execute(params![jid, clean, phone_number])?;
         Ok(())
     }
 
@@ -934,14 +1106,15 @@ impl Store {
             return Ok(());
         }
         let phone_number = phone_digits_from_jid(jid);
-        self.conn.execute(
-            "INSERT INTO contacts (jid, verified_name, phone_number, saved)
-             VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(jid) DO UPDATE SET
-                 verified_name = excluded.verified_name,
-                 phone_number = COALESCE(contacts.phone_number, excluded.phone_number)",
-            params![jid, clean, phone_number],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO contacts (jid, verified_name, phone_number, saved)
+                 VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(jid) DO UPDATE SET
+                     verified_name = excluded.verified_name,
+                     phone_number = COALESCE(contacts.phone_number, excluded.phone_number)",
+            )?
+            .execute(params![jid, clean, phone_number])?;
         Ok(())
     }
 
@@ -1139,6 +1312,7 @@ impl Store {
                 "DELETE FROM message_receipts WHERE recipient_jid = ?1",
                 params![lid],
             )?;
+            self.refresh_chat_last_message(pn, false)?;
             Ok(())
         })();
         match res {
@@ -1155,15 +1329,57 @@ impl Store {
         }
     }
 
+    fn refresh_chat_last_message(
+        &self,
+        chat_jid: &str,
+        reset_time_if_empty: bool,
+    ) -> Result<(), StoreError> {
+        let latest: Option<(String, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, timestamp FROM messages
+                 WHERE chat_jid = ?1
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![chat_jid], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        match (latest, reset_time_if_empty) {
+            (Some((id, ts)), true) => {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE chats SET last_message_id = ?2, last_message_time = ?3 WHERE jid = ?1",
+                    )?
+                    .execute(params![chat_jid, id, ts])?;
+            }
+            (Some((id, ts)), false) => {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE chats SET last_message_id = ?2, last_message_time = MAX(last_message_time, ?3) WHERE jid = ?1",
+                    )?
+                    .execute(params![chat_jid, id, ts])?;
+            }
+            (None, true) => {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE chats SET last_message_id = NULL, last_message_time = 0 WHERE jid = ?1",
+                    )?
+                    .execute(params![chat_jid])?;
+            }
+            (None, false) => {
+                self.conn
+                    .prepare_cached("UPDATE chats SET last_message_id = NULL WHERE jid = ?1")?
+                    .execute(params![chat_jid])?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn chat_exists(&self, chat_jid: &str) -> bool {
         self.conn
-            .query_row(
-                "SELECT 1 FROM chats WHERE jid = ?1 LIMIT 1",
-                params![chat_jid],
-                |_| Ok(()),
-            )
-            .optional()
+            .prepare_cached("SELECT 1 FROM chats WHERE jid = ?1 LIMIT 1")
             .ok()
+            .and_then(|mut stmt| stmt.query_row(params![chat_jid], |_| Ok(())).optional().ok())
             .flatten()
             .is_some()
     }
@@ -1239,24 +1455,38 @@ impl Store {
         msg: &NewMessage,
         early_receipt: Option<(bool, bool)>,
     ) -> Result<bool, StoreError> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO chats (jid, name, muted, pinned, last_message_time, archived)
-             VALUES (?1, '', 0, 0, 0, 0)",
-            params![msg.chat_jid],
-        )?;
-        self.conn.execute(
-            "UPDATE chats SET last_message_time = MAX(last_message_time, ?1) WHERE jid = ?2",
-            params![msg.timestamp, msg.chat_jid],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived, last_message_id)
+                 VALUES (?1, '', 0, 0, ?2, 0, ?3)
+                 ON CONFLICT(jid) DO UPDATE SET
+                     last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
+                     last_message_id = CASE
+                         WHEN chats.last_message_id IS NULL THEN excluded.last_message_id
+                         WHEN excluded.last_message_time > COALESCE(
+                             (SELECT m.timestamp FROM messages m WHERE m.id = chats.last_message_id),
+                             -1
+                         ) THEN excluded.last_message_id
+                         WHEN excluded.last_message_time = COALESCE(
+                             (SELECT m.timestamp FROM messages m WHERE m.id = chats.last_message_id),
+                             -1
+                         ) AND excluded.last_message_id > chats.last_message_id THEN excluded.last_message_id
+                         ELSE chats.last_message_id
+                     END",
+            )?
+            .execute(params![msg.chat_jid, msg.timestamp, msg.id])?;
 
         let clean_push = sanitize_display_name(&msg.push_name);
-        let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO messages
-             (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, text_content,
-              message_type, media_type, timestamp, push_name, edited_at, raw_proto,
-              quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
+        let inserted = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO messages
+                 (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, text_content,
+                  message_type, media_type, timestamp, push_name, edited_at, raw_proto,
+                  quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            )?
+            .execute(params![
                 msg.id,
                 msg.chat_jid,
                 msg.sender_jid,
@@ -1274,36 +1504,42 @@ impl Store {
                 msg.quoted_sender_jid,
                 msg.quoted_text,
                 msg.quoted_media_type,
-            ],
-        )? > 0;
+            ])?
+            > 0;
 
         if !inserted {
             if msg.quoted_message_id.is_some()
                 || msg.quoted_text.is_some()
                 || msg.quoted_media_type.is_some()
             {
-                self.conn.execute(
-                    "UPDATE messages SET
-                         quoted_message_id = COALESCE(quoted_message_id, ?2),
-                         quoted_sender_jid = COALESCE(quoted_sender_jid, ?3),
-                         quoted_text = COALESCE(quoted_text, ?4),
-                         quoted_media_type = COALESCE(quoted_media_type, ?5)
-                     WHERE id = ?1",
-                    params![
+                self.conn
+                    .prepare_cached(
+                        "UPDATE messages SET
+                             quoted_message_id = COALESCE(quoted_message_id, ?2),
+                             quoted_sender_jid = COALESCE(quoted_sender_jid, ?3),
+                             quoted_text = COALESCE(quoted_text, ?4),
+                             quoted_media_type = COALESCE(quoted_media_type, ?5)
+                         WHERE id = ?1",
+                    )?
+                    .execute(params![
                         msg.id,
                         msg.quoted_message_id,
                         msg.quoted_sender_jid,
                         msg.quoted_text,
                         msg.quoted_media_type,
-                    ],
-                )?;
+                    ])?;
             }
             if msg.is_from_me {
-                self.conn.execute(
-                    "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
-                     is_read = MAX(is_read, ?3) WHERE id = ?1 AND is_from_me = 1",
-                    params![msg.id, i32::from(msg.is_delivered), i32::from(msg.is_read)],
-                )?;
+                self.conn
+                    .prepare_cached(
+                        "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+                         is_read = MAX(is_read, ?3) WHERE id = ?1 AND is_from_me = 1",
+                    )?
+                    .execute(params![
+                        msg.id,
+                        i32::from(msg.is_delivered),
+                        i32::from(msg.is_read),
+                    ])?;
             }
         }
 
@@ -1311,11 +1547,12 @@ impl Store {
             if msg.is_from_me && msg.chat_jid.ends_with("@g.us") {
                 let _ = self.recompute_group_receipt_for_message(&msg.chat_jid, &msg.id);
             } else if let Some((delivered, read)) = early_receipt {
-                self.conn.execute(
-                    "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
-                     is_read = MAX(is_read, ?3) WHERE id = ?1",
-                    params![msg.id, i32::from(delivered), i32::from(read)],
-                )?;
+                self.conn
+                    .prepare_cached(
+                        "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+                         is_read = MAX(is_read, ?3) WHERE id = ?1",
+                    )?
+                    .execute(params![msg.id, i32::from(delivered), i32::from(read)])?;
             }
         }
         Ok(inserted)
@@ -1470,6 +1707,7 @@ impl Store {
         )?;
         self.conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![chat_jid])?;
         self.conn.execute("DELETE FROM chats WHERE jid = ?1", params![chat_jid])?;
+        self.media_meta_cache.borrow_mut().clear();
         Ok(())
     }
 
@@ -1480,39 +1718,60 @@ impl Store {
         new_text: &str,
         edited_at: i64,
     ) -> Result<bool, StoreError> {
-        let updated = self.conn.execute(
-            "UPDATE messages SET text_content = ?3, edited_at = ?4
-             WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
-            params![target_id, chat_jid, new_text, edited_at],
-        )? > 0;
+        let updated = self
+            .conn
+            .prepare_cached(
+                "UPDATE messages SET text_content = ?3, edited_at = ?4
+                 WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
+            )?
+            .execute(params![target_id, chat_jid, new_text, edited_at])?
+            > 0;
         Ok(updated)
     }
 
     pub fn apply_message_revoke(&self, chat_jid: &str, target_id: &str) -> Result<bool, StoreError> {
-        let updated = self.conn.execute(
-            "UPDATE messages SET is_deleted = 1, text_content = NULL, raw_proto = NULL
-             WHERE id = ?1 AND chat_jid = ?2",
-            params![target_id, chat_jid],
-        )? > 0;
+        let updated = self
+            .conn
+            .prepare_cached(
+                "UPDATE messages SET is_deleted = 1, text_content = NULL, raw_proto = NULL
+                 WHERE id = ?1 AND chat_jid = ?2",
+            )?
+            .execute(params![target_id, chat_jid])?
+            > 0;
         if updated {
+            self.invalidate_media_meta(target_id);
             self.conn
-                .execute("DELETE FROM reactions WHERE message_id = ?1", params![target_id])?;
+                .prepare_cached("DELETE FROM reactions WHERE message_id = ?1")?
+                .execute(params![target_id])?;
         }
         Ok(updated)
     }
 
     pub fn delete_message(&self, chat_jid: &str, target_id: &str) -> Result<bool, StoreError> {
-        let deleted = self.conn.execute(
-            "DELETE FROM messages WHERE id = ?1 AND chat_jid = ?2",
-            params![target_id, chat_jid],
-        )? > 0;
+        let deleted = self
+            .conn
+            .prepare_cached("DELETE FROM messages WHERE id = ?1 AND chat_jid = ?2")?
+            .execute(params![target_id, chat_jid])?
+            > 0;
         if deleted {
+            self.invalidate_media_meta(target_id);
             self.conn
-                .execute("DELETE FROM reactions WHERE message_id = ?1", params![target_id])?;
-            self.conn.execute(
-                "DELETE FROM message_receipts WHERE message_id = ?1",
-                params![target_id],
-            )?;
+                .prepare_cached("DELETE FROM reactions WHERE message_id = ?1")?
+                .execute(params![target_id])?;
+            self.conn
+                .prepare_cached("DELETE FROM message_receipts WHERE message_id = ?1")?
+                .execute(params![target_id])?;
+            let was_last = self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM chats WHERE jid = ?1 AND last_message_id = ?2 LIMIT 1",
+                )?
+                .query_row(params![chat_jid, target_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if was_last {
+                self.refresh_chat_last_message(chat_jid, true)?;
+            }
         }
         Ok(deleted)
     }
@@ -1526,20 +1785,24 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let clean = sanitize_display_name(emoji);
         if clean.is_empty() {
-            let deleted = self.conn.execute(
-                "DELETE FROM reactions WHERE message_id = ?1 AND sender_jid = ?2",
-                params![message_id, sender_jid],
-            )? > 0;
+            let deleted = self
+                .conn
+                .prepare_cached(
+                    "DELETE FROM reactions WHERE message_id = ?1 AND sender_jid = ?2",
+                )?
+                .execute(params![message_id, sender_jid])?
+                > 0;
             return Ok(deleted);
         }
-        self.conn.execute(
-            "INSERT INTO reactions (message_id, sender_jid, emoji, timestamp)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(message_id, sender_jid) DO UPDATE SET
-                 emoji = excluded.emoji,
-                 timestamp = excluded.timestamp",
-            params![message_id, sender_jid, clean, timestamp],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO reactions (message_id, sender_jid, emoji, timestamp)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(message_id, sender_jid) DO UPDATE SET
+                     emoji = excluded.emoji,
+                     timestamp = excluded.timestamp",
+            )?
+            .execute(params![message_id, sender_jid, clean, timestamp])?;
         Ok(true)
     }
 
@@ -1549,11 +1812,14 @@ impl Store {
         delivered: bool,
         read: bool,
     ) -> Result<bool, StoreError> {
-        let updated = self.conn.execute(
-            "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
-             is_read = MAX(is_read, ?3) WHERE id = ?1",
-            params![id, i32::from(delivered), i32::from(read)],
-        )? > 0;
+        let updated = self
+            .conn
+            .prepare_cached(
+                "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
+                 is_read = MAX(is_read, ?3) WHERE id = ?1",
+            )?
+            .execute(params![id, i32::from(delivered), i32::from(read)])?
+            > 0;
         Ok(updated)
     }
 
@@ -1709,11 +1975,9 @@ impl Store {
 
     pub fn get_message_raw_proto(&self, message_id: &str) -> Option<Vec<u8>> {
         self.conn
-            .query_row(
-                "SELECT raw_proto FROM messages WHERE id = ?1",
-                params![message_id],
-                |row| row.get::<_, Option<Vec<u8>>>(0),
-            )
+            .prepare_cached("SELECT raw_proto FROM messages WHERE id = ?1")
+            .ok()?
+            .query_row(params![message_id], |row| row.get::<_, Option<Vec<u8>>>(0))
             .optional()
             .ok()
             .flatten()
@@ -1723,15 +1987,42 @@ impl Store {
     pub fn get_message_media_proto(&self, message_id: &str) -> Option<(String, Vec<u8>)> {
         let (media_type, raw): (String, Option<Vec<u8>>) = self
             .conn
-            .query_row(
-                "SELECT media_type, raw_proto FROM messages WHERE id = ?1",
-                params![message_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare_cached("SELECT media_type, raw_proto FROM messages WHERE id = ?1")
+            .ok()?
+            .query_row(params![message_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()
             .ok()
             .flatten()?;
         Some((media_type, raw?))
+    }
+
+    pub fn message_chat_jid(&self, message_id: &str) -> Option<String> {
+        self.conn
+            .prepare_cached("SELECT chat_jid FROM messages WHERE id = ?1")
+            .ok()?
+            .query_row(params![message_id], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn chat_has_sender(&self, chat_jid: &str, sender_jid: &str) -> bool {
+        self.conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM messages
+                    WHERE sender_jid = ?1 AND chat_jid = ?2
+                    LIMIT 1
+                )",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![sender_jid, chat_jid], |row| {
+                    row.get::<_, i64>(0).map(|v| v != 0)
+                })
+                .ok()
+            })
+            .unwrap_or(false)
     }
 
     pub fn upgrade_message_media_proto(
@@ -1739,16 +2030,21 @@ impl Store {
         chat_jid: &str,
         parent_id: &str,
         hd_raw_proto: &[u8],
+        caption: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let hd_caption = super::media::inspect_media_proto(parent_id, "", hd_raw_proto)
-            .and_then(|meta| meta.caption);
-        let updated = self.conn.execute(
-            "UPDATE messages
-             SET raw_proto = ?3,
-                 text_content = COALESCE(NULLIF(text_content, ''), ?4)
-             WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
-            params![parent_id, chat_jid, hd_raw_proto, hd_caption],
-        )? > 0;
+        let updated = self
+            .conn
+            .prepare_cached(
+                "UPDATE messages
+                 SET raw_proto = ?3,
+                     text_content = COALESCE(NULLIF(text_content, ''), ?4)
+                 WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
+            )?
+            .execute(params![parent_id, chat_jid, hd_raw_proto, caption])?
+            > 0;
+        if updated {
+            self.invalidate_media_meta(parent_id);
+        }
         Ok(updated)
     }
 }
@@ -2842,7 +3138,7 @@ mod tests {
 
         assert!(
             !store
-                .upgrade_message_media_proto(chat, "missing_parent", &hd_raw)
+                .upgrade_message_media_proto(chat, "missing_parent", &hd_raw, None)
                 .unwrap()
         );
 
@@ -2876,7 +3172,7 @@ mod tests {
 
         assert!(
             store
-                .upgrade_message_media_proto(chat, "parent_1", &hd_raw)
+                .upgrade_message_media_proto(chat, "parent_1", &hd_raw, Some("HD fallback"))
                 .unwrap()
         );
 
@@ -2999,5 +3295,212 @@ mod tests {
             .unwrap();
         assert_eq!(rxn_cnt, 0);
         assert_eq!(rcpt_cnt, 0);
+    }
+
+    #[test]
+    fn last_message_id_handles_out_of_order_saves_deletes_and_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x73u8; 32]).unwrap();
+        let chat = "551199990010@s.whatsapp.net";
+
+        let make_msg = |id: &str, chat_jid: &str, text: &str, ts: i64| NewMessage {
+            id: id.to_string(),
+            chat_jid: chat_jid.to_string(),
+            sender_jid: chat_jid.to_string(),
+            is_from_me: false,
+            is_delivered: false,
+            is_read: false,
+            text_content: Some(text.to_string()),
+            message_type: "text".to_string(),
+            media_type: "text".to_string(),
+            timestamp: ts,
+            push_name: "Ana".to_string(),
+            edited_at: None,
+            raw_proto: None,
+            quoted_message_id: None,
+            quoted_sender_jid: None,
+            quoted_text: None,
+            quoted_media_type: None,
+        };
+
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: chat.to_string(),
+                    name: "Ana".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 5000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+
+        store.save_message(&make_msg("m_mid", chat, "mid", 2000), None).unwrap();
+        assert_eq!(store.get_chat_list()[0].last_message.as_deref(), Some("mid"));
+
+        store.save_message(&make_msg("m_old", chat, "old", 1000), None).unwrap();
+        assert_eq!(store.get_chat_list()[0].last_message.as_deref(), Some("mid"));
+
+        store.save_message(&make_msg("m_new_a", chat, "new_a", 3000), None).unwrap();
+        assert_eq!(store.get_chat_list()[0].last_message.as_deref(), Some("new_a"));
+
+        store.save_message(&make_msg("m_new_b", chat, "new_b", 3000), None).unwrap();
+        assert_eq!(store.get_chat_list()[0].last_message.as_deref(), Some("new_b"));
+
+        store.save_message(&make_msg("m_new_0", chat, "new_0", 3000), None).unwrap();
+        assert_eq!(store.get_chat_list()[0].last_message.as_deref(), Some("new_b"));
+
+        assert!(store.delete_message(chat, "m_old").unwrap());
+        assert_eq!(store.get_chat_list()[0].last_message.as_deref(), Some("new_b"));
+
+        assert!(store.delete_message(chat, "m_new_b").unwrap());
+        let list = store.get_chat_list();
+        assert_eq!(list[0].last_message.as_deref(), Some("new_a"));
+        assert_eq!(list[0].last_message_timestamp, 3000);
+
+        assert!(store.delete_message(chat, "m_new_a").unwrap());
+        assert!(store.delete_message(chat, "m_new_0").unwrap());
+        let list = store.get_chat_list();
+        assert_eq!(list[0].last_message.as_deref(), Some("mid"));
+        assert_eq!(list[0].last_message_timestamp, 2000);
+
+        assert!(store.delete_message(chat, "m_mid").unwrap());
+        let list = store.get_chat_list();
+        assert_eq!(list[0].last_message, None);
+        assert_eq!(list[0].last_message_timestamp, 0);
+
+        let lid = "555666777@lid";
+        let pn = "551199990020@s.whatsapp.net";
+        store.save_message(&make_msg("lid_newest", lid, "from lid", 9000), None).unwrap();
+        store.save_message(&make_msg("pn_older", pn, "from pn", 4000), None).unwrap();
+        store.reconcile_lid_to_pn(lid, pn).unwrap();
+
+        let pn_chat = store
+            .get_chat_list()
+            .into_iter()
+            .find(|c| c.jid == pn)
+            .unwrap();
+        assert_eq!(pn_chat.last_message.as_deref(), Some("from lid"));
+        assert_eq!(pn_chat.last_message_timestamp, 9000);
+    }
+
+    #[test]
+    fn media_meta_cache_invalidates_on_upgrade_and_revoke() {
+        use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x74u8; 32]).unwrap();
+        let chat = "551199990030@s.whatsapp.net";
+
+        let mut sd_img = wa::message::ImageMessage::default();
+        sd_img.file_sha256 = Some(vec![0x11, 0x22]);
+        sd_img.width = Some(640);
+        sd_img.height = Some(480);
+        let mut sd_msg = wa::Message::default();
+        sd_msg.image_message = Some(sd_img).into();
+        let sd_raw = sd_msg.try_encode_to_vec().unwrap();
+
+        let mut hd_img = wa::message::ImageMessage::default();
+        hd_img.file_sha256 = Some(vec![0x33, 0x44]);
+        hd_img.width = Some(2560);
+        hd_img.height = Some(1920);
+        let mut hd_ctx = wa::ContextInfo::default();
+        hd_ctx.paired_media_type = Some(wa::context_info::PairedMediaType::HD_IMAGE_CHILD);
+        hd_img.context_info = Some(hd_ctx).into();
+        let mut hd_msg = wa::Message::default();
+        hd_msg.image_message = Some(hd_img).into();
+        let hd_raw = hd_msg.try_encode_to_vec().unwrap();
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "media_cache_1".to_string(),
+                    chat_jid: chat.to_string(),
+                    sender_jid: chat.to_string(),
+                    is_from_me: false,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: None,
+                    message_type: "image".to_string(),
+                    media_type: "image".to_string(),
+                    timestamp: 1000,
+                    push_name: "Ana".to_string(),
+                    edited_at: None,
+                    raw_proto: Some(sd_raw),
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let first = store.get_recent_messages(chat, 10);
+        assert_eq!(first[0].media.as_ref().unwrap().width, Some(640));
+        assert!(store.media_meta_cache.borrow().contains_key("media_cache_1"));
+
+        assert!(
+            store
+                .upgrade_message_media_proto(chat, "media_cache_1", &hd_raw, Some("HD caption"))
+                .unwrap()
+        );
+        assert!(!store.media_meta_cache.borrow().contains_key("media_cache_1"));
+
+        let upgraded = store.get_recent_messages(chat, 10);
+        assert_eq!(upgraded[0].media.as_ref().unwrap().width, Some(2560));
+        assert!(upgraded[0].media.as_ref().unwrap().is_hd);
+        assert_eq!(upgraded[0].text_content.as_deref(), Some("HD caption"));
+        assert!(store.media_meta_cache.borrow().contains_key("media_cache_1"));
+
+        assert!(store.apply_message_revoke(chat, "media_cache_1").unwrap());
+        assert!(!store.media_meta_cache.borrow().contains_key("media_cache_1"));
+        let revoked = store.get_recent_messages(chat, 10);
+        assert!(revoked[0].is_deleted);
+        assert!(revoked[0].media.is_none());
+    }
+
+    #[test]
+    fn message_chat_jid_and_chat_has_sender_match_indexed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x75u8; 32]).unwrap();
+        let group = "120363000000000055@g.us";
+        let sender_a = "551100000051@s.whatsapp.net";
+        let sender_b = "551100000052@s.whatsapp.net";
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "lookup_1".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: sender_a.to_string(),
+                    is_from_me: false,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("hi".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 1000,
+                    push_name: "Ana".to_string(),
+                    edited_at: None,
+                    raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.message_chat_jid("lookup_1").as_deref(),
+            Some(group)
+        );
+        assert_eq!(store.message_chat_jid("missing"), None);
+        assert!(store.chat_has_sender(group, sender_a));
+        assert!(!store.chat_has_sender(group, sender_b));
     }
 }

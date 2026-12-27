@@ -370,6 +370,15 @@ pub fn cached_media_uri(kind: MediaKind, cache_key: &str) -> Option<String> {
     found
 }
 
+fn set_cached_media_uri(kind: MediaKind, cache_key: &str, uri: Option<String>) {
+    if let Ok(mut cache) = media_uri_cache().write() {
+        if cache.len() >= MAX_MEDIA_URI_CACHE {
+            cache.clear();
+        }
+        cache.insert(media_cache_slot(kind, cache_key), uri);
+    }
+}
+
 fn invalidate_media_uri(kind: MediaKind, cache_key: &str) {
     if let Ok(mut cache) = media_uri_cache().write() {
         cache.remove(&media_cache_slot(kind, cache_key));
@@ -451,12 +460,11 @@ fn sanitize_caption(raw: Option<&str>) -> Option<String> {
     }
 }
 
-pub fn inspect_media_proto(
+pub fn inspect_media_message(
     message_id: &str,
     media_type: &str,
-    raw_proto: &[u8],
+    msg: &wa::Message,
 ) -> Option<MediaMeta> {
-    let msg = whatsapp_rust::waproto::codec::message_decode(raw_proto).ok()?;
     let outer_view_once = msg.view_once_message.is_set()
         || msg.view_once_message_v2.is_set()
         || msg.view_once_message_v2_extension.is_set();
@@ -568,6 +576,16 @@ pub fn inspect_media_proto(
     None
 }
 
+pub fn inspect_media_proto(
+    message_id: &str,
+    media_type: &str,
+    raw_proto: &[u8],
+) -> Option<MediaMeta> {
+    let msg = whatsapp_rust::waproto::codec::message_decode(raw_proto).ok()?;
+    inspect_media_message(message_id, media_type, &msg)
+}
+
+#[cfg(test)]
 pub fn extract_quoted_preview_uri(
     quoted_message_id: &str,
     quoted_media_type: &str,
@@ -665,13 +683,21 @@ pub async fn fetch_media_to_cache(
     let Ok(msg) = whatsapp_rust::waproto::codec::message_decode(raw_proto) else {
         return MediaOutcome::Failed;
     };
-    let Some(meta) = inspect_media_proto(message_id, media_type, raw_proto) else {
+    let Some(meta) = inspect_media_message(message_id, media_type, &msg) else {
         return MediaOutcome::Unsupported;
     };
     if meta.is_view_once {
         return MediaOutcome::Unsupported;
     }
-    if cached_media_uri(meta.kind, &meta.cache_key).is_some() {
+    let check_kind = meta.kind;
+    let check_key = meta.cache_key.clone();
+    let already_cached =
+        tokio::task::spawn_blocking(move || cached_media_uri(check_kind, &check_key))
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if already_cached {
         return MediaOutcome::Cached;
     }
 
@@ -692,21 +718,20 @@ pub async fn fetch_media_to_cache(
             }
             let key = meta.cache_key.clone();
             let fallback_ext = meta.ext;
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved_uri = tokio::task::spawn_blocking(move || {
                 let ext = image_ext_from_bytes(&bytes, fallback_ext);
-                write_file_atomic(&images_dir().join(format!("{key}.{ext}")), &bytes).ok()
+                let path = images_dir().join(format!("{key}.{ext}"));
+                write_file_atomic(&path, &bytes)
+                    .ok()
+                    .map(|()| format_file_uri(&path))
             })
             .await
             .ok()
-            .flatten()
-            .is_some();
-            if !saved {
+            .flatten();
+            let Some(uri) = saved_uri else {
                 return MediaOutcome::Failed;
-            }
-            invalidate_media_uri(MediaKind::Image, &meta.cache_key);
-            if let Some(uri) = cached_media_uri(MediaKind::Image, &meta.cache_key) {
-                let _ = uri;
-            }
+            };
+            set_cached_media_uri(MediaKind::Image, &meta.cache_key, Some(uri));
             MediaOutcome::Cached
         }
         MediaKind::Video => {
@@ -721,32 +746,52 @@ pub async fn fetch_media_to_cache(
             if vid.file_length.is_some_and(|n| n as usize > MAX_VIDEO_BYTES) {
                 return MediaOutcome::Unsupported;
             }
-            let dir = videos_dir();
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = dir.join(format!("{}.tmp.{}.{seq}", meta.cache_key, std::process::id()));
-            let Ok(tmp_file) = std::fs::File::create(&tmp_path) else {
+            let key = meta.cache_key.clone();
+            let ext = meta.ext;
+            let prepared = tokio::task::spawn_blocking(move || {
+                let dir = videos_dir();
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = dir.join(format!("{key}.tmp.{}.{seq}", std::process::id()));
+                let final_path = dir.join(format!("{key}.{ext}"));
+                let tmp_file = std::fs::File::create(&tmp_path).ok()?;
+                Some((tmp_path, final_path, tmp_file))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((tmp_path, final_path, tmp_file)) = prepared else {
                 return MediaOutcome::Failed;
             };
             let result = client
                 .download_to_writer(&vid, tmp_file, DownloadLimits::default())
                 .await;
             let Ok(file) = result else {
-                let _ = std::fs::remove_file(&tmp_path);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(&tmp_path);
+                })
+                .await;
                 return MediaOutcome::Failed;
             };
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            drop(file);
-            if len == 0 || len as usize > MAX_VIDEO_BYTES {
-                let _ = std::fs::remove_file(&tmp_path);
+            let saved_uri = tokio::task::spawn_blocking(move || {
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                drop(file);
+                if len == 0 || len as usize > MAX_VIDEO_BYTES {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return None;
+                }
+                if std::fs::rename(&tmp_path, &final_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return None;
+                }
+                Some(format_file_uri(&final_path))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(uri) = saved_uri else {
                 return MediaOutcome::Failed;
-            }
-            let final_path = dir.join(format!("{}.{}", meta.cache_key, meta.ext));
-            if std::fs::rename(&tmp_path, &final_path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-                return MediaOutcome::Failed;
-            }
-            invalidate_media_uri(MediaKind::Video, &meta.cache_key);
-            let _ = cached_media_uri(MediaKind::Video, &meta.cache_key);
+            };
+            set_cached_media_uri(MediaKind::Video, &meta.cache_key, Some(uri));
             MediaOutcome::Cached
         }
         MediaKind::Audio => {
@@ -764,18 +809,19 @@ pub async fn fetch_media_to_cache(
             }
             let key = meta.cache_key.clone();
             let ext = meta.ext;
-            let saved = tokio::task::spawn_blocking(move || {
-                write_file_atomic(&audios_dir().join(format!("{key}.{ext}")), &bytes).ok()
+            let saved_uri = tokio::task::spawn_blocking(move || {
+                let path = audios_dir().join(format!("{key}.{ext}"));
+                write_file_atomic(&path, &bytes)
+                    .ok()
+                    .map(|()| format_file_uri(&path))
             })
             .await
             .ok()
-            .flatten()
-            .is_some();
-            if !saved {
+            .flatten();
+            let Some(uri) = saved_uri else {
                 return MediaOutcome::Failed;
-            }
-            invalidate_media_uri(MediaKind::Audio, &meta.cache_key);
-            let _ = cached_media_uri(MediaKind::Audio, &meta.cache_key);
+            };
+            set_cached_media_uri(MediaKind::Audio, &meta.cache_key, Some(uri));
             MediaOutcome::Cached
         }
     }

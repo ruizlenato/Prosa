@@ -31,9 +31,9 @@ use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::history::{
-    MessageMutation, ParsedHistoryChunk, extract_message_content, extract_message_mutation,
-    extract_paired_media_upgrade, extract_quoted_message, is_initial_messages_sync,
-    is_on_demand_sync, parse_history_sync,
+    MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, extract_message_content,
+    extract_message_mutation, extract_paired_media_upgrade, extract_quoted_message,
+    is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -641,6 +641,9 @@ impl Worker {
     }
 
     async fn run(&mut self, mut cmd_rx: tokio_mpsc::UnboundedReceiver<Command>) {
+        tokio::task::spawn_blocking(|| {
+            let _ = media::video_codec_support();
+        });
         let (wa_tx, mut wa_rx) = tokio_mpsc::unbounded_channel::<(u64, Arc<Event>)>();
 
         if has_valid_paired_session() {
@@ -779,12 +782,20 @@ impl Worker {
                                         ));
                                     }
                                     self.chats_dirty = true;
-                                    if self
-                                        .open_chat
-                                        .as_ref()
-                                        .is_some_and(|open| open.jid.ends_with("@g.us"))
-                                    {
-                                        self.open_chat_dirty = true;
+                                    if let Some(ref open) = self.open_chat {
+                                        let open_canonical = self.lid_dir.canonical_str(&open.jid);
+                                        let jid_canonical = self.lid_dir.canonical_str(&jid);
+                                        let affects_open = open_canonical == jid_canonical
+                                            || (open_canonical.ends_with("@g.us")
+                                                && self.store.as_ref().is_some_and(|s| {
+                                                    s.chat_has_sender(
+                                                        &open_canonical,
+                                                        &jid_canonical,
+                                                    )
+                                                }));
+                                        if affects_open {
+                                            self.open_chat_dirty = true;
+                                        }
                                     }
                                 }
                                 self.pump_avatars();
@@ -797,7 +808,9 @@ impl Worker {
                         } => {
                             if session == self.session_gen {
                                 self.stickers.finish(&message_id, outcome);
-                                if outcome == StickerOutcome::Saved {
+                                if outcome == StickerOutcome::Saved
+                                    && self.is_message_in_open_chat(&message_id)
+                                {
                                     self.open_chat_dirty = true;
                                 }
                                 self.pump_stickers();
@@ -810,7 +823,9 @@ impl Worker {
                         } => {
                             if session == self.session_gen {
                                 self.media.finish(&message_id, outcome);
-                                self.open_chat_dirty = true;
+                                if self.is_message_in_open_chat(&message_id) {
+                                    self.open_chat_dirty = true;
+                                }
                                 self.pump_media();
                             }
                         }
@@ -1027,7 +1042,13 @@ impl Worker {
         match &*event {
             Event::PairingQrCode(qr) => {
                 self.qr_gen = self.qr_gen.wrapping_add(1);
-                let new_path = generate_qr_png(&qr.code, self.qr_gen);
+                let qr_code = qr.code.clone();
+                let qr_gen = self.qr_gen;
+                let new_path =
+                    tokio::task::spawn_blocking(move || generate_qr_png(&qr_code, qr_gen))
+                        .await
+                        .ok()
+                        .flatten();
                 self.clear_qr_file();
                 self.current_qr_path = new_path.clone();
                 let qr_image_path = new_path.map(|p| p.to_string_lossy().to_string());
@@ -1379,7 +1400,9 @@ impl Worker {
         });
 
         self.chats_dirty = true;
-        self.emit_open_chat_refresh();
+        if self.open_chat.is_some() {
+            self.open_chat_dirty = true;
+        }
     }
 
     fn handle_contact_number_changed(
@@ -1402,14 +1425,37 @@ impl Worker {
                 .learn_pair(store, &mut self.early_events, &lid, &new_pn);
         }
         self.chats_dirty = true;
-        self.emit_open_chat_refresh();
+        if self.open_chat.is_some() {
+            self.open_chat_dirty = true;
+        }
     }
 
     async fn handle_messages_batch(&mut self, batch: &whatsapp_rust::types::events::MessageBatch) {
-        let mut changed_chats = false;
-        let mut open_chat_added: i64 = 0;
-        let mut open_chat_mutated = false;
-        let mut typing_changed = false;
+        enum PreparedBatchItem {
+            HdUpgrade {
+                chat_jid: String,
+                is_open_chat: bool,
+                upgrade: PairedMediaUpgrade,
+            },
+            Mutation {
+                chat_jid: String,
+                is_open_chat: bool,
+                rxn_sender: String,
+                mutation: MessageMutation,
+            },
+            Message {
+                chat_jid: String,
+                sender_jid: String,
+                is_open_chat: bool,
+                is_from_me: bool,
+                ts_ms: i64,
+                push_name: String,
+                verified_biz_name: Option<String>,
+                new_msg: NewMessage,
+            },
+        }
+
+        let mut prepared = Vec::with_capacity(batch.messages.len());
 
         for inbound in batch.messages.iter() {
             let info = &inbound.info;
@@ -1445,61 +1491,25 @@ impl Worker {
                 // keep auto-downloads in Standard Quality (SD) and download HD on demand
                 // via an on-bubble button instead of auto-upgrading here.
                 if let Some(upgrade) = extract_paired_media_upgrade(Some(&inbound.message)) {
-                    let upgraded = if let Some(ref store) = self.store {
-                        let old_media = store.get_message_media_proto(&upgrade.parent_id);
-                        match store.upgrade_message_media_proto(
-                            &chat_jid,
-                            &upgrade.parent_id,
-                            &upgrade.raw_proto,
-                        ) {
-                            Ok(true) => {
-                                if let Some((old_type, old_raw)) = old_media {
-                                    media::remove_cached_media_for_proto(
-                                        &upgrade.parent_id,
-                                        &old_type,
-                                        &old_raw,
-                                    );
-                                }
-                                self.media.invalidate(&upgrade.parent_id);
-                                true
-                            }
-                            Ok(false) => {
-                                self.early_events.wait_hd_upgrade(
-                                    &chat_jid,
-                                    &upgrade.parent_id,
-                                    upgrade.raw_proto,
-                                    upgrade.caption,
-                                );
-                                false
-                            }
-                            Err(_) => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if upgraded {
-                        changed_chats = true;
-                        if is_open_chat {
-                            open_chat_mutated = true;
-                            self.open_chat_dirty = true;
-                        }
-                    }
+                    prepared.push(PreparedBatchItem::HdUpgrade {
+                        chat_jid,
+                        is_open_chat,
+                        upgrade,
+                    });
                     continue;
                 }
-                if let Some(mutation) = extract_message_mutation(Some(&inbound.message), ts_ms)
-                    && let Some(ref store) = self.store
-                {
+                if let Some(mutation) = extract_message_mutation(Some(&inbound.message), ts_ms) {
                     let rxn_sender = if info.source.is_from_me && !raw_chat.ends_with("@g.us") {
-                        "me"
+                        "me".to_string()
                     } else {
-                        sender_jid.as_str()
+                        sender_jid
                     };
-                    if apply_mutation(store, &chat_jid, rxn_sender, mutation) {
-                        changed_chats = true;
-                        if is_open_chat {
-                            open_chat_mutated = true;
-                        }
-                    }
+                    prepared.push(PreparedBatchItem::Mutation {
+                        chat_jid,
+                        is_open_chat,
+                        rxn_sender,
+                        mutation,
+                    });
                 }
                 continue;
             };
@@ -1525,8 +1535,15 @@ impl Worker {
                 } else {
                     (None, None, None, None)
                 };
+            let push_name = info.push_name.to_string();
+            let verified_biz_name = info
+                .verified_name
+                .as_deref()
+                .and_then(|v| v.name.as_deref())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string);
             let new_msg = NewMessage {
-                id: msg_id.clone(),
+                id: msg_id,
                 chat_jid: chat_jid.clone(),
                 sender_jid: sender_jid.clone(),
                 is_from_me: info.source.is_from_me,
@@ -1536,7 +1553,7 @@ impl Worker {
                 message_type: kind_str.clone(),
                 media_type: kind_str,
                 timestamp: ts_ms,
-                push_name: info.push_name.to_string(),
+                push_name: push_name.clone(),
                 edited_at: None,
                 raw_proto,
                 quoted_message_id,
@@ -1544,70 +1561,170 @@ impl Worker {
                 quoted_text,
                 quoted_media_type,
             };
+            prepared.push(PreparedBatchItem::Message {
+                chat_jid,
+                sender_jid,
+                is_open_chat,
+                is_from_me: info.source.is_from_me,
+                ts_ms,
+                push_name,
+                verified_biz_name,
+                new_msg,
+            });
+        }
 
-            let early_receipt = self.early_events.take_receipt(&chat_jid, &msg_id);
-            let early_hd_upgrade = self.early_events.take_hd_upgrade(&chat_jid, &msg_id);
-            let mut upgraded_early = false;
-            let open_read = {
-                let Some(ref store) = self.store else {
-                    continue;
-                };
-                if !store.save_message(&new_msg, early_receipt).unwrap_or(false) {
-                    continue;
-                }
-                if let Some((hd_raw_proto, _)) = early_hd_upgrade
-                    && store
-                        .upgrade_message_media_proto(&chat_jid, &msg_id, &hd_raw_proto)
-                        .unwrap_or(false)
-                {
-                    if let Some(ref old_raw) = new_msg.raw_proto {
-                        media::remove_cached_media_for_proto(
-                            &msg_id,
-                            &new_msg.media_type,
-                            old_raw,
-                        );
-                    }
-                    upgraded_early = true;
-                }
-                changed_chats = true;
-                if is_open_chat {
-                    open_chat_added += 1;
-                }
+        if prepared.is_empty() {
+            return;
+        }
 
-                if !info.source.is_from_me {
-                    if !info.push_name.is_empty() {
-                        let _ = store.upsert_push_name(&sender_jid, info.push_name.as_str());
-                    }
-                    if let Some(biz_name) = info
-                        .verified_name
-                        .as_deref()
-                        .and_then(|v| v.name.as_deref())
-                        .filter(|n| !n.is_empty())
-                    {
-                        let _ = store.upsert_verified_name(&sender_jid, biz_name);
-                    }
-                }
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let early_events = &mut self.early_events;
+        let Ok((
+            changed_chats,
+            open_chat_added,
+            open_chat_mutated,
+            upgraded_media,
+            open_reads,
+            typing_clears,
+        )) = store.in_transaction(|store| {
+            let mut changed_chats = false;
+            let mut open_chat_added: i64 = 0;
+            let mut open_chat_mutated = false;
+            let mut upgraded_media: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
+            let mut open_reads: Vec<(String, Vec<(String, String)>, i64)> = Vec::new();
+            let mut typing_clears: Vec<(String, String)> = Vec::new();
 
-                if info.source.is_from_me {
-                    let _ = store.mark_read_through(&chat_jid, ts_ms);
-                    None
-                } else if is_open_chat {
-                    store.mark_chat_read_all(&chat_jid).ok()
-                } else {
-                    let _ = store.bump_chat_unread(&chat_jid, ts_ms);
-                    None
+            for item in prepared {
+                match item {
+                    PreparedBatchItem::HdUpgrade {
+                        chat_jid,
+                        is_open_chat,
+                        upgrade,
+                    } => {
+                        let old_media = store.get_message_media_proto(&upgrade.parent_id);
+                        match store.upgrade_message_media_proto(
+                            &chat_jid,
+                            &upgrade.parent_id,
+                            &upgrade.raw_proto,
+                            upgrade.caption.as_deref(),
+                        ) {
+                            Ok(true) => {
+                                upgraded_media.push((upgrade.parent_id, old_media));
+                                changed_chats = true;
+                                if is_open_chat {
+                                    open_chat_mutated = true;
+                                }
+                            }
+                            Ok(false) => {
+                                early_events.wait_hd_upgrade(
+                                    &chat_jid,
+                                    &upgrade.parent_id,
+                                    upgrade.raw_proto,
+                                    upgrade.caption,
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    PreparedBatchItem::Mutation {
+                        chat_jid,
+                        is_open_chat,
+                        rxn_sender,
+                        mutation,
+                    } => {
+                        if apply_mutation(store, &chat_jid, &rxn_sender, mutation) {
+                            changed_chats = true;
+                            if is_open_chat {
+                                open_chat_mutated = true;
+                            }
+                        }
+                    }
+                    PreparedBatchItem::Message {
+                        chat_jid,
+                        sender_jid,
+                        is_open_chat,
+                        is_from_me,
+                        ts_ms,
+                        push_name,
+                        verified_biz_name,
+                        new_msg,
+                    } => {
+                        let msg_id = new_msg.id.clone();
+                        let early_receipt = early_events.take_receipt(&chat_jid, &msg_id);
+                        let early_hd_upgrade = early_events.take_hd_upgrade(&chat_jid, &msg_id);
+                        if !store.save_message(&new_msg, early_receipt).unwrap_or(false) {
+                            continue;
+                        }
+                        if let Some((hd_raw_proto, hd_caption)) = early_hd_upgrade
+                            && store
+                                .upgrade_message_media_proto(
+                                    &chat_jid,
+                                    &msg_id,
+                                    &hd_raw_proto,
+                                    hd_caption.as_deref(),
+                                )
+                                .unwrap_or(false)
+                        {
+                            let old = new_msg
+                                .raw_proto
+                                .map(|raw| (new_msg.media_type.clone(), raw));
+                            upgraded_media.push((msg_id, old));
+                        }
+                        changed_chats = true;
+                        if is_open_chat {
+                            open_chat_added += 1;
+                        }
+                        if !is_from_me {
+                            if !push_name.is_empty() {
+                                let _ = store.upsert_push_name(&sender_jid, &push_name);
+                            }
+                            if let Some(ref biz_name) = verified_biz_name {
+                                let _ = store.upsert_verified_name(&sender_jid, biz_name);
+                            }
+                            typing_clears.push((chat_jid.clone(), sender_jid));
+                        }
+                        if is_from_me {
+                            let _ = store.mark_read_through(&chat_jid, ts_ms);
+                        } else if is_open_chat {
+                            if let Ok((targets, max_ts)) = store.mark_chat_read_all(&chat_jid) {
+                                open_reads.push((chat_jid, targets, max_ts));
+                            }
+                        } else {
+                            let _ = store.bump_chat_unread(&chat_jid, ts_ms);
+                        }
+                    }
                 }
-            };
-            if upgraded_early {
-                self.media.invalidate(&msg_id);
             }
-            if !info.source.is_from_me && self.clear_sender_typing(&chat_jid, &sender_jid) {
+            (
+                changed_chats,
+                open_chat_added,
+                open_chat_mutated,
+                upgraded_media,
+                open_reads,
+                typing_clears,
+            )
+        }) else {
+            return;
+        };
+
+        for (parent_id, old_media) in upgraded_media {
+            if let Some((old_type, old_raw)) = old_media {
+                media::remove_cached_media_for_proto(&parent_id, &old_type, &old_raw);
+            }
+            self.media.invalidate(&parent_id);
+        }
+
+        let mut typing_changed = false;
+        for (chat_jid, sender_jid) in typing_clears {
+            if self.clear_sender_typing(&chat_jid, &sender_jid) {
                 typing_changed = true;
             }
-            if let Some((targets, max_ts)) = open_read {
-                self.spawn_mark_as_read(&chat_jid, targets);
-                self.queue_read_sync(&chat_jid, max_ts);
-            }
+        }
+        for (chat_jid, targets, max_ts) in open_reads {
+            self.spawn_mark_as_read(&chat_jid, targets);
+            self.queue_read_sync(&chat_jid, max_ts);
         }
 
         if typing_changed {
@@ -1615,9 +1732,7 @@ impl Worker {
         }
 
         if changed_chats {
-            if let Some(ref store) = self.store {
-                self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
-            }
+            self.chats_dirty = true;
             if open_chat_added > 0 || open_chat_mutated {
                 if open_chat_added > 0
                     && let Some(ref mut open) = self.open_chat
@@ -1657,26 +1772,32 @@ impl Worker {
                     if recipient_jid.is_empty() || self.is_own_jid(&recipient_jid) {
                         return;
                     }
-                    let mut any_updated = false;
-                    let needs_meta = if let Some(ref store) = self.store {
-                        for msg_id in &receipt.message_ids {
-                            let id = msg_id.to_string();
-                            if store
-                                .record_group_receipt(
-                                    &chat_jid,
-                                    &id,
-                                    &recipient_jid,
-                                    is_delivered,
-                                    is_read,
-                                )
-                                .unwrap_or(false)
-                            {
-                                any_updated = true;
-                            }
-                        }
-                        store.get_chat_participant_count(&chat_jid).is_none()
+                    let (any_updated, needs_meta) = if let Some(ref store) = self.store {
+                        store
+                            .in_transaction(|store| {
+                                let mut any_updated = false;
+                                for msg_id in &receipt.message_ids {
+                                    let id = msg_id.to_string();
+                                    if store
+                                        .record_group_receipt(
+                                            &chat_jid,
+                                            &id,
+                                            &recipient_jid,
+                                            is_delivered,
+                                            is_read,
+                                        )
+                                        .unwrap_or(false)
+                                    {
+                                        any_updated = true;
+                                    }
+                                }
+                                let needs_meta =
+                                    store.get_chat_participant_count(&chat_jid).is_none();
+                                (any_updated, needs_meta)
+                            })
+                            .unwrap_or((false, false))
                     } else {
-                        false
+                        (false, false)
                     };
                     if needs_meta {
                         self.request_group_metadata(&chat_jid);
@@ -1696,16 +1817,25 @@ impl Worker {
                 let Some(ref store) = self.store else {
                     return;
                 };
-                let mut any_updated = false;
-                for msg_id in &receipt.message_ids {
-                    let id = msg_id.to_string();
-                    match store.mark_message_receipt(&id, is_delivered, is_read) {
-                        Ok(true) => any_updated = true,
-                        _ => self
-                            .early_events
-                            .wait_receipt(&chat_jid, &id, is_delivered, is_read),
-                    }
-                }
+                let early_events = &mut self.early_events;
+                let any_updated = store
+                    .in_transaction(|store| {
+                        let mut any_updated = false;
+                        for msg_id in &receipt.message_ids {
+                            let id = msg_id.to_string();
+                            match store.mark_message_receipt(&id, is_delivered, is_read) {
+                                Ok(true) => any_updated = true,
+                                _ => early_events.wait_receipt(
+                                    &chat_jid,
+                                    &id,
+                                    is_delivered,
+                                    is_read,
+                                ),
+                            }
+                        }
+                        any_updated
+                    })
+                    .unwrap_or(false);
                 if any_updated {
                     self.chats_dirty = true;
                     let is_open = self
@@ -1877,10 +2007,15 @@ impl Worker {
                         if store.save_message(&new_msg, early).unwrap_or(false) {
                             saved_messages += 1;
                             conv_saved += 1;
-                            if let Some((hd_raw_proto, _)) =
+                            if let Some((hd_raw_proto, hd_caption)) =
                                 early_events.take_hd_upgrade(&chat_jid, &msg_id)
                                 && store
-                                    .upgrade_message_media_proto(&chat_jid, &msg_id, &hd_raw_proto)
+                                    .upgrade_message_media_proto(
+                                        &chat_jid,
+                                        &msg_id,
+                                        &hd_raw_proto,
+                                        hd_caption.as_deref(),
+                                    )
                                     .unwrap_or(false)
                             {
                                 let old = new_msg
@@ -1932,6 +2067,7 @@ impl Worker {
                             &chat_jid,
                             &upgrade.parent_id,
                             &upgrade.raw_proto,
+                            upgrade.caption.as_deref(),
                         ) {
                             Ok(true) => {
                                 upgraded_media.push((upgrade.parent_id, old_media));
@@ -2071,6 +2207,19 @@ impl Worker {
 
     fn is_own_jid(&self, jid: &str) -> bool {
         self.own_jid_str().as_deref() == Some(jid) || self.own_lid_str().as_deref() == Some(jid)
+    }
+
+    fn is_message_in_open_chat(&self, message_id: &str) -> bool {
+        let Some(ref open) = self.open_chat else {
+            return false;
+        };
+        let Some(ref store) = self.store else {
+            return false;
+        };
+        let Some(msg_chat) = store.message_chat_jid(message_id) else {
+            return false;
+        };
+        self.lid_dir.canonical_str(&open.jid) == self.lid_dir.canonical_str(&msg_chat)
     }
 
     fn normalize_quoted_sender(&self, canonical_sender: &str) -> Option<String> {
@@ -2865,9 +3014,52 @@ impl Worker {
             return;
         }
         let canonical = self.lid_dir.canonical_str(&jid);
-        let mut changed = false;
-        let mut failures: Vec<String> = Vec::new();
-        if let Some(ref store) = self.store {
+        let (changed, failures) = if let Some(ref store) = self.store {
+            store
+                .in_transaction(|store| {
+                    let mut changed = false;
+                    let mut failures: Vec<String> = Vec::new();
+                    for (target, outcome) in &results {
+                        if let Err(err) = outcome {
+                            tracing::warn!(
+                                message_id = %target.message_id,
+                                for_everyone,
+                                error = %err,
+                                "Failed to delete message"
+                            );
+                            failures.push(err.clone());
+                            continue;
+                        }
+                        let apply = |chat_jid: &str| {
+                            if for_everyone {
+                                store.apply_message_revoke(chat_jid, &target.message_id)
+                            } else {
+                                store.delete_message(chat_jid, &target.message_id)
+                            }
+                        };
+                        let applied = match apply(&canonical) {
+                            Ok(false) if canonical != jid => apply(&jid),
+                            other => other,
+                        };
+                        match applied {
+                            Ok(true) => changed = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    message_id = %target.message_id,
+                                    for_everyone,
+                                    error = %err,
+                                    "Failed to apply message deletion locally"
+                                );
+                                failures.push(err.to_string());
+                            }
+                        }
+                    }
+                    (changed, failures)
+                })
+                .unwrap_or_else(|err| (false, vec![err.to_string()]))
+        } else {
+            let mut failures = Vec::new();
             for (target, outcome) in &results {
                 if let Err(err) = outcome {
                     tracing::warn!(
@@ -2877,34 +3069,10 @@ impl Worker {
                         "Failed to delete message"
                     );
                     failures.push(err.clone());
-                    continue;
-                }
-                let apply = |chat_jid: &str| {
-                    if for_everyone {
-                        store.apply_message_revoke(chat_jid, &target.message_id)
-                    } else {
-                        store.delete_message(chat_jid, &target.message_id)
-                    }
-                };
-                let applied = match apply(&canonical) {
-                    Ok(false) if canonical != jid => apply(&jid),
-                    other => other,
-                };
-                match applied {
-                    Ok(true) => changed = true,
-                    Ok(false) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            message_id = %target.message_id,
-                            for_everyone,
-                            error = %err,
-                            "Failed to apply message deletion locally"
-                        );
-                        failures.push(err.to_string());
-                    }
                 }
             }
-        }
+            (false, failures)
+        };
         if changed {
             self.chats_dirty = true;
             self.open_chat_dirty = true;
@@ -2989,9 +3157,12 @@ impl Worker {
         }
 
         remove_session_files_with_retry().await;
-        avatars::clear_avatar_cache();
-        stickers::clear_sticker_cache();
-        media::clear_media_cache();
+        let _ = tokio::task::spawn_blocking(|| {
+            avatars::clear_avatar_cache();
+            stickers::clear_sticker_cache();
+            media::clear_media_cache();
+        })
+        .await;
         let _ = keyring::delete_key();
         tracing::info!("Session and databases cleared");
 

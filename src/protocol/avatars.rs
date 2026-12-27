@@ -239,12 +239,22 @@ pub async fn fetch_avatar_to_cache(
                         && !resp.body.is_empty()
                         && resp.body.len() <= MAX_AVATAR_BYTES =>
                 {
-                    let path = avatar_file_path(&canonical);
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::write(&path, &resp.body).is_ok() {
-                        set_cached_avatar_uri(&canonical, Some(format_file_uri(&path)));
+                    let body = resp.body;
+                    let canonical_for_write = canonical.clone();
+                    let written_uri = tokio::task::spawn_blocking(move || {
+                        let path = avatar_file_path(&canonical_for_write);
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(&path, &body)
+                            .ok()
+                            .map(|()| format_file_uri(&path))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(uri) = written_uri {
+                        set_cached_avatar_uri(&canonical, Some(uri));
                         AvatarOutcome::Saved
                     } else {
                         AvatarOutcome::Failed
@@ -255,7 +265,11 @@ pub async fn fetch_avatar_to_cache(
         }
         Ok(ProfilePictureLookup::Unchanged) => AvatarOutcome::Unchanged,
         Ok(ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized) => {
-            remove_cached_avatar(&canonical);
+            let canonical_for_remove = canonical.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_cached_avatar(&canonical_for_remove);
+            })
+            .await;
             AvatarOutcome::Missing
         }
         Ok(_) => AvatarOutcome::Failed,

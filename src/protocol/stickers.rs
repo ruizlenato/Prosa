@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, mpsc};
 
 use flate2::read::{DeflateDecoder, GzDecoder};
@@ -103,6 +104,7 @@ static STICKER_DIR: OnceLock<PathBuf> = OnceLock::new();
 type UriPair = (Option<String>, Option<String>);
 static STICKER_URI_CACHE: OnceLock<RwLock<HashMap<String, UriPair>>> = OnceLock::new();
 static AUDIO_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn uri_cache() -> &'static RwLock<HashMap<String, UriPair>> {
     STICKER_URI_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -548,9 +550,17 @@ pub(crate) fn transcode_lottie_sticker(bytes: &[u8]) -> Option<(&'static str, Ve
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn audio_extension(mimetype: Option<&str>) -> &'static str {
@@ -583,7 +593,11 @@ pub async fn fetch_sticker_to_cache(
         .unwrap_or_else(|| safe_sticker_stem(message_id));
 
     let has_audio = matches!(sticker.audio, Some(StickerAudio::AudioMessage(_)));
-    let (existing_visual, existing_audio) = cached_sticker_uris(&cache_key);
+    let check_key = cache_key.clone();
+    let (existing_visual, existing_audio) =
+        tokio::task::spawn_blocking(move || cached_sticker_uris(&check_key))
+            .await
+            .unwrap_or((None, None));
     if existing_visual.is_some() && (!has_audio || existing_audio.is_some()) {
         return StickerOutcome::Saved;
     }
@@ -662,11 +676,19 @@ pub async fn fetch_sticker_to_cache(
         && audio_bytes.len() <= MAX_STICKER_BYTES
     {
         let ext = audio_extension(audio_msg.mimetype.as_deref());
-        let path = sticker_dir().join(format!("{cache_key}_audio.{ext}"));
-        let _ = write_file_atomic(&path, &audio_bytes);
+        let key = cache_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let path = sticker_dir().join(format!("{key}_audio.{ext}"));
+            let _ = write_file_atomic(&path, &audio_bytes);
+        })
+        .await;
     }
 
-    let (visual_uri, _) = refresh_sticker_uri_cache(&cache_key);
+    let refresh_key = cache_key.clone();
+    let (visual_uri, _) =
+        tokio::task::spawn_blocking(move || refresh_sticker_uri_cache(&refresh_key))
+            .await
+            .unwrap_or((None, None));
     if visual_uri.is_some() {
         StickerOutcome::Saved
     } else {
