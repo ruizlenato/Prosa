@@ -1460,6 +1460,29 @@ fn build_media_bubble(
         overlay_children.push(KeyedView::new("download", dl_pill));
     }
 
+    let mut bottom_left_badges: Vec<KeyedView> = Vec::new();
+    if att.is_hd && !att.is_view_once {
+        // Future: add an auto-download quality setting (like WhatsApp mobile:
+        // auto-download Standard Quality / SD only, with an on-bubble button
+        // to download HD on demand). This setting will live in the app's
+        // Settings flyout once microsoft/windows-rs#5688 (FlyoutPresenter
+        // styling) is resolved.
+        let hd_badge = Border::new()
+            .background(Color::argb(235, 255, 255, 255))
+            .corner_radius(4.0)
+            .padding(Thickness::new(5.0, 1.0, 5.0, 1.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(
+                TextBlock::new()
+                    .text("HD")
+                    .font_size(11.0)
+                    .font_weight(FontWeight::BOLD)
+                    .foreground(Color::rgb(28, 28, 28))
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+        bottom_left_badges.push(KeyedView::new("hd-badge", hd_badge));
+    }
+
     if att.is_video {
         let badge_text = if att.is_gif {
             "GIF".to_string()
@@ -1472,9 +1495,7 @@ fn build_media_bubble(
             .background(Color::argb(0x88, 0x00, 0x00, 0x00))
             .corner_radius(4.0)
             .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-            .margin(Thickness::new(6.0, 0.0, 0.0, 6.0))
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Bottom)
+            .vertical_alignment(VerticalAlignment::Center)
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -1493,7 +1514,20 @@ fn build_media_bubble(
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
             );
-        overlay_children.push(KeyedView::new("video-badge", badge));
+        bottom_left_badges.push(KeyedView::new("video-badge", badge));
+    }
+
+    if !bottom_left_badges.is_empty() {
+        let badges_row = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.0)
+            .margin(Thickness::new(8.0, 0.0, 0.0, 8.0))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .grid_row(0)
+            .grid_column(0)
+            .keyed_children(bottom_left_badges);
+        overlay_children.push(KeyedView::new("bottom-left-badges", badges_row));
     }
 
     if caption_el.is_none() {
@@ -4059,6 +4093,7 @@ mod tests {
             duration_secs: None,
             file_length: None,
             is_gif: false,
+            is_hd: false,
             is_view_once: false,
             downloading: false,
             waveform: None,
