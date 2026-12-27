@@ -140,7 +140,8 @@ impl Store {
                 quoted_message_id TEXT,
                 quoted_sender_jid TEXT,
                 quoted_text TEXT,
-                quoted_media_type TEXT
+                quoted_media_type TEXT,
+                mentioned_jids TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
                 ON messages (chat_jid, timestamp DESC, id DESC);
@@ -261,6 +262,7 @@ impl Store {
             ("quoted_sender_jid", "TEXT"),
             ("quoted_text", "TEXT"),
             ("quoted_media_type", "TEXT"),
+            ("mentioned_jids", "TEXT"),
         ] {
             if !existing.iter().any(|name| name == col) {
                 self.conn
@@ -445,7 +447,8 @@ impl Store {
                 COALESCE(m.is_read, 0),
                 c.unread_count,
                 COALESCE(m.is_deleted, 0),
-                COALESCE(c.admins_only, 0)
+                COALESCE(c.admins_only, 0),
+                m.mentioned_jids
             FROM chats c
             LEFT JOIN contacts ct ON ct.jid = c.jid
             LEFT JOIN messages m ON m.id = c.last_message_id
@@ -466,10 +469,12 @@ impl Store {
             let contact_saved: bool = row.get::<_, i64>(2)? != 0;
             let raw_sender_name: String = row.get(8)?;
             let is_deleted = row.get::<_, i64>(15)? != 0;
+            let mentioned_jids: Option<String> = row.get(17)?;
             let last_message: Option<String> = if is_deleted {
                 Some("This message was deleted".to_string())
             } else {
-                row.get(6)?
+                let raw: Option<String> = row.get(6)?;
+                raw.map(|text| self.resolve_mentions_in_text(&text, mentioned_jids.as_deref()))
             };
             let last_media_type: String = if is_deleted {
                 String::new()
@@ -742,7 +747,9 @@ impl Store {
                     WHEN COALESCE(qm.is_deleted, 0) = 0 AND qm.media_type IN ('image', 'video')
                     THEN qm.raw_proto
                     ELSE NULL
-                END AS quoted_proto
+                END AS quoted_proto,
+                m.mentioned_jids,
+                qm.mentioned_jids
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -815,7 +822,9 @@ impl Store {
                     WHEN COALESCE(qm.is_deleted, 0) = 0 AND qm.media_type IN ('image', 'video')
                     THEN qm.raw_proto
                     ELSE NULL
-                END AS quoted_proto
+                END AS quoted_proto,
+                m.mentioned_jids,
+                qm.mentioned_jids
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -845,7 +854,7 @@ impl Store {
             };
             let quoted_message_id: Option<String> = row.get(13)?;
             let quoted_sender_jid: String = row.get(14)?;
-            let quoted_text: Option<String> = row.get(15)?;
+            let raw_quoted_text: Option<String> = row.get(15)?;
             let quoted_media_type: String = row.get(16)?;
             let quoted_sender_name: String = row.get(17)?;
             let quoted_sender_saved = row.get::<_, i64>(18)? != 0;
@@ -855,6 +864,8 @@ impl Store {
             let is_deleted = row.get::<_, i64>(12)? != 0;
             let sticker_proto: Option<Vec<u8>> = row.get(20)?;
             let quoted_proto: Option<Vec<u8>> = row.get(21)?;
+            let mentioned_jids: Option<String> = row.get(22)?;
+            let quoted_mentioned_jids: Option<String> = row.get(23)?;
             let mut decoded_reply: Option<wa::Message> = None;
             let mut text_content: Option<String> = row.get(5)?;
             let (sticker_uri, sticker_audio_uri, sticker_has_audio) =
@@ -918,6 +929,10 @@ impl Store {
             } else {
                 None
             };
+            let text_content = text_content
+                .map(|text| self.resolve_mentions_in_text(&text, mentioned_jids.as_deref()));
+            let quoted_text = raw_quoted_text
+                .map(|text| self.resolve_mentions_in_text(&text, quoted_mentioned_jids.as_deref()));
             let has_quote = quoted_message_id.as_deref().is_some_and(|s| !s.is_empty())
                 || quoted_text.as_deref().is_some_and(|s| !s.is_empty())
                 || !quoted_media_type.is_empty();
@@ -1028,14 +1043,201 @@ impl Store {
 
     pub fn get_meta(&self, key: &str) -> Option<String> {
         self.conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")
+            .ok()?
+            .query_row(params![key], |row| row.get(0))
             .optional()
             .ok()
             .flatten()
+    }
+
+    pub fn set_own_identity(&self, pn_jid: &str, lid_jid: &str, push_name: &str) {
+        if !pn_jid.is_empty() {
+            let _ = self.set_meta("own_pn_jid", pn_jid);
+        }
+        if !lid_jid.is_empty() {
+            let _ = self.set_meta("own_lid_jid", lid_jid);
+        }
+        if !push_name.is_empty() {
+            let _ = self.set_meta("own_push_name", push_name);
+        }
+    }
+
+    fn resolve_mention_label(
+        &self,
+        raw_jid: &str,
+        allow_phone_fallback: bool,
+    ) -> Option<String> {
+        let mapped_pn = if raw_jid.ends_with("@lid") {
+            self.conn
+                .prepare_cached("SELECT pn FROM lid_mappings WHERE lid = ?1")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![raw_jid], |row| row.get::<_, String>(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            None
+        };
+        let mapped_from_lid = mapped_pn.is_some();
+        let canonical = mapped_pn.as_deref().unwrap_or(raw_jid);
+
+        let own_pn = self.get_meta("own_pn_jid");
+        let own_lid = self.get_meta("own_lid_jid");
+        let is_own = own_pn
+            .as_deref()
+            .is_some_and(|pn| !pn.is_empty() && (pn == canonical || pn == raw_jid))
+            || own_lid
+                .as_deref()
+                .is_some_and(|lid| !lid.is_empty() && (lid == canonical || lid == raw_jid));
+        if is_own {
+            if let Some(push) = self.get_meta("own_push_name") {
+                let clean = sanitize_display_name(&push);
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+            if let Some(pn) = own_pn.as_deref().filter(|p| super::contacts::is_pn_jid(p))
+                && let Some(digits) = phone_digits_from_jid(pn)
+            {
+                let formatted = crate::screens::intl_phone(&digits);
+                if !formatted.is_empty() {
+                    return Some(formatted);
+                }
+            }
+        }
+
+        let lookup_contact = |jid: &str| -> Option<String> {
+            let raw_name: String = self
+                .conn
+                .prepare_cached(
+                    "SELECT COALESCE(
+                        NULLIF(full_name, ''),
+                        NULLIF(first_name, ''),
+                        NULLIF(verified_name, ''),
+                        NULLIF(push_name, ''),
+                        ''
+                    ) FROM contacts WHERE jid = ?1",
+                )
+                .ok()?
+                .query_row(params![jid], |row| row.get(0))
+                .optional()
+                .ok()
+                .flatten()?;
+            let clean = sanitize_display_name(&raw_name);
+            (!clean.is_empty()).then_some(clean)
+        };
+
+        if let Some(name) = lookup_contact(canonical) {
+            return Some(name);
+        }
+        if canonical != raw_jid
+            && let Some(name) = lookup_contact(raw_jid)
+        {
+            return Some(name);
+        }
+
+        if (allow_phone_fallback || mapped_from_lid) && super::contacts::is_pn_jid(canonical)
+            && let Some(digits) = phone_digits_from_jid(canonical)
+        {
+            let formatted = crate::screens::intl_phone(&digits);
+            if !formatted.is_empty() {
+                return Some(formatted);
+            }
+        }
+
+        None
+    }
+
+    fn resolve_mentions_in_text(&self, text: &str, mentioned_jids: Option<&str>) -> String {
+        if !text.contains('@') {
+            return text.to_string();
+        }
+        let lowered = text.to_ascii_lowercase();
+        let mut url_ranges = Vec::new();
+        let mut search_from = 0;
+        while search_from < lowered.len() {
+            let slice = &lowered[search_from..];
+            let next_rel = match (slice.find("http://"), slice.find("https://")) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            let start = search_from + next_rel;
+            let len = text[start..]
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(text.len() - start);
+            let end = start + len;
+            url_ranges.push((start, end));
+            search_from = end;
+        }
+
+        let explicit_mentions: Vec<&str> = mentioned_jids
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut out: Option<String> = None;
+        let mut copied = 0;
+        for (at, _) in text.match_indices('@') {
+            if at < copied {
+                continue;
+            }
+            if text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric())
+            {
+                continue;
+            }
+            if url_ranges.iter().any(|(s, e)| at >= *s && at < *e) {
+                continue;
+            }
+            let after = &text[at + 1..];
+            let digit_len = after
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after.len());
+            if digit_len == 0 {
+                continue;
+            }
+            let digits = &after[..digit_len];
+            let resolved = if let Some(jid) = explicit_mentions
+                .iter()
+                .copied()
+                .find(|jid| jid.split('@').next() == Some(digits))
+            {
+                self.resolve_mention_label(jid, true)
+            } else if digits.len() >= 7 {
+                self.resolve_mention_label(&format!("{digits}@lid"), false)
+                    .or_else(|| {
+                        self.resolve_mention_label(&format!("{digits}@s.whatsapp.net"), false)
+                    })
+            } else {
+                None
+            };
+            let Some(label) = resolved else {
+                continue;
+            };
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[copied..at]);
+            buf.push('@');
+            buf.push_str(&label);
+            copied = at + 1 + digit_len;
+        }
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[copied..]);
+                buf
+            }
+            None => text.to_string(),
+        }
     }
 
     pub fn upsert_contact(&self, contact: &NewContact) -> Result<(), StoreError> {
@@ -1477,14 +1679,17 @@ impl Store {
             .execute(params![msg.chat_jid, msg.timestamp, msg.id])?;
 
         let clean_push = sanitize_display_name(&msg.push_name);
+        let mentioned_jids =
+            (!msg.mentioned_jids.is_empty()).then(|| msg.mentioned_jids.join(","));
         let inserted = self
             .conn
             .prepare_cached(
                 "INSERT OR IGNORE INTO messages
                  (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, text_content,
                   message_type, media_type, timestamp, push_name, edited_at, raw_proto,
-                  quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                  quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type,
+                  mentioned_jids)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )?
             .execute(params![
                 msg.id,
@@ -1504,6 +1709,7 @@ impl Store {
                 msg.quoted_sender_jid,
                 msg.quoted_text,
                 msg.quoted_media_type,
+                mentioned_jids,
             ])?
             > 0;
 
@@ -1511,6 +1717,7 @@ impl Store {
             if msg.quoted_message_id.is_some()
                 || msg.quoted_text.is_some()
                 || msg.quoted_media_type.is_some()
+                || mentioned_jids.is_some()
             {
                 self.conn
                     .prepare_cached(
@@ -1518,7 +1725,8 @@ impl Store {
                              quoted_message_id = COALESCE(quoted_message_id, ?2),
                              quoted_sender_jid = COALESCE(quoted_sender_jid, ?3),
                              quoted_text = COALESCE(quoted_text, ?4),
-                             quoted_media_type = COALESCE(quoted_media_type, ?5)
+                             quoted_media_type = COALESCE(quoted_media_type, ?5),
+                             mentioned_jids = COALESCE(mentioned_jids, ?6)
                          WHERE id = ?1",
                     )?
                     .execute(params![
@@ -1527,6 +1735,7 @@ impl Store {
                         msg.quoted_sender_jid,
                         msg.quoted_text,
                         msg.quoted_media_type,
+                        mentioned_jids,
                     ])?;
             }
             if msg.is_from_me {
@@ -2218,6 +2427,7 @@ mod tests {
             quoted_sender_jid: None,
             quoted_text: None,
             quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
         };
         assert!(store.save_message(&msg_b, None).unwrap());
         store.bump_chat_unread(b, 2000).unwrap();
@@ -2285,6 +2495,7 @@ mod tests {
                             quoted_sender_jid: None,
                             quoted_text: None,
                             quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                         },
                         None,
                     )
@@ -2336,6 +2547,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -2448,6 +2660,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -2488,6 +2701,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2562,6 +2776,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -2586,6 +2801,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -2610,6 +2826,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -2664,6 +2881,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2720,6 +2938,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2765,6 +2984,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2828,6 +3048,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2853,6 +3074,7 @@ mod tests {
                     quoted_sender_jid: Some(peer.to_string()),
                     quoted_text: Some("See you at 5".to_string()),
                     quoted_media_type: Some("text".to_string()),
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2878,6 +3100,7 @@ mod tests {
                     quoted_sender_jid: Some("me".to_string()),
                     quoted_text: None,
                     quoted_media_type: Some("text".to_string()),
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -2937,6 +3160,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -3070,6 +3294,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -3162,6 +3387,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -3252,6 +3478,7 @@ mod tests {
                         quoted_sender_jid: None,
                         quoted_text: None,
                         quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                     },
                     None,
                 )
@@ -3321,6 +3548,7 @@ mod tests {
             quoted_sender_jid: None,
             quoted_text: None,
             quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
         };
 
         store
@@ -3433,6 +3661,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -3490,6 +3719,7 @@ mod tests {
                     quoted_sender_jid: None,
                     quoted_text: None,
                     quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
                 },
                 None,
             )
@@ -3502,5 +3732,108 @@ mod tests {
         assert_eq!(store.message_chat_jid("missing"), None);
         assert!(store.chat_has_sender(group, sender_a));
         assert!(!store.chat_has_sender(group, sender_b));
+    }
+
+    #[test]
+    fn resolves_mentions_in_messages_quotes_and_chat_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x79u8; 32]).unwrap();
+        let group = "120363000000000099@g.us";
+
+        let alice_lid = "111222333444@lid";
+        let alice_pn = "5511999887766@s.whatsapp.net";
+        let bob_lid = "222333444555@lid";
+        let unknown_lid = "333444555666@lid";
+        let unknown_pn = "5511988776655@s.whatsapp.net";
+        let own_lid = "444555666777@lid";
+        let own_pn = "5511977665544@s.whatsapp.net";
+
+        store.upsert_lid_mapping(alice_lid, alice_pn).unwrap();
+        store.upsert_lid_mapping(unknown_lid, unknown_pn).unwrap();
+        store.set_own_identity(own_pn, own_lid, "Renato");
+        store
+            .upsert_contact(&NewContact {
+                jid: alice_pn.to_string(),
+                full_name: Some("Alice".to_string()),
+                first_name: Some("Alice".to_string()),
+                push_name: None,
+                phone_number: Some("5511999887766".to_string()),
+                saved: true,
+            })
+            .unwrap();
+        store.upsert_push_name(bob_lid, "Bob").unwrap();
+
+        let save = |id: &str, text: &str, ts: i64, quoted_id: Option<&str>, mentions: Vec<&str>| {
+            store
+                .save_message(
+                    &NewMessage {
+                        id: id.to_string(),
+                        chat_jid: group.to_string(),
+                        sender_jid: alice_pn.to_string(),
+                        is_from_me: false,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: Some(text.to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp: ts,
+                        push_name: "Alice".to_string(),
+                        edited_at: None,
+                        raw_proto: None,
+                        quoted_message_id: quoted_id.map(str::to_string),
+                        quoted_sender_jid: quoted_id.map(|_| alice_pn.to_string()),
+                        quoted_text: None,
+                        quoted_media_type: quoted_id.map(|_| "text".to_string()),
+                        mentioned_jids: mentions.into_iter().map(str::to_string).collect(),
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+
+        save(
+            "m1",
+            "Oi @111222333444 e @222333444555 e @333444555666 e @444555666777",
+            1000,
+            None,
+            vec![alice_lid, bob_lid, unknown_lid, own_lid],
+        );
+        save(
+            "m2",
+            "PN @5511999887766 | email@111222333444 | https://example.com/@111222333444 | @2026",
+            2000,
+            Some("m1"),
+            vec![alice_pn],
+        );
+        save("m3", "Legacy @111222333444 e @333444555666", 3000, None, vec![]);
+
+        let messages = store.get_recent_messages(group, 10);
+        let expected_phone = crate::screens::intl_phone("5511988776655");
+        assert_eq!(
+            messages[0].text_content.as_deref(),
+            Some(format!("Oi @Alice e @Bob e @{expected_phone} e @Renato").as_str())
+        );
+        assert_eq!(
+            messages[1].text_content.as_deref(),
+            Some("PN @Alice | email@111222333444 | https://example.com/@111222333444 | @2026")
+        );
+        assert_eq!(
+            messages[1]
+                .quoted
+                .as_ref()
+                .and_then(|q| q.text_content.as_deref()),
+            Some(format!("Oi @Alice e @Bob e @{expected_phone} e @Renato").as_str())
+        );
+        assert_eq!(
+            messages[2].text_content.as_deref(),
+            Some(format!("Legacy @Alice e @{expected_phone}").as_str())
+        );
+
+        let chats = store.get_chat_list();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(
+            chats[0].last_message.as_deref(),
+            Some(format!("Legacy @Alice e @{expected_phone}").as_str())
+        );
     }
 }

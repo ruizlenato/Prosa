@@ -31,9 +31,9 @@ use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::history::{
-    MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, extract_message_content,
-    extract_message_mutation, extract_paired_media_upgrade, extract_quoted_message,
-    is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
+    MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, extract_mentioned_jids,
+    extract_message_content, extract_message_mutation, extract_paired_media_upgrade,
+    extract_quoted_message, is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -1080,6 +1080,16 @@ impl Worker {
                         self.avatars.enqueue(&own);
                     }
                 }
+                if let Some(ref store) = self.store {
+                    let own_pn = self.own_jid_str().unwrap_or_default();
+                    let own_lid = self.own_lid_str().unwrap_or_default();
+                    let push_name = self
+                        .client
+                        .as_ref()
+                        .map(|c| c.push_name())
+                        .unwrap_or_default();
+                    store.set_own_identity(&own_pn, &own_lid, &push_name);
+                }
                 let chats = self
                     .store
                     .as_ref()
@@ -1516,6 +1526,14 @@ impl Worker {
 
             let msg_id = info.id.to_string();
             let kind_str = kind.as_str().to_string();
+            let mentioned_jids = extract_mentioned_jids(Some(&inbound.message));
+            for raw_jid in &mentioned_jids {
+                if raw_jid.ends_with("@lid")
+                    && let Ok(parsed) = raw_jid.parse::<Jid>()
+                {
+                    let _ = self.resolve_jid_async(&parsed, None).await;
+                }
+            }
             let parsed_quote = extract_quoted_message(Some(&inbound.message));
             let (quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type) =
                 if let Some(q) = parsed_quote {
@@ -1560,6 +1578,7 @@ impl Worker {
                 quoted_sender_jid,
                 quoted_text,
                 quoted_media_type,
+                mentioned_jids,
             };
             prepared.push(PreparedBatchItem::Message {
                 chat_jid,
@@ -2003,6 +2022,7 @@ impl Worker {
                             quoted_sender_jid,
                             quoted_text,
                             quoted_media_type,
+                            mentioned_jids: msg.mentioned_jids,
                         };
                         if store.save_message(&new_msg, early).unwrap_or(false) {
                             saved_messages += 1;
@@ -2943,6 +2963,7 @@ impl Worker {
             quoted_sender_jid,
             quoted_text,
             quoted_media_type,
+            mentioned_jids: Vec::new(),
         };
         let early_receipt = self.early_events.take_receipt(&canonical, &msg_id);
         let Some(ref store) = self.store else {

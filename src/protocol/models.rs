@@ -69,6 +69,7 @@ pub struct NewMessage {
     pub quoted_sender_jid: Option<String>,
     pub quoted_text: Option<String>,
     pub quoted_media_type: Option<String>,
+    pub mentioned_jids: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

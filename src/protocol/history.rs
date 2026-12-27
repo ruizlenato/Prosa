@@ -60,6 +60,7 @@ pub struct ParsedHistoryMessage {
     pub user_receipts: Vec<(String, bool, bool)>,
     pub reactions: Vec<(String, String, i64)>,
     pub quoted: Option<ParsedQuote>,
+    pub mentioned_jids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,6 +425,32 @@ pub fn extract_message_content(
     Some((caption, kind, raw_proto))
 }
 
+pub fn extract_mentioned_jids(msg: Option<&Message>) -> Vec<String> {
+    let Some(msg) = msg else {
+        return Vec::new();
+    };
+    let base = unwrap_container(msg);
+    let inner = if let Some(child_wrapper) = base.associated_child_message.as_option()
+        && let Some(child) = child_wrapper.message.as_option().map(unwrap_container)
+        && is_media_album_child(base, child)
+    {
+        child
+    } else {
+        base
+    };
+    let Some(ctx) = inner.context_info() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for jid in &ctx.mentioned_jid {
+        let trimmed = jid.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 pub fn extract_quoted_message(msg: Option<&Message>) -> Option<ParsedQuote> {
     let ctx = msg?.context_info()?;
     let stanza_id = ctx.stanza_id.as_deref().filter(|s| !s.is_empty());
@@ -642,6 +669,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
                 .collect();
 
             let quoted = extract_quoted_message(wmi.message.as_option());
+            let mentioned_jids = extract_mentioned_jids(wmi.message.as_option());
             messages.push(ParsedHistoryMessage {
                 id,
                 is_from_me,
@@ -657,6 +685,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
                 user_receipts,
                 reactions,
                 quoted,
+                mentioned_jids,
             });
         }
 
@@ -1071,5 +1100,48 @@ mod tests {
         assert_eq!(caption.as_deref(), Some("Album photo"));
         assert_eq!(kind, MessageKind::Image);
         assert!(raw.is_some());
+    }
+
+    #[test]
+    fn extract_mentioned_jids_handles_text_and_image_caption_with_dedup() {
+        let mut text_ctx = wa::ContextInfo::default();
+        text_ctx.mentioned_jid = vec![
+            "111222333444@lid".to_string(),
+            "".to_string(),
+            "5511999990001@s.whatsapp.net".to_string(),
+            "111222333444@lid".to_string(),
+        ];
+        let mut etm = wa::message::ExtendedTextMessage::default();
+        etm.text = Some("@111222333444 @5511999990001 hi".to_string());
+        etm.context_info = Some(text_ctx).into();
+        let mut text_msg = wa::Message::default();
+        text_msg.extended_text_message = Some(etm).into();
+        assert_eq!(
+            extract_mentioned_jids(Some(&text_msg)),
+            vec![
+                "111222333444@lid".to_string(),
+                "5511999990001@s.whatsapp.net".to_string(),
+            ]
+        );
+
+        let mut img_ctx = wa::ContextInfo::default();
+        img_ctx.mentioned_jid = vec![
+            "999888777666@lid".to_string(),
+            "999888777666@lid".to_string(),
+        ];
+        let mut img = wa::message::ImageMessage::default();
+        img.caption = Some("look @999888777666".to_string());
+        img.context_info = Some(img_ctx).into();
+        let mut img_msg = wa::Message::default();
+        img_msg.image_message = Some(img).into();
+        assert_eq!(
+            extract_mentioned_jids(Some(&img_msg)),
+            vec!["999888777666@lid".to_string()]
+        );
+
+        let mut plain = wa::Message::default();
+        plain.conversation = Some("no mentions".to_string());
+        assert!(extract_mentioned_jids(Some(&plain)).is_empty());
+        assert!(extract_mentioned_jids(None).is_empty());
     }
 }
