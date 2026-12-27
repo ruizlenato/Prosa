@@ -70,6 +70,7 @@ struct ProsaApp {
     typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     profile_picture_url: Option<String>,
     messages: Arc<[MessageItem]>,
+    messages_chat_jid: Option<String>,
     selected_chat_jid: Option<String>,
     chat_open_generation: u64,
     messages_open_generation: u64,
@@ -104,6 +105,7 @@ impl ProsaApp {
                         self.chat_list = Arc::from([]);
                         self.typing_by_chat = Arc::new(HashMap::new());
                         self.messages = Arc::from([]);
+                        self.messages_chat_jid = None;
                         self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
                     }
@@ -135,6 +137,9 @@ impl ProsaApp {
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
                         self.typing_by_chat = Arc::new(HashMap::new());
+                        self.messages = Arc::from([]);
+                        self.messages_chat_jid = None;
+                        self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
                         self.screen = AppScreen::Welcome;
                     }
@@ -155,6 +160,7 @@ impl ProsaApp {
                         && self.chat_open_generation == generation
                     {
                         self.messages = Arc::from(messages);
+                        self.messages_chat_jid = Some(jid);
                         self.messages_open_generation = generation;
                         self.older_available = older_available;
                     }
@@ -169,6 +175,7 @@ impl ProsaApp {
                         && self.chat_open_generation == generation
                     {
                         self.messages = Arc::from(messages);
+                        self.messages_chat_jid = Some(jid);
                         self.older_available = older_available;
                     }
                 }
@@ -205,6 +212,7 @@ impl ProsaApp {
                         && self.chat_open_generation == generation
                     {
                         self.messages = Arc::from(messages);
+                        self.messages_chat_jid = Some(jid);
                         self.older_available = older_available;
                         self.jump_seq = self.jump_seq.wrapping_add(1);
                         self.jump_request = Some((self.jump_seq, target_id));
@@ -212,7 +220,10 @@ impl ProsaApp {
                 }
                 BackendEvent::ChatCanonicalized { from, to } => {
                     if self.selected_chat_jid.as_deref() == Some(from.as_str()) {
-                        self.selected_chat_jid = Some(to);
+                        self.selected_chat_jid = Some(to.clone());
+                    }
+                    if self.messages_chat_jid.as_deref() == Some(from.as_str()) {
+                        self.messages_chat_jid = Some(to);
                     }
                 }
                 BackendEvent::SyncProgress { total, completed } => {
@@ -265,6 +276,7 @@ impl Component for ProsaApp {
             typing_by_chat: Arc::new(HashMap::new()),
             profile_picture_url: None,
             messages: Arc::from([]),
+            messages_chat_jid: None,
             selected_chat_jid: None,
             chat_open_generation: 0,
             messages_open_generation: 0,
@@ -292,6 +304,10 @@ impl Component for ProsaApp {
             Message::Scheme(scheme) => self.scheme = scheme,
             Message::TogglePane => self.pane_open = !self.pane_open,
             Message::SelectChat(jid) => {
+                if self.selected_chat_jid.as_deref() != Some(jid.as_str()) {
+                    self.messages = Arc::from([]);
+                    self.messages_chat_jid = None;
+                }
                 self.selected_chat_jid = Some(jid.clone());
                 self.chat_open_generation = self.chat_open_generation.wrapping_add(1);
                 self.older_available = false;
@@ -440,6 +456,8 @@ impl Component for ProsaApp {
                     profile_picture_url: self.profile_picture_url.clone(),
                     render_gen: self.render_gen,
                     messages: Arc::clone(&self.messages),
+                    selected_chat_jid: self.selected_chat_jid.clone(),
+                    messages_chat_jid: self.messages_chat_jid.clone(),
                     messages_open_generation: self.messages_open_generation,
                     has_older: self.older_available,
                     jump_request: self.jump_request.clone(),

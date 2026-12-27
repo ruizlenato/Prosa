@@ -28,6 +28,8 @@ pub struct HomeProps {
     pub profile_picture_url: Option<String>,
     pub render_gen: u64,
     pub messages: Arc<[MessageItem]>,
+    pub selected_chat_jid: Option<String>,
+    pub messages_chat_jid: Option<String>,
     pub messages_open_generation: u64,
     pub has_older: bool,
     pub jump_request: Option<(u64, String)>,
@@ -57,6 +59,8 @@ impl PartialEq for HomeProps {
             && self.profile_picture_url == other.profile_picture_url
             && self.render_gen == other.render_gen
             && (Arc::ptr_eq(&self.messages, &other.messages) || self.messages == other.messages)
+            && self.selected_chat_jid == other.selected_chat_jid
+            && self.messages_chat_jid == other.messages_chat_jid
             && self.messages_open_generation == other.messages_open_generation
             && self.has_older == other.has_older
             && self.jump_request == other.jump_request
@@ -96,6 +100,7 @@ pub struct HomeScreen {
     selected_nav: String,
     search_text: String,
     selected_chat: Option<String>,
+    last_prop_selected_chat: Option<String>,
     reply_by_chat: HashMap<String, QuotedMessage>,
     composer_focus_gen: u64,
     typed_char_event: Option<(u64, char)>,
@@ -135,7 +140,8 @@ impl Component for HomeScreen {
             pane_ready: false,
             selected_nav: "chats".to_string(),
             search_text: String::new(),
-            selected_chat: None,
+            selected_chat: input.selected_chat_jid.clone(),
+            last_prop_selected_chat: input.selected_chat_jid.clone(),
             reply_by_chat: HashMap::new(),
             composer_focus_gen: 0,
             typed_char_event: None,
@@ -164,7 +170,13 @@ impl Component for HomeScreen {
         if !self.is_dragging {
             self.left_panel_ratio = input.left_panel_ratio;
         }
-        if !self.selected_message_ids.is_empty() {
+        if input.selected_chat_jid != self.last_prop_selected_chat {
+            if self.selected_chat == self.last_prop_selected_chat {
+                self.selected_chat = input.selected_chat_jid.clone();
+            }
+            self.last_prop_selected_chat = input.selected_chat_jid.clone();
+        }
+        if !self.selected_message_ids.is_empty() && self.selected_chat == input.messages_chat_jid {
             self.selected_message_ids
                 .retain(|id| input.messages.iter().any(|m| &m.id == id));
             if self.selected_message_ids.is_empty() {
@@ -351,6 +363,22 @@ impl Component for HomeScreen {
             on_delete: context.callback(HomeMessage::RequestDelete),
         };
 
+        let messages_loaded_for_selected =
+            self.selected_chat.is_some() && self.selected_chat == input.messages_chat_jid;
+        let empty_messages: Arc<[MessageItem]> = Arc::from([]);
+        let active_messages = if messages_loaded_for_selected {
+            &input.messages
+        } else {
+            &empty_messages
+        };
+        let active_has_older = messages_loaded_for_selected && input.has_older;
+        let active_jump_request = if messages_loaded_for_selected {
+            input.jump_request.as_ref()
+        } else {
+            None
+        };
+        let messages_loading = self.selected_chat.is_some() && !messages_loaded_for_selected;
+
         let content: View = if self.selected_nav == "channels" {
             let active: &[ChatListItem] = &input.channel_list;
 
@@ -399,10 +427,11 @@ impl Component for HomeScreen {
             let channel_detail = chat_detail::chat_detail(
                 selected_chat_name.as_deref(),
                 selected_chat_avatar.as_deref(),
-                &input.messages,
+                active_messages,
                 input.messages_open_generation,
-                input.has_older,
-                input.jump_request.as_ref(),
+                messages_loading,
+                active_has_older,
+                active_jump_request,
                 selected_typing,
                 &input.on_load_older,
                 &input.on_jump_to_message,
@@ -491,10 +520,11 @@ impl Component for HomeScreen {
             let chat_detail = chat_detail::chat_detail(
                 selected_chat_name.as_deref(),
                 selected_chat_avatar.as_deref(),
-                &input.messages,
+                active_messages,
                 input.messages_open_generation,
-                input.has_older,
-                input.jump_request.as_ref(),
+                messages_loading,
+                active_has_older,
+                active_jump_request,
                 selected_typing,
                 &input.on_load_older,
                 &input.on_jump_to_message,

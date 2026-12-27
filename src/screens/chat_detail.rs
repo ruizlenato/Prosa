@@ -1850,6 +1850,7 @@ struct MessageListProps {
     chat_jid: String,
     messages: Arc<[MessageItem]>,
     open_generation: u64,
+    is_loading: bool,
     has_older: bool,
     jump_request: Option<(u64, String)>,
     typing: Vec<TypingParticipant>,
@@ -1868,6 +1869,7 @@ impl PartialEq for MessageListProps {
         self.chat_jid == other.chat_jid
             && (Arc::ptr_eq(&self.messages, &other.messages) || self.messages == other.messages)
             && self.open_generation == other.open_generation
+            && self.is_loading == other.is_loading
             && self.has_older == other.has_older
             && self.jump_request == other.jump_request
             && self.typing == other.typing
@@ -2714,6 +2716,9 @@ impl Component for MessageList {
         if self.chat_jid != input.chat_jid {
             chat_or_gen_changed = true;
             self.chat_jid = input.chat_jid.clone();
+            self.metrics.vertical_offset = 0.0;
+            self.metrics.extent_height = 0.0;
+            self.metrics.viewport_height = 0.0;
             self.scroll_request = None;
             self.pending_open = false;
             self.open_ready = false;
@@ -2957,6 +2962,12 @@ impl Component for MessageList {
         let has_older = input.has_older;
         let chat_jid = input.chat_jid.as_str();
         let scheme = input.scheme;
+        if input.is_loading {
+            return Border::new()
+                .background(Color::transparent())
+                .grid_row(1)
+                .into();
+        }
         if messages.is_empty() && input.typing.is_empty() {
             Border::new()
                 .background(Color::transparent())
@@ -3520,6 +3531,7 @@ pub fn chat_detail(
     selected_chat_avatar: Option<&str>,
     messages: &Arc<[MessageItem]>,
     messages_open_generation: u64,
+    messages_loading: bool,
     has_older: bool,
     jump_request: Option<&(u64, String)>,
     typing: &[TypingParticipant],
@@ -3607,6 +3619,7 @@ pub fn chat_detail(
             chat_jid: chat_jid.to_string(),
             messages: Arc::clone(messages),
             open_generation: messages_open_generation,
+            is_loading: messages_loading,
             has_older,
             jump_request: jump_request.cloned(),
             typing: typing.to_vec(),
