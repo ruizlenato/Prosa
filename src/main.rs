@@ -69,7 +69,7 @@ struct ProsaApp {
     channel_list: Arc<[ChatListItem]>,
     typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     profile_picture_url: Option<String>,
-    messages: Arc<[MessageItem]>,
+    messages: Arc<[Arc<MessageItem>]>,
     messages_chat_jid: Option<String>,
     selected_chat_jid: Option<String>,
     chat_open_generation: u64,
@@ -80,6 +80,7 @@ struct ProsaApp {
     left_panel_ratio: f64,
     render_gen: u64,
     lightbox_message_id: Option<String>,
+    lightbox_items: Arc<[screens::lightbox::LightboxItem]>,
 }
 
 fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<ProsaApp>) {
@@ -92,8 +93,22 @@ fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<Pros
     });
 }
 
+fn wrap_messages(messages: Vec<MessageItem>) -> Arc<[Arc<MessageItem>]> {
+    messages.into_iter().map(Arc::new).collect()
+}
+
 impl ProsaApp {
+    fn rebuild_lightbox_items(&mut self) {
+        if self.lightbox_message_id.is_some() {
+            let chat_jid = self.selected_chat_jid.as_deref().unwrap_or_default();
+            self.lightbox_items = Arc::from(screens::lightbox::build_items(&self.messages, chat_jid));
+        } else {
+            self.lightbox_items = Arc::from([]);
+        }
+    }
+
     fn drain_backend_events(&mut self) {
+        let mut messages_changed = false;
         while let Ok(event) = self.backend.try_recv() {
             self.render_gen = self.render_gen.wrapping_add(1);
             match event {
@@ -108,6 +123,7 @@ impl ProsaApp {
                         self.messages_chat_jid = None;
                         self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
+                        self.lightbox_items = Arc::from([]);
                     }
                     LinkStatus::Starting | LinkStatus::Connecting => {
                         self.error = None;
@@ -141,6 +157,7 @@ impl ProsaApp {
                         self.messages_chat_jid = None;
                         self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
+                        self.lightbox_items = Arc::from([]);
                         self.screen = AppScreen::Welcome;
                     }
                 },
@@ -159,10 +176,11 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = Arc::from(messages);
+                        self.messages = wrap_messages(messages);
                         self.messages_chat_jid = Some(jid);
                         self.messages_open_generation = generation;
                         self.older_available = older_available;
+                        messages_changed = true;
                     }
                 }
                 BackendEvent::MessagesUpdated {
@@ -174,9 +192,10 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = Arc::from(messages);
+                        self.messages = wrap_messages(messages);
                         self.messages_chat_jid = Some(jid);
                         self.older_available = older_available;
+                        messages_changed = true;
                     }
                 }
                 BackendEvent::OlderMessagesLoaded {
@@ -191,12 +210,14 @@ impl ProsaApp {
                         if !messages.is_empty() {
                             let existing: std::collections::HashSet<&str> =
                                 self.messages.iter().map(|m| m.id.as_str()).collect();
-                            let mut merged: Vec<MessageItem> = messages
+                            let mut merged: Vec<Arc<MessageItem>> = messages
                                 .into_iter()
                                 .filter(|m| !existing.contains(m.id.as_str()))
+                                .map(Arc::new)
                                 .collect();
-                            merged.extend(self.messages.iter().cloned());
+                            merged.extend(self.messages.iter().map(Arc::clone));
                             self.messages = Arc::from(merged);
+                            messages_changed = true;
                         }
                         self.older_available = older_available;
                     }
@@ -211,19 +232,22 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = Arc::from(messages);
+                        self.messages = wrap_messages(messages);
                         self.messages_chat_jid = Some(jid);
                         self.older_available = older_available;
                         self.jump_seq = self.jump_seq.wrapping_add(1);
                         self.jump_request = Some((self.jump_seq, target_id));
+                        messages_changed = true;
                     }
                 }
                 BackendEvent::ChatCanonicalized { from, to } => {
                     if self.selected_chat_jid.as_deref() == Some(from.as_str()) {
                         self.selected_chat_jid = Some(to.clone());
+                        messages_changed = true;
                     }
                     if self.messages_chat_jid.as_deref() == Some(from.as_str()) {
                         self.messages_chat_jid = Some(to);
+                        messages_changed = true;
                     }
                 }
                 BackendEvent::SyncProgress { total, completed } => {
@@ -245,6 +269,9 @@ impl ProsaApp {
             && !self.messages.iter().any(|message| message.id == active_id)
         {
             self.lightbox_message_id = None;
+            self.lightbox_items = Arc::from([]);
+        } else if messages_changed && self.lightbox_message_id.is_some() {
+            self.rebuild_lightbox_items();
         }
     }
 }
@@ -286,6 +313,7 @@ impl Component for ProsaApp {
             left_panel_ratio: screens::home::DEFAULT_LEFT_PANEL_RATIO,
             render_gen: 0,
             lightbox_message_id: None,
+            lightbox_items: Arc::from([]),
         }
     }
 
@@ -313,6 +341,7 @@ impl Component for ProsaApp {
                 self.older_available = false;
                 self.jump_request = None;
                 self.lightbox_message_id = None;
+                self.lightbox_items = Arc::from([]);
                 self.backend.send(Command::OpenChat {
                     jid,
                     generation: self.chat_open_generation,
@@ -364,8 +393,14 @@ impl Component for ProsaApp {
                 self.left_panel_ratio = ratio;
                 self.backend.send(Command::SetLeftPanelRatio(ratio));
             }
-            Message::OpenMedia(message_id) => self.lightbox_message_id = Some(message_id),
-            Message::CloseMedia => self.lightbox_message_id = None,
+            Message::OpenMedia(message_id) => {
+                self.lightbox_message_id = Some(message_id);
+                self.rebuild_lightbox_items();
+            }
+            Message::CloseMedia => {
+                self.lightbox_message_id = None;
+                self.lightbox_items = Arc::from([]);
+            }
             Message::SelectMedia(message_id) => {
                 if self.messages.iter().any(|message| message.id == message_id) {
                     self.lightbox_message_id = Some(message_id);
@@ -495,26 +530,23 @@ impl Component for ProsaApp {
         ];
         if is_main
             && let Some(active_id) = self.lightbox_message_id.as_deref()
-        {
-            let chat_jid = self.selected_chat_jid.as_deref().unwrap_or_default();
-            let items = screens::lightbox::build_items(&self.messages, chat_jid);
-            if let Some(current_index) = items
+            && let Some(current_index) = self
+                .lightbox_items
                 .iter()
                 .position(|item| item.message_id == active_id)
-            {
-                let overlay = View::component::<screens::lightbox::LightboxOverlay>(
-                    screens::lightbox::LightboxProps {
-                        items: Arc::from(items),
-                        current_index,
-                        on_close: context.message(Message::CloseMedia),
-                        on_select_message: context.callback(Message::SelectMedia),
-                    },
-                );
-                root_children.push(KeyedView::new(
-                    "lightbox",
-                    Border::new().grid_row(0).grid_row_span(2).content(overlay),
-                ));
-            }
+        {
+            let overlay = View::component::<screens::lightbox::LightboxOverlay>(
+                screens::lightbox::LightboxProps {
+                    items: Arc::clone(&self.lightbox_items),
+                    current_index,
+                    on_close: context.message(Message::CloseMedia),
+                    on_select_message: context.callback(Message::SelectMedia),
+                },
+            );
+            root_children.push(KeyedView::new(
+                "lightbox",
+                Border::new().grid_row(0).grid_row_span(2).content(overlay),
+            ));
         }
 
         Grid::new()

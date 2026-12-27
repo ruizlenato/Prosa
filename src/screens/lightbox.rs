@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -146,6 +146,12 @@ struct GpuPipeline {
     _frame_texture: Option<ID3D11Texture2D>,
 }
 
+#[derive(Default)]
+struct FrameSignal {
+    pending: bool,
+    stopped: bool,
+}
+
 pub struct LightboxOverlay {
     root_ref: ElementRef<Border>,
     host_ref: ElementRef<Grid>,
@@ -165,7 +171,7 @@ pub struct LightboxOverlay {
     video_token: Option<i64>,
     video_message_id: Option<String>,
     alive: Arc<AtomicBool>,
-    frame_signal: Arc<(Mutex<bool>, Condvar)>,
+    frame_signal: Arc<(Mutex<FrameSignal>, Condvar)>,
     _frame_task: Option<ComponentTask>,
     _poll_timer: Option<ComponentTimer>,
     is_playing: bool,
@@ -183,6 +189,7 @@ pub struct LightboxOverlay {
     _notice_timer: Option<ComponentTimer>,
     window_handle: Option<isize>,
     accent: Color,
+    last_window_title: RefCell<Option<String>>,
     _focus_timer: Option<ComponentTimer>,
     _save_task: Option<ComponentTask>,
 }
@@ -190,6 +197,14 @@ pub struct LightboxOverlay {
 impl Drop for LightboxOverlay {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        {
+            let mut state = self
+                .frame_signal
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stopped = true;
+        }
         self.frame_signal.1.notify_all();
         if let (Some(player), Some(token)) = (&self.player, self.video_token.take()) {
             let _ = player.RemoveVideoFrameAvailable(token);
@@ -281,26 +296,31 @@ impl LightboxOverlay {
         let signal = Arc::clone(&self.frame_signal);
         self._frame_task = Some(context.spawn_background(move |cancel| {
             let (lock, cvar) = &*signal;
-            if let Ok(mut pending) = lock.lock() {
-                while !*pending && alive.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                    let (guard, _) = match cvar.wait_timeout(pending, Duration::from_millis(100)) {
-                        Ok(res) => res,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    pending = guard;
-                }
-                *pending = false;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !state.pending
+                && !state.stopped
+                && alive.load(Ordering::Acquire)
+                && !cancel.is_cancelled()
+            {
+                state = cvar
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
+            state.pending = false;
             LightboxMessage::RenderFrame
         }));
     }
 
     fn arm_poll_timer(&mut self, context: &ComponentContext<Self>) {
-        if self.player.is_some() && self.alive.load(Ordering::Acquire) {
+        if self.is_playing && self.player.is_some() && self.alive.load(Ordering::Acquire) {
             self._poll_timer = Some(context.set_timeout(
                 Duration::from_millis(200),
                 LightboxMessage::PollPlayback,
             ));
+        } else {
+            self._poll_timer = None;
         }
     }
 
@@ -360,13 +380,14 @@ impl LightboxOverlay {
         let _ = player.SetVolume(self.volume);
         let _ = player.SetIsMuted(self.is_muted);
 
+        self.frame_signal = Arc::new((Mutex::new(FrameSignal::default()), Condvar::new()));
         let signal = Arc::clone(&self.frame_signal);
         let token = player
             .VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
                 move |_, _| {
                     let (lock, cvar) = &*signal;
-                    if let Ok(mut pending) = lock.lock() {
-                        *pending = true;
+                    if let Ok(mut state) = lock.lock() {
+                        state.pending = true;
                         cvar.notify_one();
                     }
                     Ok(())
@@ -401,6 +422,7 @@ impl LightboxOverlay {
                 self.is_playing = true;
             }
             self.player = Some(player);
+            self.arm_poll_timer(context);
         } else if let Some(compositor) = self.compositor.clone() {
             let (width, height) = self.stage_size;
             if width > 0.0 && height > 0.0 {
@@ -427,9 +449,16 @@ impl LightboxOverlay {
         if self.gpu.take().is_some() {
             let _ = self.host_ref.request_set_child_visual(None, |_| {});
         }
-        if let Ok(mut pending) = self.frame_signal.0.lock() {
-            *pending = false;
+        {
+            let mut state = self
+                .frame_signal
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.pending = false;
+            state.stopped = true;
         }
+        self.frame_signal.1.notify_all();
         self.video_message_id = None;
         self.is_playing = false;
     }
@@ -566,7 +595,12 @@ impl LightboxOverlay {
             }
         }
         if let Ok(state) = session.PlaybackState() {
-            self.is_playing = state == MediaPlaybackState::Playing;
+            self.is_playing = matches!(
+                state,
+                MediaPlaybackState::Playing
+                    | MediaPlaybackState::Opening
+                    | MediaPlaybackState::Buffering
+            );
         }
     }
 
@@ -1046,7 +1080,7 @@ impl Component for LightboxOverlay {
             video_token: None,
             video_message_id: None,
             alive: Arc::new(AtomicBool::new(true)),
-            frame_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            frame_signal: Arc::new((Mutex::new(FrameSignal::default()), Condvar::new())),
             _frame_task: None,
             _poll_timer: None,
             is_playing: false,
@@ -1064,6 +1098,7 @@ impl Component for LightboxOverlay {
             _notice_timer: None,
             window_handle: None,
             accent: system_accent(),
+            last_window_title: RefCell::new(None),
             _focus_timer: focus_timer,
             _save_task: None,
         }
@@ -1242,6 +1277,7 @@ impl Component for LightboxOverlay {
                 }
             }
             LightboxMessage::PollPlayback => {
+                self._poll_timer = None;
                 if self.player.is_some() && self.alive.load(Ordering::Acquire) {
                     self.poll_playback();
                     self.arm_poll_timer(context);
@@ -1252,6 +1288,7 @@ impl Component for LightboxOverlay {
                     if self.is_playing {
                         let _ = player.Pause();
                         self.is_playing = false;
+                        self._poll_timer = None;
                     } else {
                         if self.position_secs >= self.duration_secs - 0.1
                             && let Ok(session) = player.PlaybackSession()
@@ -1261,6 +1298,7 @@ impl Component for LightboxOverlay {
                         }
                         let _ = player.Play();
                         self.is_playing = true;
+                        self.arm_poll_timer(context);
                     }
                 }
                 self.playback_guard_until = Some(Instant::now() + Duration::from_millis(500));
@@ -1343,7 +1381,14 @@ impl Component for LightboxOverlay {
             return Border::new().into();
         };
         let time_label = format_lightbox_timestamp(item.timestamp);
-        context.window_title(window_title(&item.sender_name, &time_label));
+        let title = window_title(&item.sender_name, &time_label);
+        {
+            let mut last_title = self.last_window_title.borrow_mut();
+            if last_title.as_deref() != Some(title.as_str()) {
+                context.window_title(title.clone());
+                *last_title = Some(title.clone());
+            }
+        }
 
         let mut children: Vec<KeyedView> = Vec::with_capacity(10);
         children.push(KeyedView::new("backdrop", backdrop_layer()));
@@ -1354,7 +1399,7 @@ impl Component for LightboxOverlay {
                 .background(Color::argb(0x32, 0x00, 0x00, 0x00))
                 .content(
                     TextBlock::new()
-                        .text(window_title(&item.sender_name, &time_label))
+                        .text(title)
                         .font_size(12.0)
                         .foreground(title_foreground())
                         .vertical_alignment(VerticalAlignment::Center)
@@ -1529,7 +1574,7 @@ fn film_capacity(available_width: f64) -> usize {
     if fit > 1 && fit % 2 == 0 { fit - 1 } else { fit }
 }
 
-pub fn build_items(messages: &[MessageItem], chat_jid: &str) -> Vec<LightboxItem> {
+pub fn build_items(messages: &[Arc<MessageItem>], chat_jid: &str) -> Vec<LightboxItem> {
     messages
         .iter()
         .filter(|message| !message.is_deleted)

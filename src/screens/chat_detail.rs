@@ -340,8 +340,8 @@ fn quote_highlight_color(scheme: ColorScheme) -> Color {
     }
 }
 
-fn estimate_message_scroll_offset(
-    messages: &[MessageItem],
+fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
+    messages: &[T],
     target_id: &str,
     has_older: bool,
     extent_height: f64,
@@ -356,6 +356,7 @@ fn estimate_message_scroll_offset(
     let mut target_mid: Option<f64> = None;
 
     for msg in messages {
+        let msg = std::borrow::Borrow::borrow(msg);
         if let Some((key, _)) = date_header_for_timestamp(msg.timestamp, today)
             && last_date_key.as_deref() != Some(key.as_str())
         {
@@ -1848,7 +1849,7 @@ impl Component for TypingBubble {
 #[derive(Clone)]
 struct MessageListProps {
     chat_jid: String,
-    messages: Arc<[MessageItem]>,
+    messages: Arc<[Arc<MessageItem>]>,
     open_generation: u64,
     is_loading: bool,
     has_older: bool,
@@ -1867,7 +1868,13 @@ struct MessageListProps {
 impl PartialEq for MessageListProps {
     fn eq(&self, other: &Self) -> bool {
         self.chat_jid == other.chat_jid
-            && (Arc::ptr_eq(&self.messages, &other.messages) || self.messages == other.messages)
+            && (Arc::ptr_eq(&self.messages, &other.messages)
+                || (self.messages.len() == other.messages.len()
+                    && self
+                        .messages
+                        .iter()
+                        .zip(other.messages.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)))
             && self.open_generation == other.open_generation
             && self.is_loading == other.is_loading
             && self.has_older == other.has_older
@@ -1956,8 +1963,8 @@ struct PrependAnchor {
 
 #[derive(Clone)]
 struct MessageRowProps {
-    msg: MessageItem,
-    chat_jid: String,
+    msg: Arc<MessageItem>,
+    chat_jid: Arc<str>,
     is_group: bool,
     is_first_in_group: bool,
     top_margin: f64,
@@ -1968,13 +1975,13 @@ struct MessageRowProps {
     is_selected: bool,
     audio_playback: Option<AudioPlaybackView>,
     scheme: ColorScheme,
-    actions: RowActions,
+    actions: std::rc::Rc<RowActions>,
 }
 
 impl PartialEq for MessageRowProps {
     fn eq(&self, other: &Self) -> bool {
-        self.msg == other.msg
-            && self.chat_jid == other.chat_jid
+        (Arc::ptr_eq(&self.msg, &other.msg) || self.msg == other.msg)
+            && (Arc::ptr_eq(&self.chat_jid, &other.chat_jid) || self.chat_jid == other.chat_jid)
             && self.is_group == other.is_group
             && self.is_first_in_group == other.is_first_in_group
             && self.top_margin.to_bits() == other.top_margin.to_bits()
@@ -1999,14 +2006,14 @@ impl Component for MessageRow {
     }
 
     fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
-        let msg = &input.msg;
-        let chat_jid = input.chat_jid.as_str();
+        let msg: &MessageItem = &input.msg;
+        let chat_jid: &str = &input.chat_jid;
         let scheme = input.scheme;
         let is_group = input.is_group;
         let is_first_in_group = input.is_first_in_group;
         let top_margin = input.top_margin;
         let bubble_max_width = input.bubble_max_width;
-        let actions = &input.actions;
+        let actions: &RowActions = &input.actions;
         let default_avatar = crate::components::assets::default_avatar_uri();
 
         let time = format_time(msg.timestamp);
@@ -3044,7 +3051,8 @@ impl Component for MessageList {
             let is_group = chat_jid.ends_with("@g.us");
             let today = chrono::Local::now().date_naive();
             let mut last_date_key: Option<String> = None;
-            let actions = RowActions {
+            let row_chat_jid: Arc<str> = Arc::from(chat_jid);
+            let actions = std::rc::Rc::new(RowActions {
                 on_jump_to_quote: context
                     .callback(|(jid, target_id)| MessageListMessage::JumpToQuote(jid, target_id)),
                 on_download_media: context.callback(MessageListMessage::DownloadMedia),
@@ -3057,7 +3065,7 @@ impl Component for MessageList {
                 on_start_select: context.callback(MessageListMessage::StartSelect),
                 on_toggle_select: context.callback(MessageListMessage::ToggleSelect),
                 on_delete_message: context.callback(MessageListMessage::DeleteMessage),
-            };
+            });
 
             for (message_index, msg) in messages.iter().enumerate() {
                 let new_day = if let Some((key, label)) = date_header_for_timestamp(msg.timestamp, today) {
@@ -3126,8 +3134,8 @@ impl Component for MessageList {
                 bubbles.push(KeyedView::new(
                     msg.id.clone(),
                     View::component::<MessageRow>(MessageRowProps {
-                        msg: msg.clone(),
-                        chat_jid: chat_jid.to_string(),
+                        msg: Arc::clone(msg),
+                        chat_jid: Arc::clone(&row_chat_jid),
                         is_group,
                         is_first_in_group,
                         top_margin,
@@ -3138,7 +3146,7 @@ impl Component for MessageList {
                         is_selected: input.selection.selected.iter().any(|id| id == &msg.id),
                         audio_playback,
                         scheme,
-                        actions: actions.clone(),
+                        actions: std::rc::Rc::clone(&actions),
                     }),
                 ));
             }
@@ -3529,7 +3537,7 @@ impl Component for MessageComposer {
 pub fn chat_detail(
     selected_chat_name: Option<&str>,
     selected_chat_avatar: Option<&str>,
-    messages: &Arc<[MessageItem]>,
+    messages: &Arc<[Arc<MessageItem>]>,
     messages_open_generation: u64,
     messages_loading: bool,
     has_older: bool,

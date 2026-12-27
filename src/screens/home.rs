@@ -27,7 +27,7 @@ pub struct HomeProps {
     pub typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     pub profile_picture_url: Option<String>,
     pub render_gen: u64,
-    pub messages: Arc<[MessageItem]>,
+    pub messages: Arc<[Arc<MessageItem>]>,
     pub selected_chat_jid: Option<String>,
     pub messages_chat_jid: Option<String>,
     pub messages_open_generation: u64,
@@ -365,7 +365,7 @@ impl Component for HomeScreen {
 
         let messages_loaded_for_selected =
             self.selected_chat.is_some() && self.selected_chat == input.messages_chat_jid;
-        let empty_messages: Arc<[MessageItem]> = Arc::from([]);
+        let empty_messages: Arc<[Arc<MessageItem>]> = Arc::from([]);
         let active_messages = if messages_loaded_for_selected {
             &input.messages
         } else {

@@ -31,14 +31,87 @@ impl PartialEq for ChatListPanelProps {
     }
 }
 
-pub struct ChatListPanel;
+#[derive(Clone)]
+struct ChatRowProps {
+    item: Arc<ChatListItem>,
+    typing: Vec<TypingParticipant>,
+    is_selected: bool,
+    today: chrono::NaiveDate,
+    scheme: ColorScheme,
+    set_selected_chat: Callback<String>,
+}
+
+impl PartialEq for ChatRowProps {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.item, &other.item) || self.item == other.item)
+            && self.typing == other.typing
+            && self.is_selected == other.is_selected
+            && self.today == other.today
+            && self.scheme == other.scheme
+    }
+}
+
+struct ChatRow;
+
+impl Component for ChatRow {
+    type Input = ChatRowProps;
+    type Message = ();
+
+    fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+        Self
+    }
+
+    fn update(&mut self, _message: Self::Message, _context: &ComponentContext<Self>) {}
+
+    fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
+        chat_row::chat_row(
+            &input.item,
+            &input.typing,
+            default_avatar_uri(),
+            input.is_selected,
+            chrono::Local::now(),
+            input.scheme,
+            &input.set_selected_chat,
+        )
+    }
+}
+
+struct CachedChatEntry {
+    item: Arc<ChatListItem>,
+    display_name_lower: String,
+}
+
+fn build_cached_items(chats: &[ChatListItem]) -> Vec<CachedChatEntry> {
+    chats
+        .iter()
+        .map(|item| CachedChatEntry {
+            display_name_lower: item.display_name.to_lowercase(),
+            item: Arc::new(item.clone()),
+        })
+        .collect()
+}
+
+pub struct ChatListPanel {
+    cached_chats: Arc<[ChatListItem]>,
+    cached_items: Vec<CachedChatEntry>,
+}
 
 impl Component for ChatListPanel {
     type Input = ChatListPanelProps;
     type Message = ();
 
-    fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
-        Self
+    fn create(input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+        Self {
+            cached_chats: Arc::clone(&input.chats),
+            cached_items: build_cached_items(&input.chats),
+        }
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
+        if !Arc::ptr_eq(&self.cached_chats, &input.chats) {
+            self.cached_chats = Arc::clone(&input.chats);
+            self.cached_items = build_cached_items(&input.chats);
+        }
     }
 
     fn update(&mut self, _message: Self::Message, _context: &ComponentContext<Self>) {}
@@ -50,16 +123,10 @@ impl Component for ChatListPanel {
         } else {
             input.search_text.to_lowercase()
         };
-        let filtered: Vec<&ChatListItem> = input
-            .chats
-            .iter()
-            .filter(|item| {
-                search_empty || item.display_name.to_lowercase().contains(&search_lower)
-            })
-            .collect();
 
-        let fallback_uri = default_avatar_uri();
         let scheme = input.scheme;
+        let today = chrono::Local::now().date_naive();
+        let selected_chat = input.selected_chat.as_deref();
 
         let chats_title = TextBlock::new()
             .text(&input.title)
@@ -87,7 +154,31 @@ impl Component for ChatListPanel {
             .grid_row(1)
             .margin(Thickness::new(8.0, 12.0, 8.0, 12.0));
 
-        let list_content: View = if filtered.is_empty() {
+        let items: Vec<DataItem> = self
+            .cached_items
+            .iter()
+            .filter(|entry| search_empty || entry.display_name_lower.contains(&search_lower))
+            .map(|entry| {
+                let jid = entry.item.jid.as_str();
+                let is_selected = selected_chat == Some(jid);
+                let typing = input
+                    .typing_by_chat
+                    .get(jid)
+                    .cloned()
+                    .unwrap_or_default();
+                let cell = View::component::<ChatRow>(ChatRowProps {
+                    item: Arc::clone(&entry.item),
+                    typing,
+                    is_selected,
+                    today,
+                    scheme,
+                    set_selected_chat: input.set_selected_chat.clone(),
+                });
+                DataItem::new(jid.to_string(), "").content(cell)
+            })
+            .collect();
+
+        let list_content: View = if items.is_empty() {
             let empty_message = if search_empty {
                 "No chats yet"
             } else {
@@ -111,30 +202,6 @@ impl Component for ChatListPanel {
                 )
                 .into()
         } else {
-            let now = chrono::Local::now();
-            let items: Vec<DataItem> = filtered
-                .into_iter()
-                .map(|item| {
-                    let is_selected = input.selected_chat.as_ref() == Some(&item.jid);
-                    let jid = item.jid.clone();
-                    let typing = input
-                        .typing_by_chat
-                        .get(&jid)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let cell = chat_row::chat_row(
-                        item,
-                        typing,
-                        fallback_uri,
-                        is_selected,
-                        now,
-                        scheme,
-                        &input.set_selected_chat,
-                    );
-                    DataItem::new(jid, "").content(cell)
-                })
-                .collect();
-
             ListView::new()
                 .selection_mode(ListViewSelectionMode::None)
                 .grid_row(2)

@@ -195,8 +195,8 @@ impl MessageItem {
     }
 }
 
-pub fn selection_can_revoke_for_everyone(
-    messages: &[MessageItem],
+pub fn selection_can_revoke_for_everyone<T: std::borrow::Borrow<MessageItem>>(
+    messages: &[T],
     ids: &[String],
     now_ms: i64,
 ) -> bool {
@@ -204,6 +204,7 @@ pub fn selection_can_revoke_for_everyone(
         && ids.iter().all(|id| {
             messages
                 .iter()
+                .map(std::borrow::Borrow::borrow)
                 .find(|message| &message.id == id)
                 .is_some_and(|message| message.can_revoke_for_everyone(now_ms))
         })
