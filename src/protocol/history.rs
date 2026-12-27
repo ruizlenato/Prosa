@@ -2,6 +2,7 @@ use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
 use whatsapp_rust::waproto::whatsapp::{self as wa, HistorySync, Message, UserReceipt, web_message_info};
 
+use super::media::{VideoCodecSupport, is_hd_paired_media_type, video_codec_support};
 use super::models::MessageKind;
 
 #[derive(Debug)]
@@ -24,6 +25,15 @@ pub struct ParsedHistoryConversation {
     pub read_through_hint_ms: i64,
     pub messages: Vec<ParsedHistoryMessage>,
     pub mutations: Vec<(String, MessageMutation)>,
+    pub hd_upgrades: Vec<PairedMediaUpgrade>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedMediaUpgrade {
+    pub parent_id: String,
+    pub kind: MessageKind,
+    pub raw_proto: Vec<u8>,
+    pub caption: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +100,259 @@ pub fn outgoing_delivery_state(
     (delivered, read)
 }
 
-fn unwrap_container(msg: &Message) -> &Message {
-    msg.get_base_message()
+// Peel only container wrappers that carry the same message payload.
+// Do NOT use `MessageExt::get_base_message()` here because it also peels
+// `associated_child_message`, `group_status_mention_message`, etc., which
+// would turn HD dual-uploads and motion-photo clips into duplicate bubbles.
+pub(crate) fn unwrap_container(msg: &Message) -> &Message {
+    let mut current = msg;
+    macro_rules! peel {
+        ($field:ident) => {
+            if let Some(inner) = current
+                .$field
+                .as_option()
+                .and_then(|wrapper| wrapper.message.as_option())
+            {
+                current = inner;
+            }
+        };
+    }
+    peel!(device_sent_message);
+    peel!(ephemeral_message);
+    peel!(view_once_message);
+    peel!(view_once_message_v2);
+    peel!(view_once_message_v2_extension);
+    peel!(document_with_caption_message);
+    peel!(edited_message);
+    current
+}
+
+fn message_association_type(msg: &Message) -> Option<wa::message_association::AssociationType> {
+    msg.message_context_info
+        .as_option()
+        .and_then(|ctx| ctx.message_association.as_option())
+        .and_then(|assoc| assoc.association_type)
+}
+
+fn child_paired_media_type(child: &Message) -> Option<wa::context_info::PairedMediaType> {
+    child
+        .image_message
+        .as_option()
+        .and_then(|img| img.context_info.as_option())
+        .or_else(|| {
+            child
+                .video_message
+                .as_option()
+                .or_else(|| child.ptv_message.as_option())
+                .and_then(|vid| vid.context_info.as_option())
+        })
+        .and_then(|ctx| ctx.paired_media_type)
+}
+
+fn is_motion_photo_child(base: &Message, child: &Message) -> bool {
+    use wa::context_info::PairedMediaType;
+    use wa::message_association::AssociationType;
+
+    message_association_type(base) == Some(AssociationType::MOTION_PHOTO)
+        || message_association_type(child) == Some(AssociationType::MOTION_PHOTO)
+        || child_paired_media_type(child) == Some(PairedMediaType::MOTION_PHOTO_CHILD)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairedUpgradeKind {
+    Image(wa::context_info::PairedMediaType),
+    StandardVideo(wa::context_info::PairedMediaType),
+    HevcVideo,
+    Av1Video,
+}
+
+fn classify_paired_upgrade(base: &Message, child: &Message) -> Option<PairedUpgradeKind> {
+    use wa::context_info::PairedMediaType;
+    use wa::message_association::AssociationType;
+
+    let assoc = message_association_type(base).or_else(|| message_association_type(child));
+    let paired = child_paired_media_type(child);
+
+    match assoc {
+        Some(AssociationType::HD_IMAGE_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::Image(PairedMediaType::HD_IMAGE_CHILD));
+        }
+        Some(AssociationType::ORIGINAL_IMAGE_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::Image(
+                PairedMediaType::ORIGINAL_IMAGE_CHILD,
+            ));
+        }
+        Some(AssociationType::HD_VIDEO_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::StandardVideo(
+                PairedMediaType::HD_VIDEO_CHILD,
+            ));
+        }
+        Some(AssociationType::STREAMED_HD_VIDEO_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::StandardVideo(
+                PairedMediaType::STREAMED_VIDEO_CHILD,
+            ));
+        }
+        Some(AssociationType::ORIGINAL_VIDEO_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::StandardVideo(
+                PairedMediaType::ORIGINAL_VIDEO_CHILD,
+            ));
+        }
+        Some(AssociationType::HEVC_VIDEO_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::HevcVideo);
+        }
+        Some(AssociationType::AV1_VIDEO_DUAL_UPLOAD) => {
+            return Some(PairedUpgradeKind::Av1Video);
+        }
+        _ => {}
+    }
+
+    match paired {
+        Some(PairedMediaType::HD_IMAGE_CHILD) => {
+            Some(PairedUpgradeKind::Image(PairedMediaType::HD_IMAGE_CHILD))
+        }
+        Some(PairedMediaType::ORIGINAL_IMAGE_CHILD) => Some(PairedUpgradeKind::Image(
+            PairedMediaType::ORIGINAL_IMAGE_CHILD,
+        )),
+        Some(PairedMediaType::HD_VIDEO_CHILD) => Some(PairedUpgradeKind::StandardVideo(
+            PairedMediaType::HD_VIDEO_CHILD,
+        )),
+        Some(PairedMediaType::STREAMED_VIDEO_CHILD) => Some(PairedUpgradeKind::StandardVideo(
+            PairedMediaType::STREAMED_VIDEO_CHILD,
+        )),
+        Some(PairedMediaType::ORIGINAL_VIDEO_CHILD) => Some(PairedUpgradeKind::StandardVideo(
+            PairedMediaType::ORIGINAL_VIDEO_CHILD,
+        )),
+        Some(PairedMediaType::HEVC_VIDEO_CHILD) => Some(PairedUpgradeKind::HevcVideo),
+        Some(PairedMediaType::AV1_VIDEO_CHILD) => Some(PairedUpgradeKind::Av1Video),
+        _ => None,
+    }
+}
+
+fn is_media_album_child(base: &Message, child: &Message) -> bool {
+    use wa::message_association::AssociationType;
+
+    !is_motion_photo_child(base, child)
+        && classify_paired_upgrade(base, child).is_none()
+        && (message_association_type(base) == Some(AssociationType::MEDIA_ALBUM)
+            || message_association_type(child) == Some(AssociationType::MEDIA_ALBUM))
+}
+
+fn extract_parent_message_id(base: &Message, child: &Message) -> Option<String> {
+    [base, child].into_iter().find_map(|message| {
+        message
+            .message_context_info
+            .as_option()?
+            .message_association
+            .as_option()?
+            .parent_message_key
+            .as_option()?
+            .id
+            .clone()
+            .filter(|id| !id.is_empty())
+    })
+}
+
+// Future enhancement: add a user setting (like WhatsApp mobile) to configure
+// auto-downloads for Standard Quality (SD) only and show an on-bubble button
+// to download the HD copy on demand instead of upgrading automatically.
+// This setting belongs in the Settings flyout once microsoft/windows-rs#5688
+// (FlyoutPresenter styling) is resolved.
+pub fn extract_paired_media_upgrade(msg: Option<&Message>) -> Option<PairedMediaUpgrade> {
+    extract_paired_media_upgrade_with_codecs(msg, video_codec_support())
+}
+
+pub fn extract_paired_media_upgrade_with_codecs(
+    msg: Option<&Message>,
+    codecs: VideoCodecSupport,
+) -> Option<PairedMediaUpgrade> {
+    use wa::context_info::PairedMediaType;
+
+    let base = unwrap_container(msg?);
+    let raw_child = base
+        .associated_child_message
+        .as_option()?
+        .message
+        .as_option()?;
+    let child = unwrap_container(raw_child);
+
+    if is_motion_photo_child(base, child) {
+        return None;
+    }
+
+    let upgrade_kind = classify_paired_upgrade(base, child)?;
+    let stamp_type = match upgrade_kind {
+        PairedUpgradeKind::Image(paired_type) => paired_type,
+        PairedUpgradeKind::StandardVideo(paired_type) => paired_type,
+        PairedUpgradeKind::HevcVideo => {
+            if !codecs.hevc {
+                return None;
+            }
+            PairedMediaType::HEVC_VIDEO_CHILD
+        }
+        PairedUpgradeKind::Av1Video => {
+            if !codecs.av1 {
+                return None;
+            }
+            PairedMediaType::AV1_VIDEO_CHILD
+        }
+    };
+
+    let parent_id = extract_parent_message_id(base, child)
+        .or_else(|| extract_parent_message_id(base, raw_child))?;
+
+    let caption = child
+        .get_caption()
+        .filter(|c| !c.is_empty())
+        .map(crate::safety::sanitize_message_text);
+
+    match upgrade_kind {
+        PairedUpgradeKind::Image(_) => {
+            let mut img = child.image_message.as_option()?.clone();
+            let already_hd = is_hd_paired_media_type(
+                img.context_info
+                    .as_option()
+                    .and_then(|ctx| ctx.paired_media_type),
+            );
+            if !already_hd {
+                img.context_info.get_or_insert_default().paired_media_type = Some(stamp_type);
+            }
+            let mut proto = wa::Message::default();
+            proto.image_message = Some(img).into();
+            let raw_proto = proto.try_encode_to_vec().ok()?;
+            Some(PairedMediaUpgrade {
+                parent_id,
+                kind: MessageKind::Image,
+                raw_proto,
+                caption,
+            })
+        }
+        PairedUpgradeKind::StandardVideo(_)
+        | PairedUpgradeKind::HevcVideo
+        | PairedUpgradeKind::Av1Video => {
+            let mut vid = child
+                .video_message
+                .as_option()
+                .or_else(|| child.ptv_message.as_option())?
+                .clone();
+            let already_hd = is_hd_paired_media_type(
+                vid.context_info
+                    .as_option()
+                    .and_then(|ctx| ctx.paired_media_type),
+            );
+            if !already_hd {
+                vid.context_info.get_or_insert_default().paired_media_type = Some(stamp_type);
+            }
+            let mut proto = wa::Message::default();
+            proto.video_message = Some(vid).into();
+            let raw_proto = proto.try_encode_to_vec().ok()?;
+            Some(PairedMediaUpgrade {
+                parent_id,
+                kind: MessageKind::Video,
+                raw_proto,
+                caption,
+            })
+        }
+    }
 }
 
 fn extract_plain_text(msg: &Message) -> Option<String> {
@@ -111,7 +372,22 @@ fn extract_plain_text(msg: &Message) -> Option<String> {
 pub fn extract_message_content(
     msg: Option<&Message>,
 ) -> Option<(Option<String>, MessageKind, Option<Vec<u8>>)> {
-    let msg = unwrap_container(msg?);
+    let base = unwrap_container(msg?);
+
+    if base.album_message.is_set() || base.group_status_mention_message.is_set() {
+        return None;
+    }
+
+    let msg = if let Some(child_wrapper) = base.associated_child_message.as_option() {
+        let child = unwrap_container(child_wrapper.message.as_option()?);
+        if is_media_album_child(base, child) {
+            child
+        } else {
+            return None;
+        }
+    } else {
+        base
+    };
 
     if let Some(text) = extract_plain_text(msg) {
         return Some((Some(text), MessageKind::Text, None));
@@ -278,6 +554,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
         let is_group = raw_jid.ends_with("@g.us");
         let mut messages = Vec::new();
         let mut mutations = Vec::new();
+        let mut hd_upgrades = Vec::new();
         for hs_msg in &conv.messages {
             let Some(wmi) = hs_msg.message.as_option() else {
                 continue;
@@ -332,7 +609,11 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             let Some((text_content, kind, raw_proto)) =
                 extract_message_content(wmi.message.as_option())
             else {
-                if let Some(mutation) = extract_message_mutation(wmi.message.as_option(), timestamp_ms) {
+                if let Some(upgrade) = extract_paired_media_upgrade(wmi.message.as_option()) {
+                    hd_upgrades.push(upgrade);
+                } else if let Some(mutation) =
+                    extract_message_mutation(wmi.message.as_option(), timestamp_ms)
+                {
                     mutations.push((raw_sender, mutation));
                 }
                 continue;
@@ -390,6 +671,7 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             read_through_hint_ms,
             messages,
             mutations,
+            hd_upgrades,
         });
     }
 
@@ -595,5 +877,199 @@ mod tests {
         let mut mention_msg = wa::Message::default();
         mention_msg.extended_text_message = Some(mention_etm).into();
         assert_eq!(extract_quoted_message(Some(&mention_msg)), None);
+    }
+
+    fn make_associated_child(
+        child: wa::Message,
+        assoc_type: Option<wa::message_association::AssociationType>,
+        parent_id: Option<&str>,
+    ) -> wa::Message {
+        let mut future = wa::message::FutureProofMessage::default();
+        future.message = Some(child).into();
+
+        let mut outer = wa::Message::default();
+        outer.associated_child_message = Some(future).into();
+
+        if assoc_type.is_some() || parent_id.is_some() {
+            let mut assoc = wa::MessageAssociation::default();
+            assoc.association_type = assoc_type;
+            if let Some(pid) = parent_id {
+                let mut key = wa::MessageKey::default();
+                key.id = Some(pid.to_string());
+                assoc.parent_message_key = Some(key).into();
+            }
+            let mut mci = wa::MessageContextInfo::default();
+            mci.message_association = Some(assoc).into();
+            outer.message_context_info = Some(mci).into();
+        }
+        outer
+    }
+
+    #[test]
+    fn hd_image_dual_upload_produces_upgrade_and_stamps_paired_media_type() {
+        use wa::message_association::AssociationType;
+
+        let mut img = wa::message::ImageMessage::default();
+        img.file_sha256 = Some(vec![0xde, 0xad, 0xbe, 0xef]);
+        img.width = Some(3000);
+        img.height = Some(2000);
+        let mut child = wa::Message::default();
+        child.image_message = Some(img).into();
+
+        let wrapped = make_associated_child(
+            child,
+            Some(AssociationType::HD_IMAGE_DUAL_UPLOAD),
+            Some("parent_img_1"),
+        );
+
+        assert_eq!(extract_message_content(Some(&wrapped)), None);
+        let upgrade = extract_paired_media_upgrade_with_codecs(
+            Some(&wrapped),
+            VideoCodecSupport {
+                hevc: false,
+                av1: false,
+            },
+        )
+        .expect("HD image upgrade should be extracted");
+        assert_eq!(upgrade.parent_id, "parent_img_1");
+        assert_eq!(upgrade.kind, MessageKind::Image);
+
+        let meta =
+            super::super::media::inspect_media_proto("parent_img_1", "image", &upgrade.raw_proto)
+                .unwrap();
+        assert!(meta.is_hd);
+        assert_eq!(meta.width, Some(3000));
+        assert_eq!(meta.height, Some(2000));
+    }
+
+    #[test]
+    fn hevc_and_av1_video_upgrades_respect_codec_support() {
+        use wa::message_association::AssociationType;
+
+        let make_video_upgrade = |assoc: AssociationType, parent: &str| {
+            let mut vid = wa::message::VideoMessage::default();
+            vid.file_sha256 = Some(vec![0x11, 0x22]);
+            vid.seconds = Some(12);
+            let mut child = wa::Message::default();
+            child.video_message = Some(vid).into();
+            make_associated_child(child, Some(assoc), Some(parent))
+        };
+
+        let hevc_msg = make_video_upgrade(AssociationType::HEVC_VIDEO_DUAL_UPLOAD, "p_hevc");
+        let av1_msg = make_video_upgrade(AssociationType::AV1_VIDEO_DUAL_UPLOAD, "p_av1");
+        let hd_msg = make_video_upgrade(AssociationType::HD_VIDEO_DUAL_UPLOAD, "p_hd");
+
+        let no_codecs = VideoCodecSupport {
+            hevc: false,
+            av1: false,
+        };
+        assert_eq!(extract_message_content(Some(&hevc_msg)), None);
+        assert_eq!(extract_message_content(Some(&av1_msg)), None);
+        assert_eq!(extract_message_content(Some(&hd_msg)), None);
+        assert_eq!(
+            extract_paired_media_upgrade_with_codecs(Some(&hevc_msg), no_codecs),
+            None
+        );
+        assert_eq!(
+            extract_paired_media_upgrade_with_codecs(Some(&av1_msg), no_codecs),
+            None
+        );
+        let hd_upgrade =
+            extract_paired_media_upgrade_with_codecs(Some(&hd_msg), no_codecs).unwrap();
+        assert_eq!(hd_upgrade.parent_id, "p_hd");
+        assert_eq!(hd_upgrade.kind, MessageKind::Video);
+
+        let hevc_only = VideoCodecSupport {
+            hevc: true,
+            av1: false,
+        };
+        let hevc_up =
+            extract_paired_media_upgrade_with_codecs(Some(&hevc_msg), hevc_only).unwrap();
+        assert_eq!(hevc_up.parent_id, "p_hevc");
+        assert!(
+            super::super::media::inspect_media_proto("p_hevc", "video", &hevc_up.raw_proto)
+                .unwrap()
+                .is_hd
+        );
+        assert_eq!(
+            extract_paired_media_upgrade_with_codecs(Some(&av1_msg), hevc_only),
+            None
+        );
+
+        let av1_only = VideoCodecSupport {
+            hevc: false,
+            av1: true,
+        };
+        assert_eq!(
+            extract_paired_media_upgrade_with_codecs(Some(&hevc_msg), av1_only),
+            None
+        );
+        let av1_up = extract_paired_media_upgrade_with_codecs(Some(&av1_msg), av1_only).unwrap();
+        assert_eq!(av1_up.parent_id, "p_av1");
+        assert!(
+            super::super::media::inspect_media_proto("p_av1", "video", &av1_up.raw_proto)
+                .unwrap()
+                .is_hd
+        );
+    }
+
+    #[test]
+    fn motion_photo_album_header_and_group_status_mention_are_dropped_while_media_album_child_is_kept()
+    {
+        use wa::context_info::PairedMediaType;
+        use wa::message_association::AssociationType;
+
+        // Motion photo clip is dropped (not a message, not an HD upgrade).
+        let mut motion_vid = wa::message::VideoMessage::default();
+        let mut motion_ctx = wa::ContextInfo::default();
+        motion_ctx.paired_media_type = Some(PairedMediaType::MOTION_PHOTO_CHILD);
+        motion_vid.context_info = Some(motion_ctx).into();
+        let mut motion_child = wa::Message::default();
+        motion_child.video_message = Some(motion_vid).into();
+        let motion_msg = make_associated_child(
+            motion_child,
+            Some(AssociationType::MOTION_PHOTO),
+            Some("parent_photo"),
+        );
+        assert_eq!(extract_message_content(Some(&motion_msg)), None);
+        assert_eq!(
+            extract_paired_media_upgrade_with_codecs(
+                Some(&motion_msg),
+                VideoCodecSupport {
+                    hevc: true,
+                    av1: true,
+                },
+            ),
+            None
+        );
+
+        // Album header and group status mention are dropped.
+        let mut album_header = wa::Message::default();
+        album_header.album_message = Some(Default::default()).into();
+        assert_eq!(extract_message_content(Some(&album_header)), None);
+
+        let mut status_inner = wa::Message::default();
+        status_inner.conversation = Some("status mention".to_string());
+        let mut status_fp = wa::message::FutureProofMessage::default();
+        status_fp.message = Some(status_inner).into();
+        let mut status_msg = wa::Message::default();
+        status_msg.group_status_mention_message = Some(status_fp).into();
+        assert_eq!(extract_message_content(Some(&status_msg)), None);
+
+        // MEDIA_ALBUM associated_child_message is unwrapped and kept as a normal media message.
+        let mut album_img = wa::message::ImageMessage::default();
+        album_img.caption = Some("Album photo".to_string());
+        let mut album_child = wa::Message::default();
+        album_child.image_message = Some(album_img).into();
+        let album_item = make_associated_child(
+            album_child,
+            Some(AssociationType::MEDIA_ALBUM),
+            Some("album_parent_1"),
+        );
+        let (caption, kind, raw) = extract_message_content(Some(&album_item))
+            .expect("MEDIA_ALBUM child must be kept as a normal media message");
+        assert_eq!(caption.as_deref(), Some("Album photo"));
+        assert_eq!(kind, MessageKind::Image);
+        assert!(raw.is_some());
     }
 }

@@ -7,6 +7,7 @@ use image::ImageFormat;
 use whatsapp_rust::Client;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
+use whatsapp_rust::waproto::whatsapp as wa;
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
@@ -22,7 +23,85 @@ static AUDIOS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static THUMBS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static MEDIA_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static THUMB_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+static VIDEO_CODEC_SUPPORT: OnceLock<VideoCodecSupport> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// MFVideoFormat_AV1 subtype GUID (FOURCC 'AV01') for Windows CodecQuery.
+const VIDEO_SUBTYPE_AV1: &str = "{31305641-0000-0010-8000-00AA00389B71}";
+const VIDEO_SUBTYPE_HEVC_FALLBACK: &str = "{43564548-0000-0010-8000-00AA00389B71}";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoCodecSupport {
+    pub hevc: bool,
+    pub av1: bool,
+}
+
+pub fn video_codec_support() -> VideoCodecSupport {
+    *VIDEO_CODEC_SUPPORT.get_or_init(detect_windows_video_codecs)
+}
+
+fn detect_windows_video_codecs() -> VideoCodecSupport {
+    use windows::Media::Core::{CodecCategory, CodecKind, CodecQuery, CodecSubtypes};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::core::HSTRING;
+
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    let Ok(query) = CodecQuery::new() else {
+        tracing::debug!("CodecQuery initialization failed; defaulting HEVC/AV1 support to false");
+        return VideoCodecSupport {
+            hevc: false,
+            av1: false,
+        };
+    };
+
+    let has_decoder = |subtype: &HSTRING| -> bool {
+        query
+            .FindAllAsync(CodecKind::Video, CodecCategory::Decoder, subtype)
+            .and_then(|op| op.join())
+            .and_then(|list| list.Size())
+            .map(|count| count > 0)
+            .unwrap_or(false)
+    };
+
+    let hevc_subtype = CodecSubtypes::VideoFormatHevc()
+        .unwrap_or_else(|_| HSTRING::from(VIDEO_SUBTYPE_HEVC_FALLBACK));
+    let mut hevc = has_decoder(&hevc_subtype);
+    if !hevc
+        && let Ok(h265_subtype) = CodecSubtypes::VideoFormatH265()
+    {
+        hevc = has_decoder(&h265_subtype);
+    }
+
+    let av1_subtype = HSTRING::from(VIDEO_SUBTYPE_AV1);
+    let av1 = has_decoder(&av1_subtype);
+
+    tracing::debug!(hevc, av1, "Detected Windows video codec decoders");
+    VideoCodecSupport { hevc, av1 }
+}
+
+pub fn is_hd_paired_media_type(paired: Option<wa::context_info::PairedMediaType>) -> bool {
+    use wa::context_info::PairedMediaType;
+    matches!(
+        paired,
+        Some(
+            PairedMediaType::HD_IMAGE_CHILD
+                | PairedMediaType::HD_VIDEO_CHILD
+                | PairedMediaType::HEVC_VIDEO_CHILD
+                | PairedMediaType::AV1_VIDEO_CHILD
+                | PairedMediaType::STREAMED_VIDEO_CHILD
+                | PairedMediaType::ORIGINAL_IMAGE_CHILD
+                | PairedMediaType::ORIGINAL_VIDEO_CHILD
+        )
+    )
+}
+
+pub fn is_paired_child_media_type(paired: Option<wa::context_info::PairedMediaType>) -> bool {
+    use wa::context_info::PairedMediaType;
+    is_hd_paired_media_type(paired) || matches!(paired, Some(PairedMediaType::MOTION_PHOTO_CHILD))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -50,6 +129,7 @@ pub struct MediaMeta {
     pub is_gif: bool,
     pub is_ptt: bool,
     pub is_view_once: bool,
+    pub is_hd: bool,
     pub caption: Option<String>,
     pub jpeg_thumbnail: Option<Vec<u8>>,
     pub waveform: Option<Vec<u8>>,
@@ -111,6 +191,11 @@ impl MediaQueue {
                 *count = count.saturating_add(1);
             }
         }
+    }
+
+    pub fn invalidate(&mut self, id: &str) {
+        self.completed.remove(id);
+        self.attempts.remove(id);
     }
 
     pub fn clear(&mut self) {
@@ -291,6 +376,27 @@ fn invalidate_media_uri(kind: MediaKind, cache_key: &str) {
     }
 }
 
+pub fn remove_cached_media_for_proto(message_id: &str, media_type: &str, raw_proto: &[u8]) {
+    let Some(meta) = inspect_media_proto(message_id, media_type, raw_proto) else {
+        return;
+    };
+    let (dir, exts): (PathBuf, &[&str]) = match meta.kind {
+        MediaKind::Image => (images_dir(), &["jpg", "png", "webp", "gif"]),
+        MediaKind::Video => (videos_dir(), &["mp4", "mov", "webm"]),
+        MediaKind::Audio => (audios_dir(), &["ogg", "m4a", "mp3", "aac", "wav", "opus"]),
+    };
+    let fallback_key = safe_media_stem(message_id);
+    for key in [meta.cache_key.as_str(), fallback_key.as_str()] {
+        if key.is_empty() {
+            continue;
+        }
+        for ext in exts {
+            let _ = std::fs::remove_file(dir.join(format!("{key}.{ext}")));
+        }
+        invalidate_media_uri(meta.kind, key);
+    }
+}
+
 pub fn ensure_thumbnail_uri(cache_key: &str, jpeg_bytes: &[u8]) -> Option<String> {
     if cache_key.is_empty() || jpeg_bytes.is_empty() || jpeg_bytes.len() > MAX_THUMB_BYTES {
         return None;
@@ -383,6 +489,11 @@ pub fn inspect_media_proto(
             is_gif: false,
             is_ptt: false,
             is_view_once,
+            is_hd: is_hd_paired_media_type(
+                img.context_info
+                    .as_option()
+                    .and_then(|ctx| ctx.paired_media_type),
+            ),
             caption: sanitize_caption(img.caption.as_deref()),
             jpeg_thumbnail: thumb,
             waveform: None,
@@ -415,6 +526,11 @@ pub fn inspect_media_proto(
             is_gif: vid.gif_playback.unwrap_or(false),
             is_ptt: false,
             is_view_once,
+            is_hd: is_hd_paired_media_type(
+                vid.context_info
+                    .as_option()
+                    .and_then(|ctx| ctx.paired_media_type),
+            ),
             caption: sanitize_caption(vid.caption.as_deref()),
             jpeg_thumbnail: thumb,
             waveform: None,
@@ -442,6 +558,7 @@ pub fn inspect_media_proto(
             is_gif: false,
             is_ptt: aud.ptt.unwrap_or(false),
             is_view_once,
+            is_hd: false,
             caption: None,
             jpeg_thumbnail: None,
             waveform,

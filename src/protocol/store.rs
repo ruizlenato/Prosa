@@ -179,6 +179,7 @@ impl Store {
         self.ensure_message_columns()?;
         self.ensure_contact_columns()?;
         self.clean_group_sender_push_names()?;
+        self.clean_paired_media_duplicates()?;
         Ok(())
     }
 
@@ -250,6 +251,85 @@ impl Store {
         )?;
         self.set_meta("cleanup_group_push_v1", "1")?;
         Ok(())
+    }
+
+    pub fn clean_paired_media_duplicates(&self) -> Result<usize, StoreError> {
+        if self.get_meta("paired_media_dedup_v1").is_some() {
+            return Ok(0);
+        }
+        let mut duplicate_ids = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, raw_proto FROM messages
+                 WHERE media_type IN ('image', 'video') AND raw_proto IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows.flatten() {
+                let (id, raw) = row;
+                let Ok(msg) = whatsapp_rust::waproto::codec::message_decode(&raw) else {
+                    continue;
+                };
+                let base = super::history::unwrap_container(&msg);
+                let inner = base
+                    .associated_child_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+                    .map(super::history::unwrap_container)
+                    .unwrap_or(base);
+                let paired = inner
+                    .image_message
+                    .as_option()
+                    .and_then(|img| img.context_info.as_option())
+                    .or_else(|| {
+                        inner
+                            .video_message
+                            .as_option()
+                            .or_else(|| inner.ptv_message.as_option())
+                            .and_then(|vid| vid.context_info.as_option())
+                    })
+                    .and_then(|ctx| ctx.paired_media_type);
+                if super::media::is_paired_child_media_type(paired) {
+                    duplicate_ids.push(id);
+                }
+            }
+        }
+
+        self.conn.execute_batch("SAVEPOINT paired_media_dedup")?;
+        let res = (|| -> Result<(), StoreError> {
+            for id in &duplicate_ids {
+                self.conn
+                    .execute("DELETE FROM reactions WHERE message_id = ?1", params![id])?;
+                self.conn.execute(
+                    "DELETE FROM message_receipts WHERE message_id = ?1",
+                    params![id],
+                )?;
+                self.conn
+                    .execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+            }
+            self.set_meta("paired_media_dedup_v1", "1")?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("RELEASE paired_media_dedup")?;
+                if !duplicate_ids.is_empty() {
+                    tracing::info!(
+                        removed = duplicate_ids.len(),
+                        "Removed duplicate paired media message rows"
+                    );
+                }
+                Ok(duplicate_ids.len())
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO paired_media_dedup; RELEASE paired_media_dedup");
+                Err(err)
+            }
+        }
     }
 
     pub fn close(self) -> Result<(), StoreError> {
@@ -681,6 +761,7 @@ impl Store {
                         file_length: meta.file_length,
                         is_gif: meta.is_gif,
                         is_view_once: meta.is_view_once,
+                        is_hd: meta.is_hd,
                         downloading: false,
                         waveform: meta.waveform,
                     })
@@ -1651,6 +1732,24 @@ impl Store {
             .ok()
             .flatten()?;
         Some((media_type, raw?))
+    }
+
+    pub fn upgrade_message_media_proto(
+        &self,
+        chat_jid: &str,
+        parent_id: &str,
+        hd_raw_proto: &[u8],
+    ) -> Result<bool, StoreError> {
+        let hd_caption = super::media::inspect_media_proto(parent_id, "", hd_raw_proto)
+            .and_then(|meta| meta.caption);
+        let updated = self.conn.execute(
+            "UPDATE messages
+             SET raw_proto = ?3,
+                 text_content = COALESCE(NULLIF(text_content, ''), ?4)
+             WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
+            params![parent_id, chat_jid, hd_raw_proto, hd_caption],
+        )? > 0;
+        Ok(updated)
     }
 }
 
@@ -2710,5 +2809,195 @@ mod tests {
         let chats = store.get_chat_list();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].last_message.as_deref(), Some("older text"));
+    }
+
+    #[test]
+    fn upgrade_message_media_proto_replaces_proto_and_preserves_parent_caption() {
+        use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
+        use whatsapp_rust::waproto::whatsapp as wa;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x71u8; 32]).unwrap();
+        let chat = "551199990001@s.whatsapp.net";
+
+        let mut sd_img = wa::message::ImageMessage::default();
+        sd_img.file_sha256 = Some(vec![0x01, 0x02]);
+        sd_img.width = Some(800);
+        sd_img.height = Some(600);
+        sd_img.caption = Some("Parent caption".to_string());
+        let mut sd_msg = wa::Message::default();
+        sd_msg.image_message = Some(sd_img).into();
+        let sd_raw = sd_msg.try_encode_to_vec().unwrap();
+
+        let mut hd_img = wa::message::ImageMessage::default();
+        hd_img.file_sha256 = Some(vec![0xaa, 0xbb]);
+        hd_img.width = Some(3200);
+        hd_img.height = Some(2400);
+        let mut hd_ctx = wa::ContextInfo::default();
+        hd_ctx.paired_media_type = Some(wa::context_info::PairedMediaType::HD_IMAGE_CHILD);
+        hd_img.context_info = Some(hd_ctx).into();
+        let mut hd_msg = wa::Message::default();
+        hd_msg.image_message = Some(hd_img).into();
+        let hd_raw = hd_msg.try_encode_to_vec().unwrap();
+
+        assert!(
+            !store
+                .upgrade_message_media_proto(chat, "missing_parent", &hd_raw)
+                .unwrap()
+        );
+
+        store
+            .save_message(
+                &NewMessage {
+                    id: "parent_1".to_string(),
+                    chat_jid: chat.to_string(),
+                    sender_jid: chat.to_string(),
+                    is_from_me: false,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("Parent caption".to_string()),
+                    message_type: "image".to_string(),
+                    media_type: "image".to_string(),
+                    timestamp: 1000,
+                    push_name: "Ana".to_string(),
+                    edited_at: None,
+                    raw_proto: Some(sd_raw),
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let before = store.get_recent_messages(chat, 10);
+        assert!(!before[0].media.as_ref().unwrap().is_hd);
+
+        assert!(
+            store
+                .upgrade_message_media_proto(chat, "parent_1", &hd_raw)
+                .unwrap()
+        );
+
+        let after = store.get_recent_messages(chat, 10);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text_content.as_deref(), Some("Parent caption"));
+        let att = after[0].media.as_ref().unwrap();
+        assert!(att.is_hd);
+        assert_eq!(att.width, Some(3200));
+        assert_eq!(att.height, Some(2400));
+    }
+
+    #[test]
+    fn paired_media_dedup_v1_removes_child_duplicates_with_reactions_and_receipts() {
+        use wa::context_info::PairedMediaType;
+        use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
+        use whatsapp_rust::waproto::whatsapp as wa;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x72u8; 32]).unwrap();
+        let chat = "120363000000099@g.us";
+        let peer = "551199990002@s.whatsapp.net";
+
+        // Reset meta key so we can simulate a pre-migration database.
+        store
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'paired_media_dedup_v1'", [])
+            .unwrap();
+
+        let encode_img = |paired: Option<PairedMediaType>| {
+            let mut img = wa::message::ImageMessage::default();
+            if let Some(p) = paired {
+                let mut ctx = wa::ContextInfo::default();
+                ctx.paired_media_type = Some(p);
+                img.context_info = Some(ctx).into();
+            }
+            let mut msg = wa::Message::default();
+            msg.image_message = Some(img).into();
+            msg.try_encode_to_vec().unwrap()
+        };
+        let encode_vid = |paired: Option<PairedMediaType>| {
+            let mut vid = wa::message::VideoMessage::default();
+            if let Some(p) = paired {
+                let mut ctx = wa::ContextInfo::default();
+                ctx.paired_media_type = Some(p);
+                vid.context_info = Some(ctx).into();
+            }
+            let mut msg = wa::Message::default();
+            msg.video_message = Some(vid).into();
+            msg.try_encode_to_vec().unwrap()
+        };
+
+        let rows = [
+            ("sd_parent", "image", encode_img(Some(PairedMediaType::SD_IMAGE_PARENT))),
+            ("hd_dup", "image", encode_img(Some(PairedMediaType::HD_IMAGE_CHILD))),
+            ("motion_dup", "video", encode_vid(Some(PairedMediaType::MOTION_PHOTO_CHILD))),
+            ("normal_vid", "video", encode_vid(None)),
+        ];
+        for (i, (id, mtype, raw)) in rows.into_iter().enumerate() {
+            store
+                .save_message(
+                    &NewMessage {
+                        id: id.to_string(),
+                        chat_jid: chat.to_string(),
+                        sender_jid: peer.to_string(),
+                        is_from_me: true,
+                        is_delivered: false,
+                        is_read: false,
+                        text_content: None,
+                        message_type: mtype.to_string(),
+                        media_type: mtype.to_string(),
+                        timestamp: 1000 + i as i64 * 100,
+                        push_name: String::new(),
+                        edited_at: None,
+                        raw_proto: Some(raw),
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        store.apply_reaction("hd_dup", peer, "❤️", 2000).unwrap();
+        store
+            .record_group_receipt(chat, "hd_dup", peer, true, true)
+            .unwrap();
+
+        assert_eq!(store.clean_paired_media_duplicates().unwrap(), 2);
+        assert_eq!(
+            store.get_meta("paired_media_dedup_v1").as_deref(),
+            Some("1")
+        );
+        // Second call is gated by the meta key.
+        assert_eq!(store.clean_paired_media_duplicates().unwrap(), 0);
+
+        let remaining: Vec<String> = store
+            .get_recent_messages(chat, 10)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(remaining, vec!["sd_parent", "normal_vid"]);
+
+        let rxn_cnt: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM reactions WHERE message_id = 'hd_dup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let rcpt_cnt: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_receipts WHERE message_id = 'hd_dup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rxn_cnt, 0);
+        assert_eq!(rcpt_cnt, 0);
     }
 }

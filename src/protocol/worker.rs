@@ -32,7 +32,8 @@ use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_dig
 use super::early_events::EarlyEvents;
 use super::history::{
     MessageMutation, ParsedHistoryChunk, extract_message_content, extract_message_mutation,
-    extract_quoted_message, is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
+    extract_paired_media_upgrade, extract_quoted_message, is_initial_messages_sync,
+    is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -1439,6 +1440,52 @@ impl Worker {
             let Some((text_content, kind, raw_proto)) =
                 extract_message_content(Some(&inbound.message))
             else {
+                // Future enhancement: once a Settings flyout option exists (blocked on
+                // microsoft/windows-rs#5688 for FlyoutPresenter styling), allow users to
+                // keep auto-downloads in Standard Quality (SD) and download HD on demand
+                // via an on-bubble button instead of auto-upgrading here.
+                if let Some(upgrade) = extract_paired_media_upgrade(Some(&inbound.message)) {
+                    let upgraded = if let Some(ref store) = self.store {
+                        let old_media = store.get_message_media_proto(&upgrade.parent_id);
+                        match store.upgrade_message_media_proto(
+                            &chat_jid,
+                            &upgrade.parent_id,
+                            &upgrade.raw_proto,
+                        ) {
+                            Ok(true) => {
+                                if let Some((old_type, old_raw)) = old_media {
+                                    media::remove_cached_media_for_proto(
+                                        &upgrade.parent_id,
+                                        &old_type,
+                                        &old_raw,
+                                    );
+                                }
+                                self.media.invalidate(&upgrade.parent_id);
+                                true
+                            }
+                            Ok(false) => {
+                                self.early_events.wait_hd_upgrade(
+                                    &chat_jid,
+                                    &upgrade.parent_id,
+                                    upgrade.raw_proto,
+                                    upgrade.caption,
+                                );
+                                false
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if upgraded {
+                        changed_chats = true;
+                        if is_open_chat {
+                            open_chat_mutated = true;
+                            self.open_chat_dirty = true;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(mutation) = extract_message_mutation(Some(&inbound.message), ts_ms)
                     && let Some(ref store) = self.store
                 {
@@ -1499,12 +1546,28 @@ impl Worker {
             };
 
             let early_receipt = self.early_events.take_receipt(&chat_jid, &msg_id);
+            let early_hd_upgrade = self.early_events.take_hd_upgrade(&chat_jid, &msg_id);
+            let mut upgraded_early = false;
             let open_read = {
                 let Some(ref store) = self.store else {
                     continue;
                 };
                 if !store.save_message(&new_msg, early_receipt).unwrap_or(false) {
                     continue;
+                }
+                if let Some((hd_raw_proto, _)) = early_hd_upgrade
+                    && store
+                        .upgrade_message_media_proto(&chat_jid, &msg_id, &hd_raw_proto)
+                        .unwrap_or(false)
+                {
+                    if let Some(ref old_raw) = new_msg.raw_proto {
+                        media::remove_cached_media_for_proto(
+                            &msg_id,
+                            &new_msg.media_type,
+                            old_raw,
+                        );
+                    }
+                    upgraded_early = true;
                 }
                 changed_chats = true;
                 if is_open_chat {
@@ -1535,6 +1598,9 @@ impl Worker {
                     None
                 }
             };
+            if upgraded_early {
+                self.media.invalidate(&msg_id);
+            }
             if !info.source.is_from_me && self.clear_sender_typing(&chat_jid, &sender_jid) {
                 typing_changed = true;
             }
@@ -1689,6 +1755,7 @@ impl Worker {
             mut open_chat_affected,
             open_conv_saved,
             on_demand_outcomes,
+            upgraded_media,
         )) =
             store.in_transaction(|store| {
                 let mut learned = 0usize;
@@ -1709,6 +1776,7 @@ impl Worker {
                 let mut open_chat_affected = false;
                 let mut open_conv_saved: i64 = 0;
                 let mut on_demand_outcomes: Vec<(String, usize)> = Vec::new();
+                let mut upgraded_media: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
                 for conv in chunk.conversations {
                     let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
                     let chat_known = store.chat_exists(&chat_jid);
@@ -1809,6 +1877,17 @@ impl Worker {
                         if store.save_message(&new_msg, early).unwrap_or(false) {
                             saved_messages += 1;
                             conv_saved += 1;
+                            if let Some((hd_raw_proto, _)) =
+                                early_events.take_hd_upgrade(&chat_jid, &msg_id)
+                                && store
+                                    .upgrade_message_media_proto(&chat_jid, &msg_id, &hd_raw_proto)
+                                    .unwrap_or(false)
+                            {
+                                let old = new_msg
+                                    .raw_proto
+                                    .map(|raw| (new_msg.media_type.clone(), raw));
+                                upgraded_media.push((msg_id.clone(), old));
+                            }
                             if is_open_conv {
                                 open_chat_affected = true;
                             }
@@ -1844,6 +1923,31 @@ impl Worker {
                             {
                                 open_chat_affected = true;
                             }
+                        }
+                    }
+
+                    for upgrade in conv.hd_upgrades {
+                        let old_media = store.get_message_media_proto(&upgrade.parent_id);
+                        match store.upgrade_message_media_proto(
+                            &chat_jid,
+                            &upgrade.parent_id,
+                            &upgrade.raw_proto,
+                        ) {
+                            Ok(true) => {
+                                upgraded_media.push((upgrade.parent_id, old_media));
+                                if is_open_conv {
+                                    open_chat_affected = true;
+                                }
+                            }
+                            Ok(false) => {
+                                early_events.wait_hd_upgrade(
+                                    &chat_jid,
+                                    &upgrade.parent_id,
+                                    upgrade.raw_proto,
+                                    upgrade.caption,
+                                );
+                            }
+                            Err(_) => {}
                         }
                     }
 
@@ -1886,11 +1990,19 @@ impl Worker {
                     open_chat_affected,
                     open_conv_saved,
                     on_demand_outcomes,
+                    upgraded_media,
                 )
             })
         else {
             return;
         };
+
+        for (parent_id, old_media) in upgraded_media {
+            if let Some((old_type, old_raw)) = old_media {
+                media::remove_cached_media_for_proto(&parent_id, &old_type, &old_raw);
+            }
+            self.media.invalidate(&parent_id);
+        }
 
         tracing::info!(
             sync_type = chunk.sync_type,

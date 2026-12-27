@@ -14,9 +14,18 @@ struct WaitingReceipt {
     queued: Instant,
 }
 
+struct WaitingHdUpgrade {
+    chat: String,
+    parent_id: String,
+    raw_proto: Vec<u8>,
+    caption: Option<String>,
+    queued: Instant,
+}
+
 #[derive(Default)]
 pub struct EarlyEvents {
     receipts: VecDeque<WaitingReceipt>,
+    hd_upgrades: VecDeque<WaitingHdUpgrade>,
 }
 
 impl EarlyEvents {
@@ -58,11 +67,62 @@ impl EarlyEvents {
         found
     }
 
+    pub fn wait_hd_upgrade(
+        &mut self,
+        chat: &str,
+        parent_id: &str,
+        raw_proto: Vec<u8>,
+        caption: Option<String>,
+    ) {
+        let now = Instant::now();
+        self.prune(now);
+        if let Some(entry) = self
+            .hd_upgrades
+            .iter_mut()
+            .find(|u| u.chat == chat && u.parent_id == parent_id)
+        {
+            entry.raw_proto = raw_proto;
+            if caption.is_some() {
+                entry.caption = caption;
+            }
+            entry.queued = now;
+            return;
+        }
+        if self.hd_upgrades.len() >= MAX_WAITING {
+            self.hd_upgrades.pop_front();
+        }
+        self.hd_upgrades.push_back(WaitingHdUpgrade {
+            chat: chat.to_owned(),
+            parent_id: parent_id.to_owned(),
+            raw_proto,
+            caption,
+            queued: now,
+        });
+    }
+
+    pub fn take_hd_upgrade(
+        &mut self,
+        chat: &str,
+        parent_id: &str,
+    ) -> Option<(Vec<u8>, Option<String>)> {
+        let pos = self
+            .hd_upgrades
+            .iter()
+            .position(|u| u.chat == chat && u.parent_id == parent_id)?;
+        let item = self.hd_upgrades.remove(pos)?;
+        Some((item.raw_proto, item.caption))
+    }
+
     pub fn rekey(&mut self, from: &str, to: &str) {
         if from == to {
             return;
         }
         for item in &mut self.receipts {
+            if item.chat == from {
+                item.chat = to.to_owned();
+            }
+        }
+        for item in &mut self.hd_upgrades {
             if item.chat == from {
                 item.chat = to.to_owned();
             }
@@ -73,6 +133,13 @@ impl EarlyEvents {
         while let Some(front) = self.receipts.front() {
             if now.saturating_duration_since(front.queued) > MAX_AGE {
                 self.receipts.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(front) = self.hd_upgrades.front() {
+            if now.saturating_duration_since(front.queued) > MAX_AGE {
+                self.hd_upgrades.pop_front();
             } else {
                 break;
             }
@@ -110,6 +177,26 @@ mod tests {
         assert_eq!(
             events.take_receipt("chat", &format!("id-{}", MAX_WAITING + 9)),
             Some((true, false))
+        );
+    }
+
+    #[test]
+    fn buffers_rekeys_and_takes_early_hd_upgrades() {
+        let mut events = EarlyEvents::default();
+        events.wait_hd_upgrade(
+            "123@lid",
+            "parent_1",
+            vec![1, 2, 3],
+            Some("caption".to_string()),
+        );
+        events.rekey("123@lid", "5511@s.whatsapp.net");
+        assert_eq!(
+            events.take_hd_upgrade("5511@s.whatsapp.net", "parent_1"),
+            Some((vec![1, 2, 3], Some("caption".to_string())))
+        );
+        assert_eq!(
+            events.take_hd_upgrade("5511@s.whatsapp.net", "parent_1"),
+            None
         );
     }
 }

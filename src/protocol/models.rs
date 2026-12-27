@@ -148,6 +148,7 @@ pub struct MediaAttachment {
     pub file_length: Option<u64>,
     pub is_gif: bool,
     pub is_view_once: bool,
+    pub is_hd: bool,
     pub downloading: bool,
     pub waveform: Option<Vec<u8>>,
 }
