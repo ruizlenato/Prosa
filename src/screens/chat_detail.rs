@@ -532,13 +532,13 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
                 if let Some(ref cap) = msg.text_content
                     && !cap.is_empty()
                 {
-                    let chars_per_line = ((bubble_max_width - 24.0) / 7.4).clamp(18.0, 96.0);
+                    let chars_per_line = ((bubble_max_width - 24.0) / 7.6).clamp(18.0, 96.0);
                     let lines: f64 = cap
                         .split('\n')
                         .map(|line| ((line.chars().count().max(1) as f64) / chars_per_line).ceil())
                         .sum::<f64>()
-                        .min(30.0);
-                    h += lines * 19.5 + 10.0;
+                        .min(120.0);
+                    h += lines * 21.5 + 10.0;
                 }
             }
         } else {
@@ -547,13 +547,13 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| media_label(&msg.media_type));
-            let chars_per_line = ((bubble_max_width - 24.0) / 7.4).clamp(18.0, 96.0);
+            let chars_per_line = ((bubble_max_width - 24.0) / 7.6).clamp(18.0, 96.0);
             let lines: f64 = raw
                 .split('\n')
                 .map(|line| ((line.chars().count().max(1) as f64) / chars_per_line).ceil())
                 .sum::<f64>()
-                .min(30.0);
-            h += lines * 19.5 + 16.0;
+                .min(120.0);
+            h += lines * 21.5 + 16.0;
             if !is_inline_meta_candidate(raw, msg.is_deleted, 1, bubble_max_width) {
                 h += 16.0;
             }
@@ -574,7 +574,7 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     }
     let max_offset = (extent_height - viewport_height).max(0.0);
     let ratio = (mid / total_weight).clamp(0.0, 1.0);
-    let target_y = ratio * extent_height - viewport_height * 0.4;
+    let target_y = ratio * extent_height - viewport_height * 0.35;
     Some(target_y.clamp(0.0, max_offset))
 }
 
@@ -2909,7 +2909,7 @@ impl MessageList {
         };
         let accepted = self
             .scroll_view
-            .request_scroll_to(0.0, target_y, true, |_| {});
+            .request_scroll_to(0.0, target_y, false, |_| {});
         tracing::info!(
             chat_jid = %self.chat_jid,
             target_id = %target_id,
@@ -3161,6 +3161,7 @@ impl Component for MessageList {
                             prev_extent,
                             new_extent = metrics.extent_height,
                             new_target_y,
+                            actual_offset = metrics.vertical_offset,
                             remaining = remaining - 1,
                             "jump retargeted after extent change"
                         );
@@ -3524,7 +3525,16 @@ impl Component for MessageList {
                     ScrollView::new()
                         .element_ref(&self.scroll_view)
                         .content_orientation(ScrollingContentOrientation::Vertical)
-                        .vertical_anchor_ratio(1.0)
+                        .vertical_anchor_ratio(
+                            if self.pending_jump_id.is_some()
+                                || self.jump_retarget.is_some()
+                                || self.highlighted_id.is_some()
+                            {
+                                0.0
+                            } else {
+                                1.0
+                            },
+                        )
                         .content(
                             Border::new()
                                 .padding(Thickness::new(24.0, 8.0, 24.0, 20.0))
