@@ -3684,10 +3684,13 @@ pub fn chat_detail(
         let pane_focused = Arc::clone(composer_focused);
         let type_to_focus = on_type_to_focus.clone();
         let selection_active = selection.active;
+        let wallpaper = View::component::<crate::screens::wallpaper::ChatWallpaper>(
+            crate::screens::wallpaper::ChatWallpaperProps { scheme },
+        );
         let pane_grid = Grid::new()
             .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
             .background(chat_canvas_background(scheme))
-            .children((header, messages_list, input_bar));
+            .children((header, wallpaper, messages_list, input_bar));
         Border::new()
             .grid_column(2)
             .vertical_alignment(VerticalAlignment::Stretch)

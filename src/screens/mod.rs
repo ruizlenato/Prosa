@@ -5,6 +5,7 @@ pub mod home;
 pub mod lightbox;
 pub mod loading;
 pub mod login;
+pub mod wallpaper;
 pub mod welcome;
 
 use std::cell::RefCell;
