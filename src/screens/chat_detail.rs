@@ -1,4 +1,6 @@
-use crate::components::assets::{delivered_tick_uri, read_tick_uri, sent_tick_uri};
+use crate::components::assets::{
+    delivered_tick_uri, media_scrim_uri, read_tick_uri, sent_tick_uri,
+};
 use crate::protocol::media::{format_duration, format_file_size};
 use crate::protocol::models::{
     MediaAttachment, MessageItem, MessageKind, QuotedMessage, TypingKind, TypingParticipant,
@@ -68,12 +70,18 @@ fn date_header_for_timestamp(ts_ms: i64, today: chrono::NaiveDate) -> Option<(St
     Some((key, label))
 }
 
-fn is_inline_meta_candidate(raw: &str, is_deleted: bool, segment_count: usize) -> bool {
+fn is_inline_meta_candidate(
+    raw: &str,
+    is_deleted: bool,
+    segment_count: usize,
+    bubble_max_width: f64,
+) -> bool {
+    let max_chars = ((bubble_max_width - 104.0) / 7.8).clamp(24.0, 56.0) as usize;
     !is_deleted
         && segment_count == 1
         && !raw.contains('\n')
         && !raw.contains('\r')
-        && raw.chars().count() <= 36
+        && raw.chars().count() <= max_chars
 }
 
 fn compute_bubble_max_width(viewport_width: f64, is_group_incoming: bool) -> f64 {
@@ -239,11 +247,26 @@ fn bubble_fill(is_from_me: bool, scheme: ColorScheme) -> Color {
     }
 }
 
-fn bubble_border_color(is_from_me: bool, scheme: ColorScheme) -> Color {
-    match (is_from_me, scheme) {
-        (_, ColorScheme::Light) => Color::argb(0x12, 0x00, 0x00, 0x00),
-        (false, ColorScheme::Dark) => Color::argb(0x10, 0xFF, 0xFF, 0xFF),
-        (true, ColorScheme::Dark) => Color::argb(0x14, 0xFF, 0xFF, 0xFF),
+const BUBBLE_CORNER_RADIUS: f64 = 7.0;
+
+fn bubble_border_color(_is_from_me: bool, scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x14, 0x0B, 0x14, 0x1A),
+        ColorScheme::Dark => Color::argb(0x45, 0x00, 0x00, 0x00),
+    }
+}
+
+fn bubble_border_thickness(scheme: ColorScheme) -> Thickness {
+    match scheme {
+        ColorScheme::Light => Thickness::new(1.0, 1.0, 1.0, 1.0),
+        ColorScheme::Dark => Thickness::new(0.0, 0.0, 0.0, 1.0),
+    }
+}
+
+fn sender_phone_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x66, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x66, 0xFF, 0xFF, 0xFF),
     }
 }
 
@@ -275,10 +298,17 @@ fn reaction_pill_colors(scheme: ColorScheme) -> (Color, Color) {
     }
 }
 
+fn reaction_count_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x99, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0xCC, 0xFF, 0xFF, 0xFF),
+    }
+}
+
 fn quote_background_color(scheme: ColorScheme) -> Color {
     match scheme {
-        ColorScheme::Light => Color::argb(0x10, 0x00, 0x00, 0x00),
-        ColorScheme::Dark => Color::argb(0x28, 0x00, 0x00, 0x00),
+        ColorScheme::Light => Color::argb(0x0D, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x24, 0x00, 0x00, 0x00),
     }
 }
 
@@ -561,6 +591,7 @@ fn build_quoted_card(
     chat_jid: &str,
     actions: &RowActions,
     scheme: ColorScheme,
+    inset_in_text_bubble: bool,
 ) -> View {
     let accent = if quoted.is_from_me {
         quote_own_accent_color(scheme)
@@ -569,7 +600,7 @@ fn build_quoted_card(
     };
     let bar = Border::new()
         .width(4.0)
-        .corner_radius(CornerRadius::new(6.0, 0.0, 0.0, 6.0))
+        .corner_radius(CornerRadius::new(4.0, 0.0, 0.0, 4.0))
         .background(accent)
         .vertical_alignment(VerticalAlignment::Stretch)
         .grid_column(0);
@@ -606,16 +637,21 @@ fn build_quoted_card(
         .grid_column(1)
         .keyed_children(content_children);
 
+    let margin = if inset_in_text_bubble {
+        Thickness::new(-5.0, -1.0, -5.0, 4.0)
+    } else {
+        Thickness::new(0.0, 0.0, 0.0, 4.0)
+    };
     let mut card = Border::new()
         .background(quote_background_color(scheme))
-        .corner_radius(6.0)
-        .margin(Thickness::new(0.0, 2.0, 0.0, 4.0))
+        .corner_radius(4.0)
+        .margin(margin)
         .content(if let Some(ref thumb_uri) = quoted.thumb_uri {
             let thumb = Border::new()
                 .width(50.0)
                 .height(50.0)
-                .corner_radius(4.0)
-                .margin(Thickness::new(4.0, 2.0, 2.0, 2.0))
+                .corner_radius(3.0)
+                .margin(Thickness::new(2.0, 2.0, 2.0, 2.0))
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(2)
                 .content(
@@ -667,7 +703,7 @@ fn build_sticker_bubble(
         if let Some(quoted) = &msg.quoted {
             header_items.push(KeyedView::new(
                 "quote",
-                build_quoted_card(quoted, chat_jid, actions, scheme),
+                build_quoted_card(quoted, chat_jid, actions, scheme, false),
             ));
         }
         stack_children.push(KeyedView::new(
@@ -675,8 +711,8 @@ fn build_sticker_bubble(
             Border::new()
                 .background(bubble_fill(msg.is_from_me, scheme))
                 .border_brush(bubble_border_color(msg.is_from_me, scheme))
-                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                .corner_radius(8.0)
+                .border_thickness(bubble_border_thickness(scheme))
+                .corner_radius(BUBBLE_CORNER_RADIUS)
                 .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
                 .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
                 .max_width(bubble_max_width)
@@ -1080,7 +1116,7 @@ fn build_audio_bubble(
         if let Some(quoted) = &msg.quoted {
             children.push(KeyedView::new(
                 "quote",
-                build_quoted_card(quoted, chat_jid, actions, scheme),
+                build_quoted_card(quoted, chat_jid, actions, scheme, true),
             ));
         }
         let label = TextBlock::new()
@@ -1094,8 +1130,8 @@ fn build_audio_bubble(
         return Border::new()
             .background(bubble_bg)
             .border_brush(bubble_border_color(msg.is_from_me, scheme))
-            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-            .corner_radius(8.0)
+            .border_thickness(bubble_border_thickness(scheme))
+            .corner_radius(BUBBLE_CORNER_RADIUS)
             .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
             .max_width(bubble_max_width)
             .content(StackPanel::new().spacing(2.0).keyed_children(children))
@@ -1291,7 +1327,7 @@ fn build_audio_bubble(
     if let Some(quoted) = &msg.quoted {
         children.push(KeyedView::new(
             "quote",
-            build_quoted_card(quoted, chat_jid, actions, scheme),
+            build_quoted_card(quoted, chat_jid, actions, scheme, false),
         ));
     }
     children.push(KeyedView::new("audio", audio_row));
@@ -1300,8 +1336,8 @@ fn build_audio_bubble(
     Border::new()
         .background(bubble_bg)
         .border_brush(bubble_border_color(msg.is_from_me, scheme))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(8.0)
+        .border_thickness(bubble_border_thickness(scheme))
+        .corner_radius(BUBBLE_CORNER_RADIUS)
         .padding(Thickness::new(8.0, 6.0, 10.0, 6.0))
         .width(bubble_w)
         .max_width(bubble_max_width)
@@ -1344,7 +1380,7 @@ fn build_media_bubble(
         if let Some(quoted) = &msg.quoted {
             children.push(KeyedView::new(
                 "quote",
-                build_quoted_card(quoted, chat_jid, actions, scheme),
+                build_quoted_card(quoted, chat_jid, actions, scheme, true),
             ));
         }
         let label = TextBlock::new()
@@ -1362,8 +1398,8 @@ fn build_media_bubble(
         return Border::new()
             .background(bubble_bg)
             .border_brush(bubble_border_color(msg.is_from_me, scheme))
-            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-            .corner_radius(8.0)
+            .border_thickness(bubble_border_thickness(scheme))
+            .corner_radius(BUBBLE_CORNER_RADIUS)
             .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
             .max_width(bubble_max_width)
             .content(StackPanel::new().spacing(2.0).keyed_children(children))
@@ -1385,6 +1421,17 @@ fn build_media_bubble(
                 .stretch(Stretch::UniformToFill)
                 .width(box_w)
                 .height(box_h),
+        ));
+    }
+
+    if caption_el.is_none() || att.is_video || (att.is_hd && !att.is_view_once) {
+        overlay_children.push(KeyedView::new(
+            "meta-scrim",
+            image(media_scrim_uri())
+                .stretch(Stretch::Fill)
+                .height(64.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Bottom),
         ));
     }
 
@@ -1539,7 +1586,7 @@ fn build_media_bubble(
             TextBlock::new()
                 .text(&time)
                 .font_size(11.0)
-                .foreground(Color::argb(0xF0, 0xFF, 0xFF, 0xFF))
+                .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
                 .vertical_alignment(VerticalAlignment::Center),
         ));
         if msg.is_from_me {
@@ -1558,26 +1605,20 @@ fn build_media_bubble(
                     .vertical_alignment(VerticalAlignment::Center),
             ));
         }
-        let meta_overlay = Border::new()
-            .background(Color::argb(0x88, 0x00, 0x00, 0x00))
-            .corner_radius(4.0)
-            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-            .margin(Thickness::new(0.0, 0.0, 6.0, 6.0))
+        let meta_overlay = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(3.0)
+            .margin(Thickness::new(0.0, 0.0, 7.0, 5.0))
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Bottom)
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(4.0)
-                    .keyed_children(pill_items),
-            );
+            .keyed_children(pill_items);
         overlay_children.push(KeyedView::new("meta-overlay", meta_overlay));
     }
 
     let mut media_box = Border::new()
         .width(box_w)
         .height(box_h)
-        .corner_radius(6.0)
+        .corner_radius(4.0)
         .background(Color::rgb(0x1E, 0x1E, 0x1E))
         .content(Grid::new().keyed_children(overlay_children));
 
@@ -1613,7 +1654,7 @@ fn build_media_bubble(
             "quote",
             Border::new()
                 .padding(Thickness::new(3.0, 0.0, 3.0, 0.0))
-                .content(build_quoted_card(quoted, chat_jid, actions, scheme)),
+                .content(build_quoted_card(quoted, chat_jid, actions, scheme, false)),
         ));
     }
     bubble_children.push(KeyedView::new("media", media_box));
@@ -1629,7 +1670,7 @@ fn build_media_bubble(
         bubble_children.push(KeyedView::new(
             "caption",
             Border::new()
-                .padding(Thickness::new(7.0, 4.0, 7.0, 2.0))
+                .padding(Thickness::new(6.0, 5.0, 6.0, 3.0))
                 .content(caption_wrap),
         ));
     }
@@ -1637,8 +1678,8 @@ fn build_media_bubble(
     Border::new()
         .background(bubble_bg)
         .border_brush(bubble_border_color(msg.is_from_me, scheme))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(8.0)
+        .border_thickness(bubble_border_thickness(scheme))
+        .corner_radius(BUBBLE_CORNER_RADIUS)
         .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
         .max_width((box_w + 10.0).max(200.0))
         .content(StackPanel::new().spacing(2.0).keyed_children(bubble_children))
@@ -1811,8 +1852,8 @@ impl Component for TypingBubble {
         let bubble: View = Border::new()
             .background(bubble_fill(false, scheme))
             .border_brush(bubble_border_color(false, scheme))
-            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-            .corner_radius(8.0)
+            .border_thickness(bubble_border_thickness(scheme))
+            .corner_radius(BUBBLE_CORNER_RADIUS)
             .padding(Thickness::new(10.0, 7.0, 10.0, 7.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .content(inner)
@@ -2027,13 +2068,18 @@ impl Component for MessageRow {
             None => media_label(&msg.media_type),
         };
         let segments = message_segments(raw);
-        let inline_meta = is_inline_meta_candidate(raw, msg.is_deleted, segments.len());
+        let inline_meta = is_inline_meta_candidate(
+            raw,
+            msg.is_deleted,
+            segments.len(),
+            bubble_max_width,
+        );
 
         let sender_line: Option<View> = if is_group && !msg.is_from_me && is_first_in_group {
             let (primary, secondary) = group_sender_header_parts(msg);
             let primary_view: View = TextBlock::new()
                 .text(&primary)
-                .font_size(13.0)
+                .font_size(12.5)
                 .font_weight(FontWeight::SEMI_BOLD)
                 .foreground(sender_color(&msg.sender_jid, scheme))
                 .text_wrapping(TextWrapping::NoWrap)
@@ -2045,7 +2091,7 @@ impl Component for MessageRow {
                 let phone_view: View = TextBlock::new()
                     .text(&phone)
                     .font_size(12.0)
-                    .foreground(secondary_text(scheme))
+                    .foreground(sender_phone_color(scheme))
                     .margin(Thickness::new(10.0, 0.0, 0.0, 0.0))
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .vertical_alignment(VerticalAlignment::Center)
@@ -2094,9 +2140,9 @@ impl Component for MessageRow {
         };
 
         let meta_margin = if inline_meta {
-            Thickness::new(12.0, 0.0, 0.0, -1.0)
+            Thickness::new(10.0, 0.0, -2.0, -2.0)
         } else {
-            Thickness::new(8.0, 2.0, 0.0, -1.0)
+            Thickness::new(8.0, 0.0, -2.0, -2.0)
         };
 
         let meta_stack = {
@@ -2122,7 +2168,7 @@ impl Component for MessageRow {
             }
             let panel = StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .spacing(4.0)
+                .spacing(3.0)
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .margin(meta_margin)
                 .keyed_children(meta_items);
@@ -2138,7 +2184,7 @@ impl Component for MessageRow {
 
         let text_el: View = if msg.is_deleted {
             TextBlock::new()
-                .text("🚫 This message was deleted")
+                .text("⊘ This message was deleted")
                 .font_size(14.0)
                 .foreground(bubble_meta_color(scheme))
                 .text_wrapping(TextWrapping::Wrap)
@@ -2249,7 +2295,7 @@ impl Component for MessageRow {
             {
                 bubble_children.push(KeyedView::new(
                     "quote",
-                    build_quoted_card(quoted, chat_jid, actions, scheme),
+                    build_quoted_card(quoted, chat_jid, actions, scheme, true),
                 ));
             }
             if inline_meta {
@@ -2265,13 +2311,13 @@ impl Component for MessageRow {
             Border::new()
                 .background(bubble_bg)
                 .border_brush(bubble_border_color(msg.is_from_me, scheme))
-                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                .corner_radius(8.0)
-                .padding(Thickness::new(11.0, 6.0, 11.0, 6.0))
+                .border_thickness(bubble_border_thickness(scheme))
+                .corner_radius(BUBBLE_CORNER_RADIUS)
+                .padding(Thickness::new(10.0, 6.0, 10.0, 7.0))
                 .max_width(bubble_max_width)
                 .content(
                     StackPanel::new()
-                        .spacing(2.0)
+                        .spacing(1.0)
                         .keyed_children(bubble_children),
                 )
                 .into()
@@ -2313,39 +2359,46 @@ impl Component for MessageRow {
 
         let bubble_block: View = if !msg.is_deleted && !msg.reactions.is_empty() {
             let (rxn_bg, rxn_border) = reaction_pill_colors(scheme);
-            let pills: Vec<KeyedView> = msg
+            let emojis = msg
                 .reactions
                 .iter()
-                .enumerate()
-                .map(|(idx, (emoji, count))| {
-                    let pill_text = if *count > 1 {
-                        format!("{emoji} {count}")
-                    } else {
-                        emoji.clone()
-                    };
-                    KeyedView::new(
-                        format!("rxn-{idx}"),
-                        Border::new()
-                            .background(rxn_bg)
-                            .border_brush(rxn_border)
-                            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                            .corner_radius(12.0)
-                            .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
-                            .content(
-                                TextBlock::new()
-                                    .text(&pill_text)
-                                    .font_size(12.0)
-                                    .foreground(ThemeBrush::PrimaryText),
-                            ),
-                    )
-                })
-                .collect();
-            let rxn_bar = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
+                .take(3)
+                .map(|(emoji, _)| emoji.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let total_count: usize = msg.reactions.iter().map(|(_, count)| *count).sum();
+            let mut pill_items: Vec<KeyedView> = vec![KeyedView::new(
+                "emojis",
+                TextBlock::new()
+                    .text(&emojis)
+                    .font_size(12.5)
+                    .foreground(ThemeBrush::PrimaryText)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )];
+            if total_count > 1 {
+                pill_items.push(KeyedView::new(
+                    "count",
+                    TextBlock::new()
+                        .text(total_count.to_string())
+                        .font_size(11.5)
+                        .foreground(reaction_count_color(scheme))
+                        .vertical_alignment(VerticalAlignment::Center),
+                ));
+            }
+            let rxn_bar = Border::new()
+                .background(rxn_bg)
+                .border_brush(rxn_border)
+                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                .corner_radius(12.0)
+                .padding(Thickness::new(7.0, 2.0, 7.0, 3.0))
+                .margin(Thickness::new(8.0, -7.0, 8.0, 3.0))
                 .horizontal_alignment(alignment)
-                .margin(Thickness::new(8.0, -6.0, 8.0, 4.0))
-                .keyed_children(pills);
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(4.0)
+                        .keyed_children(pill_items),
+                );
             StackPanel::new()
                 .spacing(0.0)
                 .horizontal_alignment(alignment)
@@ -3096,13 +3149,14 @@ impl Component for MessageList {
                             Border::new()
                                 .background(date_header_background(scheme))
                                 .corner_radius(6.0)
-                                .padding(Thickness::new(10.0, 5.0, 10.0, 5.0))
+                                .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
                                 .margin(Thickness::new(0.0, 10.0, 0.0, 6.0))
                                 .horizontal_alignment(HorizontalAlignment::Center)
                                 .content(
                                     TextBlock::new()
                                         .text(&label)
                                         .font_size(12.0)
+                                        .font_weight(FontWeight::SEMI_BOLD)
                                         .foreground(secondary_text(scheme)),
                                 ),
                         ));
@@ -3127,7 +3181,7 @@ impl Component for MessageList {
                 } else if message_index == 0 {
                     6.0
                 } else if is_first_in_group {
-                    8.0
+                    10.0
                 } else {
                     2.0
                 };
@@ -3194,7 +3248,7 @@ impl Component for MessageList {
                         .vertical_anchor_ratio(1.0)
                         .content(
                             Border::new()
-                                .padding(Thickness::new(24.0, 8.0, 24.0, 12.0))
+                                .padding(Thickness::new(24.0, 8.0, 24.0, 20.0))
                                 .content(
                                     ItemsRepeater::new()
                                         .vertical_alignment(VerticalAlignment::Bottom)
@@ -3840,12 +3894,12 @@ mod tests {
 
     #[test]
     fn inline_meta_only_matches_short_single_line_text() {
-        assert!(is_inline_meta_candidate("Oi, tudo bem?", false, 1));
-        assert!(is_inline_meta_candidate("123456789012345678901234567890123456", false, 1));
-        assert!(!is_inline_meta_candidate("1234567890123456789012345678901234567", false, 1));
-        assert!(!is_inline_meta_candidate("linha 1\nlinha 2", false, 1));
-        assert!(!is_inline_meta_candidate("oi", true, 1));
-        assert!(!is_inline_meta_candidate("veja https://example.com", false, 2));
+        assert!(is_inline_meta_candidate("Oi, tudo bem?", false, 1, 390.0));
+        assert!(is_inline_meta_candidate("123456789012345678901234567890123456", false, 1, 390.0));
+        assert!(!is_inline_meta_candidate("1234567890123456789012345678901234567", false, 1, 390.0));
+        assert!(!is_inline_meta_candidate("linha 1\nlinha 2", false, 1, 390.0));
+        assert!(!is_inline_meta_candidate("oi", true, 1, 390.0));
+        assert!(!is_inline_meta_candidate("veja https://example.com", false, 2, 390.0));
     }
 
     #[test]
