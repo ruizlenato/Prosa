@@ -461,6 +461,8 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     messages: &[T],
     target_id: &str,
     has_older: bool,
+    is_group: bool,
+    viewport_width: f64,
     extent_height: f64,
     viewport_height: f64,
 ) -> Option<f64> {
@@ -468,43 +470,103 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
         return None;
     }
     let mut last_date = None;
-    let mut total_weight = if has_older { 38.0 } else { 0.0 };
+    let mut prev_sender: Option<(bool, &str)> = None;
+    let mut total_weight = 8.0 + if has_older { 38.0 } else { 0.0 };
     let mut target_mid: Option<f64> = None;
 
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         let msg = std::borrow::Borrow::borrow(msg);
-        if let Some(date) = message_date(msg.timestamp)
+        let new_day = if let Some(date) = message_date(msg.timestamp)
             && last_date != Some(date)
         {
-            total_weight += 36.0;
+            total_weight += 42.0;
             last_date = Some(date);
+            true
+        } else {
+            false
+        };
+        let is_first_in_group = if idx == 0 || new_day {
+            true
+        } else if let Some((prev_me, prev_jid)) = prev_sender {
+            prev_me != msg.is_from_me || (!msg.is_from_me && prev_jid != msg.sender_jid.as_str())
+        } else {
+            true
+        };
+        prev_sender = Some((msg.is_from_me, msg.sender_jid.as_str()));
+
+        let top_margin = if new_day || idx == 0 {
+            0.0
+        } else if is_first_in_group {
+            10.0
+        } else {
+            2.0
+        };
+        total_weight += top_margin;
+
+        let bubble_max_width =
+            compute_bubble_max_width(viewport_width, is_group && !msg.is_from_me);
+        let mut h = 0.0;
+        if is_group && !msg.is_from_me && is_first_in_group {
+            h += 20.0;
         }
-        let mut h = 24.0;
-        if !msg.is_from_me && !msg.sender_name.is_empty() {
-            h += 18.0;
-        }
-        if msg.quoted.is_some() {
-            h += 52.0;
+        if !msg.is_deleted
+            && let Some(ref quoted) = msg.quoted
+        {
+            h += if quoted.thumb_uri.is_some() {
+                58.0
+            } else {
+                52.0
+            };
         }
         if !msg.is_deleted && msg.media_type == "sticker" {
-            h += 210.0;
+            h += 234.0;
+        } else if !msg.is_deleted
+            && let Some(ref att) = msg.media
+            && !att.is_view_once
+        {
+            if att.is_audio {
+                h += 58.0;
+            } else {
+                let (_, box_h) = media_box_size(att.width, att.height, bubble_max_width);
+                h += box_h + 10.0;
+                if let Some(ref cap) = msg.text_content
+                    && !cap.is_empty()
+                {
+                    let chars_per_line = ((bubble_max_width - 24.0) / 7.4).clamp(18.0, 96.0);
+                    let lines: f64 = cap
+                        .split('\n')
+                        .map(|line| ((line.chars().count().max(1) as f64) / chars_per_line).ceil())
+                        .sum::<f64>()
+                        .min(30.0);
+                    h += lines * 19.5 + 10.0;
+                }
+            }
         } else {
-            let text_len = msg.text_content.as_deref().map_or(1, |s| s.chars().count());
-            let newlines = msg
+            let raw = msg
                 .text_content
                 .as_deref()
-                .map_or(0, |s| s.matches('\n').count());
-            let lines = ((text_len / 42) + newlines + 1).min(24) as f64;
-            h += lines * 20.0;
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| media_label(&msg.media_type));
+            let chars_per_line = ((bubble_max_width - 24.0) / 7.4).clamp(18.0, 96.0);
+            let lines: f64 = raw
+                .split('\n')
+                .map(|line| ((line.chars().count().max(1) as f64) / chars_per_line).ceil())
+                .sum::<f64>()
+                .min(30.0);
+            h += lines * 19.5 + 16.0;
+            if !is_inline_meta_candidate(raw, msg.is_deleted, 1, bubble_max_width) {
+                h += 16.0;
+            }
         }
         if !msg.is_deleted && !msg.reactions.is_empty() {
-            h += 24.0;
+            h += 22.0;
         }
         if msg.id == target_id {
             target_mid = Some(total_weight + h * 0.5);
         }
         total_weight += h;
     }
+    total_weight += 20.0;
 
     let mid = target_mid?;
     if total_weight <= 0.0 {
@@ -2031,6 +2093,7 @@ enum MessageListMessage {
     RevealTimeout,
     JumpReady,
     JumpLayoutTimeout,
+    ClearJumpRetarget,
     LoadOlder(String),
     LoadOlderTimeout,
     JumpToQuote(String, String),
@@ -2663,6 +2726,8 @@ struct MessageList {
     pending_jump_id: Option<String>,
     jump_needs_layout: bool,
     _jump_layout_timer: Option<ComponentTimer>,
+    jump_retarget: Option<(String, f64, u8)>,
+    _jump_retarget_timer: Option<ComponentTimer>,
     last_message_count: usize,
     highlighted_id: Option<String>,
     _highlight_timer: Option<ComponentTimer>,
@@ -2768,7 +2833,7 @@ impl MessageList {
         if let Ok(mut gate) = self.scroll_gate.lock() {
             gate.pending_open = self.pending_open;
             gate.pending_prepend = self.pending_prepend.is_some();
-            gate.pending_jump = self.pending_jump_id.is_some();
+            gate.pending_jump = self.pending_jump_id.is_some() || self.jump_retarget.is_some();
             gate.has_older = has_older;
             gate.loading_older = self.loading_older;
         }
@@ -2799,10 +2864,19 @@ impl MessageList {
         input.on_load_older.call(input.chat_jid.clone());
     }
 
-    fn try_jump_to_target(&mut self, input: &MessageListProps) {
+    fn try_jump_to_target(
+        &mut self,
+        input: &MessageListProps,
+        context: &ComponentContext<Self>,
+    ) {
         let Some(ref target_id) = self.pending_jump_id else {
             return;
         };
+        if let Ok(gate) = self.scroll_gate.lock() {
+            if gate.metrics.viewport_height > 0.0 && gate.metrics.extent_height > 0.0 {
+                self.metrics = gate.metrics;
+            }
+        }
         if self.jump_needs_layout || self.metrics.viewport_height <= 0.0 || self.metrics.extent_height <= 0.0 {
             tracing::info!(
                 chat_jid = %self.chat_jid,
@@ -2814,10 +2888,13 @@ impl MessageList {
             );
             return;
         }
+        let is_group = self.chat_jid.ends_with("@g.us");
         let Some(target_y) = estimate_message_scroll_offset(
             &input.messages,
             target_id,
             input.has_older,
+            is_group,
+            self.metrics.viewport_width,
             self.metrics.extent_height,
             self.metrics.viewport_height,
         ) else {
@@ -2839,11 +2916,18 @@ impl MessageList {
             target_y,
             extent_height = self.metrics.extent_height,
             viewport_height = self.metrics.viewport_height,
+            viewport_width = self.metrics.viewport_width,
             accepted,
             "jump to target scroll requested"
         );
         if accepted {
+            let retarget_id = target_id.clone();
             self.pending_jump_id = None;
+            self.jump_retarget = Some((retarget_id, self.metrics.extent_height, 2));
+            self._jump_retarget_timer = Some(context.set_timeout(
+                Duration::from_millis(450),
+                MessageListMessage::ClearJumpRetarget,
+            ));
         }
     }
 }
@@ -2901,6 +2985,8 @@ impl Component for MessageList {
             pending_jump_id: None,
             jump_needs_layout: false,
             _jump_layout_timer: None,
+            jump_retarget: None,
+            _jump_retarget_timer: None,
             last_message_count: input.messages.len(),
             highlighted_id: None,
             _highlight_timer: None,
@@ -2934,6 +3020,8 @@ impl Component for MessageList {
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
             self._jump_layout_timer = None;
+            self.jump_retarget = None;
+            self._jump_retarget_timer = None;
             self.highlighted_id = None;
             self._highlight_timer = None;
             self.last_message_count = input.messages.len();
@@ -2979,6 +3067,8 @@ impl Component for MessageList {
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
             self._jump_layout_timer = None;
+            self.jump_retarget = None;
+            self._jump_retarget_timer = None;
             self.highlighted_id = None;
             self._highlight_timer = None;
         }
@@ -3046,6 +3136,41 @@ impl Component for MessageList {
                     self._jump_layout_timer = None;
                 }
                 self.metrics = metrics;
+                if let Some((target_id, prev_extent, remaining)) = self.jump_retarget.clone()
+                    && remaining > 0
+                    && metrics.viewport_height > 0.0
+                    && metrics.extent_height > 0.0
+                    && (metrics.extent_height - prev_extent).abs() > 60.0
+                {
+                    let is_group = self.chat_jid.ends_with("@g.us");
+                    if let Some(new_target_y) = estimate_message_scroll_offset(
+                        &context.input().messages,
+                        &target_id,
+                        context.input().has_older,
+                        is_group,
+                        metrics.viewport_width,
+                        metrics.extent_height,
+                        metrics.viewport_height,
+                    ) {
+                        let _ = self
+                            .scroll_view
+                            .request_scroll_to(0.0, new_target_y, false, |_| {});
+                        tracing::info!(
+                            chat_jid = %self.chat_jid,
+                            target_id = %target_id,
+                            prev_extent,
+                            new_extent = metrics.extent_height,
+                            new_target_y,
+                            remaining = remaining - 1,
+                            "jump retargeted after extent change"
+                        );
+                    }
+                    self.jump_retarget = if remaining > 1 {
+                        Some((target_id, metrics.extent_height, remaining - 1))
+                    } else {
+                        None
+                    };
+                }
             }
             MessageListMessage::OpenReady => self.open_ready = true,
             MessageListMessage::RevealTimeout => {
@@ -3065,6 +3190,10 @@ impl Component for MessageList {
                     self.jump_needs_layout = false;
                 }
                 self._jump_layout_timer = None;
+            }
+            MessageListMessage::ClearJumpRetarget => {
+                self.jump_retarget = None;
+                self._jump_retarget_timer = None;
             }
             MessageListMessage::LoadOlder(_jid) => {
                 self.request_load_older(context.input(), context);
@@ -3162,7 +3291,7 @@ impl Component for MessageList {
         }
         self.try_scroll_to_latest();
         let restored_prepend = self.try_restore_prepend(context.input());
-        self.try_jump_to_target(context.input());
+        self.try_jump_to_target(context.input(), context);
         if is_view_update && !restored_prepend {
             let input = context.input();
             if should_auto_load_older(
@@ -4245,13 +4374,52 @@ mod tests {
             })
             .collect();
 
-        let top = estimate_message_scroll_offset(&msgs, "m_0", false, 1000.0, 400.0).unwrap();
-        let mid = estimate_message_scroll_offset(&msgs, "m_5", false, 1000.0, 400.0).unwrap();
-        let end = estimate_message_scroll_offset(&msgs, "m_9", false, 1000.0, 400.0).unwrap();
+        let top = estimate_message_scroll_offset(&msgs, "m_0", false, false, 800.0, 1000.0, 400.0).unwrap();
+        let mid = estimate_message_scroll_offset(&msgs, "m_5", false, false, 800.0, 1000.0, 400.0).unwrap();
+        let end = estimate_message_scroll_offset(&msgs, "m_9", false, false, 800.0, 1000.0, 400.0).unwrap();
         assert!(top < mid);
         assert!(mid <= end);
         assert!(end <= 600.0);
-        assert_eq!(estimate_message_scroll_offset(&msgs, "missing", false, 1000.0, 400.0), None);
+        assert_eq!(estimate_message_scroll_offset(&msgs, "missing", false, false, 800.0, 1000.0, 400.0), None);
+    }
+
+    #[test]
+    fn estimate_message_scroll_offset_accounts_for_media_height() {
+        let mut msgs: Vec<MessageItem> = (0..5)
+            .map(|i| {
+                let mut m = make_test_msg("551100000001@s.whatsapp.net", "Ana", true);
+                m.id = format!("t_{i}");
+                m.text_content = Some("hi".to_string());
+                m.timestamp = 1_700_000_000_000 + i * 60_000;
+                m
+            })
+            .collect();
+        let mut photo = make_test_msg("551100000001@s.whatsapp.net", "Ana", true);
+        photo.id = "img_0".to_string();
+        photo.media_type = "image".to_string();
+        photo.text_content = None;
+        photo.timestamp = 1_700_000_000_000;
+        photo.media = Some(MediaAttachment {
+            is_video: false,
+            is_audio: false,
+            is_ptt: false,
+            uri: Some("file:///img.jpg".to_string()),
+            thumb_uri: None,
+            width: Some(800),
+            height: Some(800),
+            duration_secs: None,
+            file_length: None,
+            waveform: None,
+            is_view_once: false,
+            is_gif: false,
+            is_hd: false,
+            downloading: false,
+        });
+        msgs.insert(0, photo);
+
+        let after_photo =
+            estimate_message_scroll_offset(&msgs, "t_0", false, false, 800.0, 1000.0, 200.0).unwrap();
+        assert!(after_photo > 350.0);
     }
 
     #[test]
