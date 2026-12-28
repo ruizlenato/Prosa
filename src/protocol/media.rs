@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use image::ImageFormat;
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use whatsapp_rust::Client;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
@@ -17,6 +19,11 @@ const MAX_VIDEO_HQ_THUMB_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_MEDIA: usize = 4;
 const MEDIA_MAX_ATTEMPTS: u32 = 2;
 const MAX_MEDIA_URI_CACHE: usize = 4096;
+const IMAGE_PREVIEW_SIDE: u32 = 768;
+const MAX_IMAGE_PREVIEW_SOURCE_SIDE: u32 = 8192;
+const MAX_IMAGE_PREVIEW_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES: usize = 384 * 1024;
+const MAX_IMAGE_PREVIEWS: usize = 64;
 
 static IMAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 static VIDEOS_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -26,6 +33,8 @@ static MEDIA_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = Once
 static THUMB_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static VIDEO_HQ_THUMB_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> =
     OnceLock::new();
+static IMAGE_PREVIEW_CACHE: OnceLock<RwLock<ImagePreviewCache>> = OnceLock::new();
+static IMAGE_PREVIEW_WORKER: Mutex<()> = Mutex::new(());
 static VIDEO_CODEC_SUPPORT: OnceLock<VideoCodecSupport> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -252,6 +261,55 @@ fn video_hq_thumb_uri_cache() -> &'static RwLock<HashMap<String, Option<String>>
     VIDEO_HQ_THUMB_URI_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+struct ImagePreview {
+    original_uri: String,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Default)]
+struct ImagePreviewCache {
+    entries: HashMap<String, ImagePreview>,
+    insertion_order: VecDeque<String>,
+}
+
+impl ImagePreviewCache {
+    fn insert(&mut self, key: String, original_uri: String, bytes: Vec<u8>) {
+        if key.is_empty() || bytes.is_empty() || bytes.len() > MAX_IMAGE_PREVIEW_BYTES {
+            return;
+        }
+        self.remove(&key);
+        if self.entries.len() == MAX_IMAGE_PREVIEWS
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            ImagePreview {
+                original_uri,
+                bytes: bytes.into(),
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.insertion_order.retain(|existing| existing != key);
+        }
+    }
+
+    fn get(&self, uri: &str) -> Option<Arc<[u8]>> {
+        let key = uri.rsplit_once('/')?.1.strip_suffix(".jpg")?;
+        let entry = self.entries.get(key)?;
+        (entry.original_uri == uri).then(|| Arc::clone(&entry.bytes))
+    }
+}
+
+pub fn cached_image_preview_for_uri(original_uri: &str) -> Option<Arc<[u8]>> {
+    IMAGE_PREVIEW_CACHE.get()?.read().ok()?.get(original_uri)
+}
+
 pub fn local_path_from_file_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri
         .strip_prefix("file:///")
@@ -405,6 +463,32 @@ fn image_ext_from_bytes(bytes: &[u8], fallback: &'static str) -> &'static str {
     }
 }
 
+fn encode_image_preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    let longest_side = width.max(height);
+    if width == 0
+        || height == 0
+        || longest_side <= IMAGE_PREVIEW_SIDE
+        || longest_side > MAX_IMAGE_PREVIEW_SOURCE_SIDE
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PREVIEW_SOURCE_PIXELS
+    {
+        return None;
+    }
+
+    let _worker = IMAGE_PREVIEW_WORKER.lock().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut preview = DynamicImage::from_decoder(decoder)
+        .ok()?
+        .thumbnail(IMAGE_PREVIEW_SIDE, IMAGE_PREVIEW_SIDE);
+    preview.apply_orientation(orientation);
+    let mut encoded = Vec::new();
+    JpegEncoder::new_with_quality(&mut encoded, 80)
+        .encode_image(&preview)
+        .ok()?;
+    (encoded.len() <= MAX_IMAGE_PREVIEW_BYTES).then_some(encoded)
+}
+
 fn video_ext_from_mime(mime: Option<&str>) -> &'static str {
     let lower = mime.unwrap_or("").to_ascii_lowercase();
     if lower.contains("quicktime") || lower.contains("mov") {
@@ -496,6 +580,12 @@ fn invalidate_media_uri(kind: MediaKind, cache_key: &str) {
     if let Ok(mut cache) = media_uri_cache().write() {
         cache.remove(&media_cache_slot(kind, cache_key));
     }
+    if kind == MediaKind::Image
+        && let Some(cache) = IMAGE_PREVIEW_CACHE.get()
+        && let Ok(mut cache) = cache.write()
+    {
+        cache.remove(cache_key);
+    }
 }
 
 pub fn remove_cached_media_for_proto(message_id: &str, media_type: &str, raw_proto: &[u8]) {
@@ -560,6 +650,11 @@ pub fn clear_media_cache() {
     }
     if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
         cache.clear();
+    }
+    if let Some(cache) = IMAGE_PREVIEW_CACHE.get()
+        && let Ok(mut cache) = cache.write()
+    {
+        *cache = ImagePreviewCache::default();
     }
     for dir in [images_dir(), videos_dir(), audios_dir(), thumbs_dir()] {
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -843,9 +938,15 @@ pub async fn fetch_media_to_cache(
             let saved_uri = tokio::task::spawn_blocking(move || {
                 let ext = image_ext_from_bytes(&bytes, fallback_ext);
                 let path = images_dir().join(format!("{key}.{ext}"));
-                write_file_atomic(&path, &bytes)
-                    .ok()
-                    .map(|()| format_file_uri(&path))
+                write_file_atomic(&path, &bytes).ok()?;
+                let uri = format_file_uri(&path);
+                if ext == "jpg"
+                    && let Some(preview) = encode_image_preview(&bytes)
+                    && let Ok(mut cache) = IMAGE_PREVIEW_CACHE.get_or_init(RwLock::default).write()
+                {
+                    cache.insert(key, uri.clone(), preview);
+                }
+                Some(uri)
             })
             .await
             .ok()
@@ -974,8 +1075,84 @@ pub fn format_file_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageEncoder, Rgb, RgbImage};
     use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
     use whatsapp_rust::waproto::whatsapp as wa;
+
+    #[test]
+    fn jpeg_preview_resizes_and_preserves_exif_orientation() {
+        let source = RgbImage::from_fn(800, 400, |x, _| {
+            if x < 400 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        });
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut bytes);
+        encoder
+            .set_exif_metadata(
+                b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec(),
+            )
+            .unwrap();
+        encoder.encode_image(&source).unwrap();
+
+        let preview = encode_image_preview(&bytes).unwrap();
+        let preview = image::load_from_memory_with_format(&preview, ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(preview.dimensions(), (384, IMAGE_PREVIEW_SIDE));
+        let Rgb([red_top, _, blue_top]) = *preview.get_pixel(192, 192);
+        let Rgb([red_bottom, _, blue_bottom]) = *preview.get_pixel(192, 576);
+        assert!(red_top > blue_top);
+        assert!(red_bottom < blue_bottom);
+    }
+
+    #[test]
+    fn jpeg_preview_skips_small_invalid_and_oversized_sources() {
+        let mut bytes = Vec::new();
+        JpegEncoder::new(&mut bytes)
+            .encode_image(&RgbImage::new(32, 16))
+            .unwrap();
+        assert!(encode_image_preview(&bytes).is_none());
+        assert!(encode_image_preview(b"not a JPEG").is_none());
+
+        let sof = bytes
+            .windows(2)
+            .position(|marker| marker == [0xff, 0xc0])
+            .unwrap();
+        for (width, height) in [(8193u16, 16u16), (8192, 8192)] {
+            bytes[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+            bytes[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+            let decoder = JpegDecoder::new(Cursor::new(&bytes)).unwrap();
+            assert_eq!(decoder.dimensions(), (u32::from(width), u32::from(height)));
+            assert!(encode_image_preview(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn image_preview_cache_bounds_entries_and_matches_original_uri() {
+        let mut cache = ImagePreviewCache::default();
+        let original_uri = |index| format!("file:///images/{index}.jpg");
+        for index in 0..=MAX_IMAGE_PREVIEWS {
+            cache.insert(index.to_string(), original_uri(index), vec![1]);
+        }
+        assert_eq!(cache.entries.len(), MAX_IMAGE_PREVIEWS);
+        assert!(cache.get(&original_uri(0)).is_none());
+        let held = cache.get(&original_uri(1)).unwrap();
+        assert!(Arc::ptr_eq(&held, &cache.get(&original_uri(1)).unwrap()));
+        assert!(cache.get("file:///elsewhere/1.jpg").is_none());
+        cache.insert(
+            "1".to_string(),
+            original_uri(1),
+            vec![0; MAX_IMAGE_PREVIEW_BYTES + 1],
+        );
+        assert!(Arc::ptr_eq(&held, &cache.get(&original_uri(1)).unwrap()));
+        cache.remove("1");
+        assert!(cache.get(&original_uri(1)).is_none());
+        assert_eq!(&*held, &[1]);
+    }
 
     #[test]
     fn inspect_media_proto_extracts_image_and_video_metadata() {

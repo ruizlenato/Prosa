@@ -53,13 +53,15 @@ fn format_time(ts_ms: i64) -> String {
     dt.format("%H:%M").to_string()
 }
 
-fn date_header_for_timestamp(ts_ms: i64, today: chrono::NaiveDate) -> Option<(String, String)> {
+fn message_date(ts_ms: i64) -> Option<chrono::NaiveDate> {
     if ts_ms <= 0 {
         return None;
     }
-    let date = chrono::DateTime::from_timestamp_millis(ts_ms)?
-        .with_timezone(&chrono::Local)
-        .date_naive();
+    let timestamp = chrono::DateTime::from_timestamp_millis(ts_ms)?;
+    Some(timestamp.with_timezone(&chrono::Local).date_naive())
+}
+
+fn date_header(date: chrono::NaiveDate, today: chrono::NaiveDate) -> (String, String) {
     let key = date.format("%Y-%m-%d").to_string();
     let diff_days = today.signed_duration_since(date).num_days();
     let label = match diff_days {
@@ -67,7 +69,32 @@ fn date_header_for_timestamp(ts_ms: i64, today: chrono::NaiveDate) -> Option<(St
         1 => "Yesterday".to_string(),
         _ => date.format("%d/%m/%Y").to_string(),
     };
-    Some((key, label))
+    (key, label)
+}
+
+#[derive(Default)]
+struct MessageDates {
+    entries: Vec<(i64, Option<chrono::NaiveDate>)>,
+}
+
+impl MessageDates {
+    fn sync(&mut self, timestamps: impl DoubleEndedIterator<Item = i64> + ExactSizeIterator + Clone) {
+        let prefix = self.entries.iter().zip(timestamps.clone())
+            .take_while(|(entry, ts)| entry.0 == *ts)
+            .count();
+        if prefix == self.entries.len() && prefix == timestamps.len() {
+            return;
+        }
+        let tail = timestamps.skip(prefix);
+        let suffix = self.entries[prefix..].iter().rev().zip(tail.clone().rev())
+            .take_while(|(entry, ts)| entry.0 == *ts)
+            .count();
+        let changed = tail.len() - suffix;
+        self.entries.splice(
+            prefix..self.entries.len() - suffix,
+            tail.take(changed).map(|ts| (ts, message_date(ts))),
+        );
+    }
 }
 
 fn is_inline_meta_candidate(
@@ -380,18 +407,17 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     if extent_height <= 0.0 || messages.is_empty() {
         return None;
     }
-    let today = chrono::Local::now().date_naive();
-    let mut last_date_key: Option<String> = None;
+    let mut last_date = None;
     let mut total_weight = if has_older { 38.0 } else { 0.0 };
     let mut target_mid: Option<f64> = None;
 
     for msg in messages {
         let msg = std::borrow::Borrow::borrow(msg);
-        if let Some((key, _)) = date_header_for_timestamp(msg.timestamp, today)
-            && last_date_key.as_deref() != Some(key.as_str())
+        if let Some(date) = message_date(msg.timestamp)
+            && last_date != Some(date)
         {
             total_weight += 36.0;
-            last_date_key = Some(key);
+            last_date = Some(date);
         }
         let mut h = 24.0;
         if !msg.is_from_me && !msg.sender_name.is_empty() {
@@ -857,11 +883,15 @@ struct AudioWaveformProps {
     on_seek: Callback<(String, f64)>,
 }
 
+fn active_bars(progress: f64, count: usize) -> usize {
+    (progress.clamp(0.0, 1.0) * count as f64).round() as usize
+}
+
 impl PartialEq for AudioWaveformProps {
     fn eq(&self, other: &Self) -> bool {
         self.msg_id == other.msg_id
             && self.bars == other.bars
-            && (self.progress * 100.0).round() as i32 == (other.progress * 100.0).round() as i32
+            && active_bars(self.progress, self.bars.len()) == active_bars(other.progress, other.bars.len())
             && self.active_color == other.active_color
             && self.inactive_color == other.inactive_color
     }
@@ -885,18 +915,21 @@ struct AudioWaveform {
 }
 
 impl AudioWaveform {
-    fn apply_brushes(&self) {
+    fn apply_brushes(&self, previous: Option<f64>) {
         let (Some(active), Some(inactive)) = (&self.active_brush, &self.inactive_brush) else {
             return;
         };
-        let count = self.bar_visuals.len().max(1);
-        for (idx, sprite) in self.bar_visuals.iter().enumerate() {
-            let ratio = (idx as f64 + 0.5) / count as f64;
-            if self.progress > 0.0 && ratio <= self.progress {
-                sprite.set_brush(active);
-            } else {
-                sprite.set_brush(inactive);
+        let count = self.bar_visuals.len();
+        let end = active_bars(self.progress, count);
+        let range = match previous {
+            Some(progress) => {
+                let start = active_bars(progress, count);
+                start.min(end)..start.max(end)
             }
+            None => 0..count,
+        };
+        for idx in range {
+            self.bar_visuals[idx].set_brush(if idx < end { active } else { inactive });
         }
     }
 
@@ -962,10 +995,8 @@ impl Component for AudioWaveform {
             self.bars = input.bars.clone();
             self.layout_bars();
         }
-        if bars_changed || (self.progress - input.progress).abs() >= 0.005 {
-            self.progress = input.progress;
-            self.apply_brushes();
-        }
+        let previous = std::mem::replace(&mut self.progress, input.progress);
+        self.apply_brushes(Some(previous));
     }
 
     fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
@@ -991,7 +1022,7 @@ impl Component for AudioWaveform {
         self.active_brush = Some(active_brush);
         self.inactive_brush = Some(inactive_brush);
         self.layout_bars();
-        self.apply_brushes();
+        self.apply_brushes(None);
 
         let _ = self
             .host_ref
@@ -1028,18 +1059,6 @@ struct AudioPlaybackView {
     position_secs: f64,
     duration_secs: f64,
     rate: f64,
-}
-
-impl PartialEq for AudioPlaybackView {
-    fn eq(&self, other: &Self) -> bool {
-        self.is_active == other.is_active
-            && self.is_playing == other.is_playing
-            && (self.position_secs * 5.0).round() as i64
-                == (other.position_secs * 5.0).round() as i64
-            && (self.duration_secs * 5.0).round() as i64
-                == (other.duration_secs * 5.0).round() as i64
-            && self.rate.to_bits() == other.rate.to_bits()
-    }
 }
 
 fn format_playback_rate(rate: f64) -> &'static str {
@@ -1415,9 +1434,12 @@ fn build_media_bubble(
 
     let mut overlay_children: Vec<KeyedView> = Vec::new();
     if let Some(uri) = preview_uri {
+        let preview = crate::protocol::media::cached_image_preview_for_uri(uri)
+            .map(|bytes| Image::new().source_data(EncodedImage::new(bytes)))
+            .unwrap_or_else(|| image(uri));
         overlay_children.push(KeyedView::new(
             "preview",
-            image(uri)
+            preview
                 .stretch(Stretch::UniformToFill)
                 .width(box_w)
                 .height(box_h),
@@ -1945,7 +1967,6 @@ enum MessageListMessage {
     AudioToggle(String),
     AudioCycleSpeed(String),
     AudioSeek(String, f64),
-    AudioTick,
     ClearHighlight,
 }
 
@@ -2015,7 +2036,7 @@ struct MessageRowProps {
     can_reply: bool,
     selection_active: bool,
     is_selected: bool,
-    audio_playback: Option<AudioPlaybackView>,
+    audio_playback: Option<AudioControl>,
     scheme: ColorScheme,
     actions: std::rc::Rc<RowActions>,
 }
@@ -2037,14 +2058,120 @@ impl PartialEq for MessageRowProps {
     }
 }
 
-struct MessageRow;
+#[derive(Clone, PartialEq)]
+struct AudioControl {
+    player: MediaPlayer,
+    revision: u64,
+    rate: f64,
+}
+
+fn audio_running(state: MediaPlaybackState) -> bool {
+    matches!(
+        state,
+        MediaPlaybackState::Playing | MediaPlaybackState::Opening | MediaPlaybackState::Buffering
+    )
+}
+
+fn audio_seconds(time: TimeSpan) -> f64 {
+    time.duration.max(0) as f64 / 10_000_000.0
+}
+
+struct MessageRow {
+    text: RowText,
+    playback: Option<AudioPlaybackView>,
+    audio_timer: Option<ComponentTimer>,
+}
+
+struct RowText {
+    source: Arc<MessageItem>,
+    time: String,
+    segments: Vec<(String, bool, bool)>,
+}
+
+fn row_content(msg: &MessageItem) -> &str {
+    msg.text_content
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| media_label(&msg.media_type))
+}
+
+impl RowText {
+    fn new(msg: &Arc<MessageItem>) -> Self {
+        Self {
+            source: Arc::clone(msg),
+            time: format_time(msg.timestamp),
+            segments: message_segments(row_content(msg)),
+        }
+    }
+
+    fn sync(&mut self, msg: &Arc<MessageItem>) {
+        if Arc::ptr_eq(&self.source, msg) {
+            return;
+        }
+        if self.source.timestamp != msg.timestamp {
+            self.time = format_time(msg.timestamp);
+        }
+        if row_content(&self.source) != row_content(msg) {
+            self.segments = message_segments(row_content(msg));
+        }
+        self.source = Arc::clone(msg);
+    }
+}
+
+impl MessageRow {
+    fn sync_audio(
+        &mut self,
+        input: &MessageRowProps,
+        context: &ComponentContext<Self>,
+        command: bool,
+    ) {
+        self.audio_timer = None;
+        self.playback = None;
+        let Some(control) = &input.audio_playback else {
+            return;
+        };
+        let Ok(session) = control.player.PlaybackSession() else {
+            return;
+        };
+        let is_playing = session.PlaybackState().is_ok_and(audio_running);
+        let mut position_secs = session.Position().map(audio_seconds).unwrap_or_default();
+        let duration_secs = session.NaturalDuration().map(audio_seconds).unwrap_or_default();
+        if is_playing || command {
+            self.audio_timer = Some(context.set_timeout(Duration::from_millis(200), ()));
+        } else if duration_secs > 0.0 && position_secs >= duration_secs - 0.35 {
+            position_secs = 0.0;
+        }
+        self.playback = Some(AudioPlaybackView {
+            is_active: true,
+            is_playing,
+            position_secs,
+            duration_secs,
+            rate: control.rate,
+        });
+    }
+}
 
 impl Component for MessageRow {
     type Input = MessageRowProps;
     type Message = ();
 
-    fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
-        Self
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let mut row = Self {
+            text: RowText::new(&input.msg),
+            playback: None,
+            audio_timer: None,
+        };
+        row.sync_audio(input, context, true);
+        row
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        self.text.sync(&input.msg);
+        self.sync_audio(input, context, true);
+    }
+
+    fn update(&mut self, (): (), context: &ComponentContext<Self>) {
+        self.sync_audio(context.input(), context, false);
     }
 
     fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
@@ -2058,20 +2185,14 @@ impl Component for MessageRow {
         let actions: &RowActions = &input.actions;
         let default_avatar = crate::components::assets::default_avatar_uri();
 
-        let time = format_time(msg.timestamp);
         let text_opt = msg
             .text_content
             .as_deref()
             .filter(|content| !content.is_empty());
-        let raw = match text_opt {
-            Some(content) => content,
-            None => media_label(&msg.media_type),
-        };
-        let segments = message_segments(raw);
         let inline_meta = is_inline_meta_candidate(
-            raw,
+            row_content(msg),
             msg.is_deleted,
-            segments.len(),
+            self.text.segments.len(),
             bubble_max_width,
         );
 
@@ -2120,7 +2241,7 @@ impl Component for MessageRow {
         let bubble_bg = bubble_fill(msg.is_from_me, scheme);
 
         let time_el: View = TextBlock::new()
-            .text(&time)
+            .text(&self.text.time)
             .font_size(11.0)
             .foreground(bubble_meta_color(scheme))
             .vertical_alignment(VerticalAlignment::Center)
@@ -2190,8 +2311,8 @@ impl Component for MessageRow {
                 .text_wrapping(TextWrapping::Wrap)
                 .into()
         } else {
-            let mut segment_views: Vec<View> = Vec::new();
-            for (segment_text, bold, is_link) in &segments {
+            let mut segment_views = Vec::with_capacity(self.text.segments.len());
+            for (segment_text, bold, is_link) in &self.text.segments {
                 let foreground = if *is_link {
                     link_text_color(scheme)
                 } else {
@@ -2250,7 +2371,7 @@ impl Component for MessageRow {
             && let Some(att) = &msg.media
         {
             if att.is_audio {
-                let playback = input.audio_playback.clone().unwrap_or(AudioPlaybackView {
+                let playback = self.playback.clone().unwrap_or(AudioPlaybackView {
                     is_active: false,
                     is_playing: false,
                     position_secs: 0.0,
@@ -2477,6 +2598,7 @@ impl Component for MessageRow {
 }
 
 struct MessageList {
+    dates: MessageDates,
     scroll_view: ElementRef<ScrollView>,
     _scroll_observation: ElementObservation,
     scroll_gate: Arc<Mutex<ScrollGate>>,
@@ -2501,13 +2623,9 @@ struct MessageList {
     _highlight_timer: Option<ComponentTimer>,
     audio_player: Option<MediaPlayer>,
     audio_playing_id: Option<String>,
-    audio_playing_uri: Option<String>,
-    audio_is_playing: bool,
-    audio_position_secs: f64,
-    audio_duration_secs: f64,
+    audio_revision: u64,
     audio_rate: f64,
     audio_pending_play_id: Option<String>,
-    _audio_timer: Option<ComponentTimer>,
 }
 
 impl Drop for MessageList {
@@ -2524,26 +2642,10 @@ impl MessageList {
             let _ = player.Pause();
         }
         self.audio_playing_id = None;
-        self.audio_playing_uri = None;
-        self.audio_is_playing = false;
-        self.audio_position_secs = 0.0;
-        self.audio_duration_secs = 0.0;
         self.audio_pending_play_id = None;
-        self._audio_timer = None;
     }
 
-    fn arm_audio_timer(&mut self, context: &ComponentContext<Self>) {
-        self._audio_timer =
-            Some(context.set_timeout(Duration::from_millis(200), MessageListMessage::AudioTick));
-    }
-
-    fn start_audio_uri(
-        &mut self,
-        id: &str,
-        uri: &str,
-        duration_secs: Option<u32>,
-        context: &ComponentContext<Self>,
-    ) {
+    fn start_audio_uri(&mut self, id: &str, uri: &str) {
         if self.audio_player.is_none() {
             self.audio_player = MediaPlayer::new().ok();
         }
@@ -2562,48 +2664,10 @@ impl MessageList {
             }
             let _ = player.Play();
             self.audio_playing_id = Some(id.to_string());
-            self.audio_playing_uri = Some(uri.to_string());
-            self.audio_is_playing = true;
-            self.audio_position_secs = 0.0;
-            self.audio_duration_secs = f64::from(duration_secs.unwrap_or(0));
-            self.arm_audio_timer(context);
+            self.audio_revision = self.audio_revision.wrapping_add(1);
         }
     }
 
-    fn poll_audio(&mut self, context: &ComponentContext<Self>) {
-        let Some(ref player) = self.audio_player else {
-            self._audio_timer = None;
-            return;
-        };
-        let Ok(session) = player.PlaybackSession() else {
-            self._audio_timer = None;
-            return;
-        };
-        if let Ok(pos) = session.Position() {
-            self.audio_position_secs = (pos.duration.max(0) as f64) / 10_000_000.0;
-        }
-        if let Ok(dur) = session.NaturalDuration() {
-            let secs = (dur.duration.max(0) as f64) / 10_000_000.0;
-            if secs > 0.0 {
-                self.audio_duration_secs = secs;
-            }
-        }
-        let playing = session
-            .PlaybackState()
-            .is_ok_and(|s| s == MediaPlaybackState::Playing);
-        if playing {
-            self.audio_is_playing = true;
-            self.arm_audio_timer(context);
-        } else {
-            self.audio_is_playing = false;
-            if self.audio_duration_secs > 0.0
-                && self.audio_position_secs >= (self.audio_duration_secs - 0.35).max(0.0)
-            {
-                self.audio_position_secs = 0.0;
-            }
-            self._audio_timer = None;
-        }
-    }
     fn try_scroll_to_latest(&mut self) {
         if !self.pending_open
             || !self.open_ready
@@ -2721,6 +2785,8 @@ impl Component for MessageList {
     type Message = MessageListMessage;
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let mut dates = MessageDates::default();
+        dates.sync(input.messages.iter().map(|msg| msg.timestamp));
         let scroll_request = (!input.messages.is_empty()).then_some(input.open_generation);
         let scroll_view = ElementRef::new();
         let observed = context.callback(MessageListMessage::View);
@@ -2744,6 +2810,7 @@ impl Component for MessageList {
             }
         });
         Self {
+            dates,
             scroll_view,
             _scroll_observation: scroll_observation,
             scroll_gate,
@@ -2770,17 +2837,14 @@ impl Component for MessageList {
             _highlight_timer: None,
             audio_player: None,
             audio_playing_id: None,
-            audio_playing_uri: None,
-            audio_is_playing: false,
-            audio_position_secs: 0.0,
-            audio_duration_secs: 0.0,
+            audio_revision: 0,
             audio_rate: 1.0,
             audio_pending_play_id: None,
-            _audio_timer: None,
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        self.dates.sync(input.messages.iter().map(|msg| msg.timestamp));
         let mut chat_or_gen_changed = false;
         if self.chat_jid != input.chat_jid {
             chat_or_gen_changed = true;
@@ -2806,21 +2870,21 @@ impl Component for MessageList {
             self.stop_audio();
         }
         if let Some(pending_id) = self.audio_pending_play_id.clone()
-            && let Some((uri, dur)) = input
+            && let Some(uri) = input
                 .messages
                 .iter()
                 .find(|m| m.id == pending_id)
                 .and_then(|m| {
                     let att = m.media.as_ref()?;
                     if att.is_audio {
-                        Some((att.uri.clone()?, att.duration_secs))
+                        att.uri.as_deref()
                     } else {
                         None
                     }
                 })
         {
             self.audio_pending_play_id = None;
-            self.start_audio_uri(&pending_id, &uri, dur, context);
+            self.start_audio_uri(&pending_id, uri);
         }
         if let Some(playing_id) = self.audio_playing_id.clone()
             && !input.messages.iter().any(|m| m.id == playing_id)
@@ -2931,19 +2995,16 @@ impl Component for MessageList {
             }
             MessageListMessage::AudioToggle(message_id) => {
                 if self.audio_playing_id.as_deref() == Some(message_id.as_str()) {
-                    if self.audio_is_playing {
-                        if let Some(ref player) = self.audio_player {
+                    if let Some(ref player) = self.audio_player
+                        && let Ok(session) = player.PlaybackSession()
+                    {
+                        if session.PlaybackState().is_ok_and(audio_running) {
                             let _ = player.Pause();
-                        }
-                        self.audio_is_playing = false;
-                        self._audio_timer = None;
-                    } else if let Some(ref player) = self.audio_player {
-                        if let Ok(session) = player.PlaybackSession() {
+                        } else {
                             let _ = session.SetPlaybackRate(self.audio_rate);
+                            let _ = player.Play();
                         }
-                        let _ = player.Play();
-                        self.audio_is_playing = true;
-                        self.arm_audio_timer(context);
+                        self.audio_revision = self.audio_revision.wrapping_add(1);
                     }
                 } else {
                     let target = context
@@ -2956,16 +3017,12 @@ impl Component for MessageList {
                             if !att.is_audio || att.is_view_once {
                                 return None;
                             }
-                            Some((
-                                att.uri.clone(),
-                                att.duration_secs,
-                                att.downloading,
-                            ))
+                            Some((att.uri.as_deref(), att.downloading))
                         });
-                    if let Some((Some(uri), dur, _)) = target {
+                    if let Some((Some(uri), _)) = target {
                         self.audio_pending_play_id = None;
-                        self.start_audio_uri(&message_id, &uri, dur, context);
-                    } else if let Some((None, _, downloading)) = target
+                        self.start_audio_uri(&message_id, uri);
+                    } else if let Some((None, downloading)) = target
                         && !downloading
                     {
                         self.audio_pending_play_id = Some(message_id.clone());
@@ -2984,21 +3041,17 @@ impl Component for MessageList {
             }
             MessageListMessage::AudioSeek(message_id, fraction) => {
                 if self.audio_playing_id.as_deref() == Some(message_id.as_str())
-                    && self.audio_duration_secs > 0.0
                     && let Some(ref player) = self.audio_player
                     && let Ok(session) = player.PlaybackSession()
+                    && let Ok(duration) = session.NaturalDuration()
+                    && duration.duration > 0
                 {
-                    let target = (fraction.clamp(0.0, 1.0) * self.audio_duration_secs)
-                        .clamp(0.0, self.audio_duration_secs);
                     let ts = TimeSpan {
-                        duration: (target * 10_000_000.0) as i64,
+                        duration: (fraction.clamp(0.0, 1.0) * duration.duration as f64) as i64,
                     };
                     let _ = session.SetPosition(ts);
-                    self.audio_position_secs = target;
+                    self.audio_revision = self.audio_revision.wrapping_add(1);
                 }
-            }
-            MessageListMessage::AudioTick => {
-                self.poll_audio(context);
             }
             MessageListMessage::ClearHighlight => {
                 self.highlighted_id = None;
@@ -3124,7 +3177,9 @@ impl Component for MessageList {
 
             let is_group = chat_jid.ends_with("@g.us");
             let today = chrono::Local::now().date_naive();
-            let mut last_date_key: Option<String> = None;
+            let mut last_date = None;
+            let normal_width = compute_bubble_max_width(self.metrics.viewport_width, false).round();
+            let incoming_width = compute_bubble_max_width(self.metrics.viewport_width, is_group).round();
             let row_chat_jid: Arc<str> = Arc::from(chat_jid);
             let actions = std::rc::Rc::new(RowActions {
                 on_jump_to_quote: context
@@ -3142,29 +3197,28 @@ impl Component for MessageList {
             });
 
             for (message_index, msg) in messages.iter().enumerate() {
-                let new_day = if let Some((key, label)) = date_header_for_timestamp(msg.timestamp, today) {
-                    if last_date_key.as_deref() != Some(key.as_str()) {
-                        bubbles.push(KeyedView::new(
-                            format!("date-{key}"),
-                            Border::new()
-                                .background(date_header_background(scheme))
-                                .corner_radius(6.0)
-                                .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
-                                .margin(Thickness::new(0.0, 10.0, 0.0, 6.0))
-                                .horizontal_alignment(HorizontalAlignment::Center)
-                                .content(
-                                    TextBlock::new()
-                                        .text(&label)
-                                        .font_size(12.0)
-                                        .font_weight(FontWeight::SEMI_BOLD)
-                                        .foreground(secondary_text(scheme)),
-                                ),
-                        ));
-                        last_date_key = Some(key);
-                        true
-                    } else {
-                        false
-                    }
+                let new_day = if let Some(date) = self.dates.entries[message_index].1
+                    && last_date != Some(date)
+                {
+                    let (key, label) = date_header(date, today);
+                    bubbles.push(KeyedView::new(
+                        format!("date-{key}"),
+                        Border::new()
+                            .background(date_header_background(scheme))
+                            .corner_radius(6.0)
+                            .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
+                            .margin(Thickness::new(0.0, 10.0, 0.0, 6.0))
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .content(
+                                TextBlock::new()
+                                    .text(&label)
+                                    .font_size(12.0)
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .foreground(secondary_text(scheme)),
+                            ),
+                    ));
+                    last_date = Some(date);
+                    true
                 } else {
                     false
                 };
@@ -3185,21 +3239,15 @@ impl Component for MessageList {
                 } else {
                     2.0
                 };
-                let bubble_max_width = compute_bubble_max_width(
-                    self.metrics.viewport_width,
-                    is_group && !msg.is_from_me,
-                )
-                .round();
+                let bubble_max_width = if msg.is_from_me { normal_width } else { incoming_width };
                 let is_audio_msg = !msg.is_deleted
                     && msg.media.as_ref().is_some_and(|att| att.is_audio);
                 let audio_playback = if is_audio_msg
                     && self.audio_playing_id.as_deref() == Some(msg.id.as_str())
                 {
-                    Some(AudioPlaybackView {
-                        is_active: true,
-                        is_playing: self.audio_is_playing,
-                        position_secs: self.audio_position_secs,
-                        duration_secs: self.audio_duration_secs,
+                    self.audio_player.clone().map(|player| AudioControl {
+                        player,
+                        revision: self.audio_revision,
                         rate: self.audio_rate,
                     })
                 } else {
@@ -3817,6 +3865,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dates_follow_history_edits_and_duplicate_timestamps() {
+        let day = 86_400_000;
+        let mut dates = MessageDates::default();
+        for timestamps in [
+            vec![day, day],
+            vec![0, day, day],
+            vec![0, day, day, day * 2],
+            vec![0, day * 2, day, day * 2],
+            vec![day, day * 2],
+            vec![],
+        ] {
+            dates.sync(timestamps.iter().copied());
+            let expected: Vec<_> = timestamps.into_iter().map(|ts| (ts, message_date(ts))).collect();
+            assert_eq!(dates.entries, expected);
+        }
+    }
+
+    #[test]
+    fn row_text_reuses_formatting_until_content_changes() {
+        let mut msg = Arc::new(make_test_msg("123", "User", true));
+        Arc::make_mut(&mut msg).text_content = Some("*hello*".into());
+        let mut text = RowText::new(&msg);
+        let segments = text.segments.as_ptr();
+        Arc::make_mut(&mut msg).timestamp = 86_400_000;
+        text.sync(&msg);
+        assert_eq!(text.segments.as_ptr(), segments);
+        assert_eq!(text.time, format_time(msg.timestamp));
+        Arc::make_mut(&mut msg).text_content = Some("edited".into());
+        text.sync(&msg);
+        assert_eq!(text.segments, message_segments("edited"));
+    }
+
+    #[test]
+    fn audio_polling_covers_startup_and_buffering_but_stops_on_pause() {
+        assert!(audio_running(MediaPlaybackState::Opening));
+        assert!(audio_running(MediaPlaybackState::Buffering));
+        assert!(audio_running(MediaPlaybackState::Playing));
+        assert!(!audio_running(MediaPlaybackState::Paused));
+        assert!(!audio_running(MediaPlaybackState::None));
+        assert_eq!(audio_seconds(TimeSpan { duration: 15_000_000 }), 1.5);
+    }
+
+    #[test]
     fn media_label_maps_all_media_kinds() {
         assert_eq!(media_label("image"), "🖼 Image");
         assert_eq!(media_label("audio"), "🎤 Voice message");
@@ -3905,6 +3996,7 @@ mod tests {
     #[test]
     fn date_header_formats_today_yesterday_and_dates() {
         use chrono::TimeZone;
+        let date_header_for_timestamp = |ts, today| message_date(ts).map(|date| date_header(date, today));
         let today = chrono::Local::now().date_naive();
         assert_eq!(date_header_for_timestamp(0, today), None);
 
@@ -4043,6 +4135,15 @@ mod tests {
         assert!(mid <= end);
         assert!(end <= 600.0);
         assert_eq!(estimate_message_scroll_offset(&msgs, "missing", false, 1000.0, 400.0), None);
+    }
+
+    #[test]
+    fn waveform_changes_only_at_bar_midpoints() {
+        assert_eq!(active_bars(-0.1, 28), 0);
+        assert_eq!(active_bars(0.49 / 28.0, 28), 0);
+        assert_eq!(active_bars(0.5 / 28.0, 28), 1);
+        assert_eq!(active_bars(0.5, 28), 14);
+        assert_eq!(active_bars(1.1, 28), 28);
     }
 
     #[test]
