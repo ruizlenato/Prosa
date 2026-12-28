@@ -248,25 +248,21 @@ fn encode_animated_webp_sticker(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)>
     if !decoder.has_animation() {
         return None;
     }
-    let mut frames = Vec::new();
-    for frame_result in decoder.into_frames().take(MAX_STICKER_FRAMES) {
-        let Ok(frame) = frame_result else {
-            break;
-        };
+    let mut frames = decoder.into_frames().take(MAX_STICKER_FRAMES);
+    let first_frame = frames.next()?.ok()?;
+    let frames = std::iter::once(first_frame).chain(frames.map_while(Result::ok));
+    let frames = frames.map(|frame| {
         let delay = frame.delay();
         let buf = frame.into_buffer();
         let (w, h) = (buf.width(), buf.height());
-        if w > MAX_ANIMATED_DIM || h > MAX_ANIMATED_DIM {
+        let buf = if w > MAX_ANIMATED_DIM || h > MAX_ANIMATED_DIM {
             let (nw, nh) = fit_dimensions(w, h, MAX_ANIMATED_DIM);
-            let resized = image::imageops::resize(&buf, nw, nh, FilterType::Triangle);
-            frames.push(Frame::from_parts(resized, 0, 0, delay));
+            image::imageops::resize(&buf, nw, nh, FilterType::Triangle)
         } else {
-            frames.push(Frame::from_parts(buf, 0, 0, delay));
-        }
-    }
-    if frames.is_empty() {
-        return None;
-    }
+            buf
+        };
+        Frame::from_parts(buf, 0, 0, delay)
+    });
     let mut out = Vec::new();
     {
         let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
@@ -523,28 +519,23 @@ pub(crate) fn transcode_lottie_sticker(bytes: &[u8]) -> Option<(&'static str, Ve
     let delay_ms = ((duration_secs * 1000.0) / frame_count as f32)
         .round()
         .clamp(20.0, 5000.0) as u32;
+    let delay = Delay::from_numer_denom_ms(delay_ms, 1);
     let span = (animation.out_point - animation.in_point).max(0.0);
-    let mut frames = Vec::with_capacity(frame_count);
-    for idx in 0..frame_count {
-        let t = idx as f32 / frame_count as f32;
-        let frame_num = animation.in_point + span * t;
-        prepared
-            .render_frame_into_pixmap(frame_num, config, &mut pixmap)
-            .ok()?;
-        let rgba = RgbaImage::from_raw(width, height, unpremultiply_rgba(pixmap.data()))?;
-        frames.push(Frame::from_parts(
-            rgba,
-            0,
-            0,
-            Delay::from_numer_denom_ms(delay_ms, 1),
-        ));
-    }
-
     let mut out = Vec::new();
     {
         let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
         encoder.set_repeat(Repeat::Infinite).ok()?;
-        encoder.encode_frames(frames).ok()?;
+        for idx in 0..frame_count {
+            let t = idx as f32 / frame_count as f32;
+            let frame_num = animation.in_point + span * t;
+            prepared
+                .render_frame_into_pixmap(frame_num, config, &mut pixmap)
+                .ok()?;
+            let rgba = RgbaImage::from_raw(width, height, unpremultiply_rgba(pixmap.data()))?;
+            encoder
+                .encode_frame(Frame::from_parts(rgba, 0, 0, delay))
+                .ok()?;
+        }
     }
     Some(("gif", out))
 }
@@ -753,6 +744,7 @@ fn run_audio_loop(rx: mpsc::Receiver<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::codecs::gif::GifDecoder;
     use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
     use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -821,6 +813,96 @@ mod tests {
         let decoded = image::load_from_memory(&png_bytes).unwrap();
         assert_eq!(decoded.width(), 256);
         assert_eq!(decoded.height(), 192);
+    }
+
+    fn build_animated_webp(width: u32, height: u32, frames: &[(u32, Option<[u8; 4]>)]) -> Vec<u8> {
+        fn append_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if data.len() % 2 != 0 {
+                out.push(0);
+            }
+        }
+
+        let width_bits = (width - 1).to_le_bytes();
+        let height_bits = (height - 1).to_le_bytes();
+        let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+        let mut extended_header = [0; 10];
+        extended_header[0] = 0x02;
+        extended_header[4..7].copy_from_slice(&width_bits[..3]);
+        extended_header[7..10].copy_from_slice(&height_bits[..3]);
+        append_chunk(&mut out, b"VP8X", &extended_header);
+        append_chunk(&mut out, b"ANIM", &[0, 0, 0, 0, 1, 0]);
+
+        for &(delay, color) in frames {
+            let mut frame = vec![0; 16];
+            frame[6..9].copy_from_slice(&width_bits[..3]);
+            frame[9..12].copy_from_slice(&height_bits[..3]);
+            frame[12..15].copy_from_slice(&delay.to_le_bytes()[..3]);
+            frame[15] = 0x02;
+            if let Some(color) = color {
+                let still = RgbaImage::from_pixel(width, height, image::Rgba(color));
+                let mut bytes = Vec::new();
+                image::DynamicImage::ImageRgba8(still)
+                    .write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)
+                    .unwrap();
+                frame.extend_from_slice(&bytes[12..]);
+            } else {
+                append_chunk(&mut frame, b"VP8L", &[0; 8]);
+            }
+            append_chunk(&mut out, b"ANMF", &frame);
+        }
+        let riff_size = out.len() as u32 - 8;
+        out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn transcodes_webp_prefix_before_a_decode_error() {
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let webp = build_animated_webp(240, 120, &[(30, Some(red)), (70, Some(blue)), (50, None)]);
+
+        let (ext, gif_bytes) = transcode_webp_sticker(&webp).unwrap();
+        assert_eq!(ext, "gif");
+        assert!(gif_bytes.windows(11).any(|bytes| bytes == b"NETSCAPE2.0"));
+        let decoder = GifDecoder::new(Cursor::new(gif_bytes)).unwrap();
+        assert!(matches!(
+            decoder.loop_count(),
+            image::metadata::LoopCount::Infinite
+        ));
+        let mut frames = decoder.into_frames();
+        for (color, delay) in [(red, 30), (blue, 70)] {
+            let frame = frames.next().unwrap().unwrap();
+            assert_eq!(frame.buffer().dimensions(), (MAX_ANIMATED_DIM, 100));
+            assert_eq!(frame.buffer().get_pixel(0, 0).0, color);
+            assert_eq!(frame.delay().numer_denom_ms(), (delay, 1));
+        }
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn transcodes_webp_up_to_the_frame_limit() {
+        let frames = [(20, Some([12, 34, 56, 255])); MAX_STICKER_FRAMES + 1];
+        let webp = build_animated_webp(2, 2, &frames);
+
+        let (ext, gif_bytes) = transcode_webp_sticker(&webp).unwrap();
+        assert_eq!(ext, "gif");
+        let decoder = GifDecoder::new(Cursor::new(gif_bytes)).unwrap();
+        let mut frames = decoder.into_frames();
+        for _ in 0..MAX_STICKER_FRAMES {
+            assert!(frames.next().unwrap().is_ok());
+        }
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn rejects_animated_webp_when_the_first_frame_cannot_be_decoded() {
+        let webp = build_animated_webp(2, 2, &[(20, None), (40, Some([12, 34, 56, 255]))]);
+        let decoder = WebPDecoder::new(Cursor::new(&webp)).unwrap();
+        assert!(decoder.into_frames().next().unwrap().is_err());
+        assert!(encode_animated_webp_sticker(&webp).is_none());
     }
 
     fn minimal_lottie_json() -> &'static str {
@@ -909,17 +991,33 @@ mod tests {
 
     #[test]
     fn transcodes_lottie_json_to_animated_gif() {
-        use image::codecs::gif::GifDecoder;
-
         let (ext, gif_bytes) = transcode_lottie_sticker(minimal_lottie_json().as_bytes()).unwrap();
         assert_eq!(ext, "gif");
         assert!(gif_bytes.starts_with(b"GIF89a"));
 
         let decoder = GifDecoder::new(Cursor::new(&gif_bytes)).unwrap();
-        let frames = decoder.into_frames().collect_frames().unwrap();
-        assert_eq!(frames.len(), 24);
-        assert_eq!(frames[0].buffer().width(), MAX_ANIMATED_DIM);
-        assert_eq!(frames[0].buffer().height(), MAX_ANIMATED_DIM);
+        let mut frames = decoder.into_frames();
+        for _ in 0..24 {
+            let frame = frames.next().unwrap().unwrap();
+            assert_eq!(
+                frame.buffer().dimensions(),
+                (MAX_ANIMATED_DIM, MAX_ANIMATED_DIM)
+            );
+            assert_eq!(frame.delay().numer_denom_ms(), (40, 1));
+        }
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn transcodes_single_frame_lottie_to_png() {
+        let json = minimal_lottie_json().replacen(r#""op":30"#, r#""op":1"#, 1);
+        let (ext, png_bytes) = transcode_lottie_sticker(json.as_bytes()).unwrap();
+        assert_eq!(ext, "png");
+        let image = image::load_from_memory_with_format(&png_bytes, ImageFormat::Png).unwrap();
+        assert_eq!(
+            (image.width(), image.height()),
+            (MAX_ANIMATED_DIM, MAX_ANIMATED_DIM)
+        );
     }
 
     #[test]
