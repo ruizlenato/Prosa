@@ -33,14 +33,15 @@ use super::early_events::EarlyEvents;
 use super::history::{
     MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, extract_mentioned_jids,
     extract_message_content, extract_message_mutation, extract_paired_media_upgrade,
-    extract_quoted_message, is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
+    extract_quoted_message, extract_status_bg_argb, extract_status_is_reshared,
+    is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
 use super::media::{self, MAX_CONCURRENT_MEDIA, MediaOutcome, MediaQueue};
 use super::models::{
-    ChatListItem, MessageDeleteTarget, MessageItem, NewChat, NewContact, NewMessage, QuotedMessage,
-    TypingKind, TypingParticipant,
+    ChatListItem, MessageDeleteTarget, MessageItem, MessageKind, NewChat, NewContact, NewMessage,
+    NewStatus, QuotedMessage, StatusGroup, TypingKind, TypingParticipant,
 };
 use super::read_sync::ReadSync;
 use super::stickers::{self, MAX_CONCURRENT_STICKERS, StickerOutcome, StickerQueue};
@@ -360,6 +361,21 @@ pub enum Command {
         results: Vec<(MessageDeleteTarget, Result<(), String>)>,
     },
     DownloadMedia { message_id: String },
+    DownloadStatusMedia { status_id: String },
+    MarkStatusViewed {
+        status_id: String,
+        sender_jid: String,
+    },
+    LikeStatus {
+        status_id: String,
+        sender_jid: String,
+        liked: bool,
+    },
+    ReplyToStatus {
+        status_id: String,
+        sender_jid: String,
+        text: String,
+    },
     SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
     HistoryChunkDecoded { session: u64, chunk: ParsedHistoryChunk },
@@ -413,6 +429,7 @@ pub enum Command {
 pub enum BackendEvent {
     LinkStatusChanged(LinkStatus),
     ChatsUpdated(Vec<ChatListItem>),
+    StatusesUpdated(Vec<StatusGroup>),
     ProfilePictureUpdated(Option<String>),
     MessagesLoaded {
         jid: String,
@@ -559,6 +576,7 @@ struct Worker {
     awaiting_initial_history: bool,
     chats_dirty: bool,
     open_chat_dirty: bool,
+    statuses_dirty: bool,
     open_chat: Option<OpenChatState>,
 }
 
@@ -638,6 +656,7 @@ impl Worker {
             awaiting_initial_history: false,
             chats_dirty: false,
             open_chat_dirty: false,
+            statuses_dirty: false,
             open_chat: None,
         }
     }
@@ -737,6 +756,89 @@ impl Worker {
                             self.pump_media();
                             self.emit_open_chat_refresh();
                         }
+                        Command::DownloadStatusMedia { status_id } => {
+                            self.media.enqueue_priority(&status_id);
+                            self.pump_media();
+                        }
+                        Command::MarkStatusViewed {
+                            status_id,
+                            sender_jid,
+                        } => {
+                            let changed = self
+                                .store
+                                .as_ref()
+                                .and_then(|s| s.mark_status_viewed(&status_id).ok())
+                                .unwrap_or(false);
+                            if changed {
+                                self.statuses_dirty = true;
+                            }
+                            if sender_jid != "me"
+                                && !sender_jid.is_empty()
+                                && self.connected
+                                && let Some(client) = self.client.clone()
+                            {
+                                let wire_sender = self
+                                    .store
+                                    .as_ref()
+                                    .and_then(|s| s.get_status_receipt_sender(&status_id))
+                                    .or_else(|| {
+                                        self.lid_dir.lid_for_pn(&sender_jid).map(str::to_string)
+                                    })
+                                    .unwrap_or_else(|| sender_jid.clone());
+                                if let Ok(sender) = wire_sender.parse::<Jid>() {
+                                    let chat = Jid::status_broadcast();
+                                    tokio::spawn(async move {
+                                        if let Err(err) = client
+                                            .mark_as_read(&chat, Some(&sender), &[status_id.as_str()])
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                reason = %protocol_summary(&err.to_string()),
+                                                "Failed to send status viewed receipt"
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        Command::LikeStatus {
+                            status_id,
+                            sender_jid,
+                            liked,
+                        } => {
+                            let changed = self
+                                .store
+                                .as_ref()
+                                .and_then(|s| s.set_status_liked(&status_id, liked).ok())
+                                .unwrap_or(false);
+                            if changed {
+                                self.statuses_dirty = true;
+                            }
+                            if sender_jid != "me"
+                                && !sender_jid.is_empty()
+                                && self.connected
+                                && let Some(client) = self.client.clone()
+                                && let Ok(sender) = sender_jid.parse::<Jid>()
+                                && let Ok(id) = MessageId::new(status_id.as_str())
+                            {
+                                let emoji = if liked { "💚" } else { "" };
+                                tokio::spawn(async move {
+                                    let chat = Jid::status_broadcast();
+                                    if let Ok(target) =
+                                        MessageRef::new(&chat, id, Some(&sender), false)
+                                    {
+                                        let _ = client.send_reaction(&target, emoji).await;
+                                    }
+                                });
+                            }
+                        }
+                        Command::ReplyToStatus {
+                            status_id,
+                            sender_jid,
+                            text,
+                        } => {
+                            self.handle_reply_to_status(status_id, sender_jid, text);
+                        }
                         Command::SetLeftPanelRatio(ratio) => {
                             if ratio.is_finite()
                                 && let Some(ref store) = self.store
@@ -792,6 +894,7 @@ impl Worker {
                                         ));
                                     }
                                     self.chats_dirty = true;
+                                    self.statuses_dirty = true;
                                     if let Some(ref open) = self.open_chat {
                                         let open_canonical = self.lid_dir.canonical_str(&open.jid);
                                         let jid_canonical = self.lid_dir.canonical_str(&jid);
@@ -835,6 +938,13 @@ impl Worker {
                                 self.media.finish(&message_id, outcome);
                                 if self.is_message_in_open_chat(&message_id) {
                                     self.open_chat_dirty = true;
+                                }
+                                if self
+                                    .store
+                                    .as_ref()
+                                    .is_some_and(|s| s.is_status_id(&message_id))
+                                {
+                                    self.statuses_dirty = true;
                                 }
                                 self.pump_media();
                             }
@@ -944,7 +1054,7 @@ impl Worker {
                         }
                     }
                 }
-                _ = ui_flush.tick(), if self.chats_dirty || self.open_chat_dirty => {
+                _ = ui_flush.tick(), if self.chats_dirty || self.open_chat_dirty || self.statuses_dirty => {
                     self.flush_dirty_ui();
                 }
                 _ = typing_tick.tick(), if !self.typing_states.is_empty() => {
@@ -968,6 +1078,7 @@ impl Worker {
         self.awaiting_initial_history = false;
         self.chats_dirty = false;
         self.open_chat_dirty = false;
+        self.statuses_dirty = false;
         self.link_watch = LinkWatch::default();
         self.early_events = EarlyEvents::default();
         self.read_sync = ReadSync::default();
@@ -1128,14 +1239,33 @@ impl Worker {
                     .as_ref()
                     .map(Store::get_chat_list)
                     .unwrap_or_default();
-                let chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
+                let mut avatar_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let status_groups = self
+                    .store
+                    .as_ref()
+                    .map(|s| s.get_active_status_groups(now_ms))
+                    .unwrap_or_default();
+                for group in &status_groups {
+                    if !group.is_from_me && !group.sender_jid.is_empty() {
+                        avatar_jids.push(group.sender_jid.clone());
+                    }
+                    for item in &group.items {
+                        if item.media_type == "image"
+                            && item.media.as_ref().is_some_and(|m| m.uri.is_none())
+                        {
+                            self.media.enqueue(&item.id);
+                        }
+                    }
+                }
                 if self.awaiting_initial_history || chats.is_empty() {
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Syncing));
                 } else {
                     self.emit(BackendEvent::ChatsUpdated(chats));
+                    self.emit(BackendEvent::StatusesUpdated(status_groups));
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
                 }
-                self.avatars.enqueue_stale(chat_jids);
+                self.avatars.enqueue_stale(avatar_jids);
                 self.pump_avatars();
                 self.pump_stickers();
                 self.pump_media();
@@ -1211,6 +1341,26 @@ impl Worker {
                 self.handle_receipt(receipt).await;
             }
             Event::MarkChatAsReadUpdate(update) => {
+                if update.jid.is_status_broadcast() {
+                    if update.action.read.unwrap_or(true)
+                        && let Some(ref store) = self.store
+                    {
+                        let through_ms = update
+                            .action
+                            .message_range
+                            .as_option()
+                            .and_then(|r| r.last_message_timestamp)
+                            .map(|secs| secs as i64 * 1000)
+                            .unwrap_or_else(|| update.timestamp.as_millis());
+                        if store
+                            .mark_statuses_viewed_through(through_ms)
+                            .unwrap_or(false)
+                        {
+                            self.statuses_dirty = true;
+                        }
+                    }
+                    return;
+                }
                 let chat_jid = self.resolve_jid_async(&update.jid, None).await;
                 if let Some(ref store) = self.store {
                     if update.action.read.unwrap_or(true) {
@@ -1496,6 +1646,17 @@ impl Worker {
                 verified_biz_name: Option<String>,
                 new_msg: NewMessage,
             },
+            Status {
+                sender_jid: String,
+                is_from_me: bool,
+                push_name: String,
+                verified_biz_name: Option<String>,
+                is_image: bool,
+                new_status: NewStatus,
+            },
+            StatusRevoke {
+                target_id: String,
+            },
         }
 
         let mut prepared = Vec::with_capacity(batch.messages.len());
@@ -1503,6 +1664,64 @@ impl Worker {
         for inbound in batch.messages.iter() {
             let info = &inbound.info;
             let raw_chat = info.source.chat.to_non_ad().to_string();
+            if raw_chat == "status@broadcast" {
+                let sender_jid = if info.source.is_from_me {
+                    "me".to_string()
+                } else {
+                    self.resolve_jid_async(&info.source.sender, info.source.sender_alt.as_ref())
+                        .await
+                };
+                let ts_ms = info.timestamp.as_millis();
+                if let Some((text_content, kind, raw_proto)) =
+                    extract_message_content(Some(&inbound.message))
+                {
+                    let mentioned_jids = extract_mentioned_jids(Some(&inbound.message));
+                    for raw_jid in &mentioned_jids {
+                        if raw_jid.ends_with("@lid")
+                            && let Ok(parsed) = raw_jid.parse::<Jid>()
+                        {
+                            let _ = self.resolve_jid_async(&parsed, None).await;
+                        }
+                    }
+                    let push_name = info.push_name.to_string();
+                    let verified_biz_name = info
+                        .verified_name
+                        .as_deref()
+                        .and_then(|v| v.name.as_deref())
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string);
+                    let is_image = kind == MessageKind::Image;
+                    prepared.push(PreparedBatchItem::Status {
+                        sender_jid: sender_jid.clone(),
+                        is_from_me: info.source.is_from_me,
+                        push_name: push_name.clone(),
+                        verified_biz_name,
+                        is_image,
+                        new_status: NewStatus {
+                            id: info.id.to_string(),
+                            sender_jid,
+                            is_from_me: info.source.is_from_me,
+                            text_content,
+                            media_type: kind.as_str().to_string(),
+                            bg_argb: extract_status_bg_argb(Some(&inbound.message)),
+                            timestamp: ts_ms,
+                            push_name,
+                            raw_proto,
+                            is_viewed: info.source.is_from_me,
+                            is_reshared: extract_status_is_reshared(Some(&inbound.message)),
+                            receipt_sender_jid: (!info.source.is_from_me)
+                                .then(|| normalize_bare_jid(&info.source.sender.to_non_ad().to_string()))
+                                .filter(|s| !s.is_empty()),
+                            mentioned_jids,
+                        },
+                    });
+                } else if let Some(MessageMutation::Revoke { target_id }) =
+                    extract_message_mutation(Some(&inbound.message), ts_ms)
+                {
+                    prepared.push(PreparedBatchItem::StatusRevoke { target_id });
+                }
+                continue;
+            }
             if raw_chat.ends_with("@broadcast")
                 || raw_chat.ends_with("@status")
                 || raw_chat.ends_with("@newsletter")
@@ -1635,18 +1854,26 @@ impl Worker {
         let early_events = &mut self.early_events;
         let Ok((
             changed_chats,
+            changed_statuses,
             open_chat_added,
             open_chat_mutated,
             upgraded_media,
             open_reads,
             typing_clears,
+            new_status_images,
+            new_status_senders,
+            revoked_status_media,
         )) = store.in_transaction(|store| {
             let mut changed_chats = false;
+            let mut changed_statuses = false;
             let mut open_chat_added: i64 = 0;
             let mut open_chat_mutated = false;
             let mut upgraded_media: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
             let mut open_reads: Vec<(String, Vec<(String, String)>, i64)> = Vec::new();
             let mut typing_clears: Vec<(String, String)> = Vec::new();
+            let mut new_status_images: Vec<String> = Vec::new();
+            let mut new_status_senders: Vec<String> = Vec::new();
+            let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
 
             for item in prepared {
                 match item {
@@ -1747,15 +1974,60 @@ impl Worker {
                             let _ = store.bump_chat_unread(&chat_jid, ts_ms);
                         }
                     }
+                    PreparedBatchItem::Status {
+                        sender_jid,
+                        is_from_me,
+                        push_name,
+                        verified_biz_name,
+                        is_image,
+                        mut new_status,
+                    } => {
+                        let status_id = new_status.id.clone();
+                        if matches!(
+                            early_events.take_receipt("status@broadcast", &status_id),
+                            Some((_, true))
+                        ) {
+                            new_status.is_viewed = true;
+                        }
+                        if !store.save_status(&new_status).unwrap_or(false) {
+                            continue;
+                        }
+                        changed_statuses = true;
+                        if !is_from_me {
+                            if !push_name.is_empty() {
+                                let _ = store.upsert_push_name(&sender_jid, &push_name);
+                            }
+                            if let Some(ref biz_name) = verified_biz_name {
+                                let _ = store.upsert_verified_name(&sender_jid, biz_name);
+                            }
+                            new_status_senders.push(sender_jid);
+                        }
+                        if is_image {
+                            new_status_images.push(status_id);
+                        }
+                    }
+                    PreparedBatchItem::StatusRevoke { target_id } => {
+                        let old_media = store.get_status_media_proto(&target_id);
+                        if store.revoke_status(&target_id).unwrap_or(false) {
+                            changed_statuses = true;
+                            if let Some((media_type, raw_proto)) = old_media {
+                                revoked_status_media.push((target_id, media_type, raw_proto));
+                            }
+                        }
+                    }
                 }
             }
             (
                 changed_chats,
+                changed_statuses,
                 open_chat_added,
                 open_chat_mutated,
                 upgraded_media,
                 open_reads,
                 typing_clears,
+                new_status_images,
+                new_status_senders,
+                revoked_status_media,
             )
         }) else {
             return;
@@ -1766,6 +2038,20 @@ impl Worker {
                 media::remove_cached_media_for_proto(&parent_id, &old_type, &old_raw);
             }
             self.media.invalidate(&parent_id);
+        }
+        for (status_id, media_type, raw_proto) in revoked_status_media {
+            media::remove_cached_media_for_proto(&status_id, &media_type, &raw_proto);
+            self.media.invalidate(&status_id);
+        }
+        if !new_status_images.is_empty() {
+            for id in new_status_images {
+                self.media.enqueue(&id);
+            }
+            self.pump_media();
+        }
+        if !new_status_senders.is_empty() {
+            self.avatars.enqueue_stale(new_status_senders);
+            self.pump_avatars();
         }
 
         let mut typing_changed = false;
@@ -1783,6 +2069,9 @@ impl Worker {
             self.emit(BackendEvent::ChatPresenceChanged(self.build_typing_snapshot()));
         }
 
+        if changed_statuses {
+            self.statuses_dirty = true;
+        }
         if changed_chats {
             self.chats_dirty = true;
             if open_chat_added > 0 || open_chat_mutated {
@@ -1798,6 +2087,90 @@ impl Worker {
 
     async fn handle_receipt(&mut self, receipt: &whatsapp_rust::types::events::Receipt) {
         use whatsapp_rust::wacore::types::presence::ReceiptType;
+        if receipt.source.chat.is_status_broadcast() {
+            let is_read_or_played = matches!(
+                receipt.r#type,
+                ReceiptType::Read
+                    | ReceiptType::Played
+                    | ReceiptType::ReadSelf
+                    | ReceiptType::PlayedSelf
+            );
+            if !is_read_or_played {
+                return;
+            }
+            let explicit_self = matches!(
+                receipt.r#type,
+                ReceiptType::ReadSelf | ReceiptType::PlayedSelf
+            );
+            let viewer_jid = if explicit_self {
+                String::new()
+            } else {
+                self.resolve_jid_async(&receipt.source.sender, receipt.source.sender_alt.as_ref())
+                    .await
+            };
+            let is_self_viewed = explicit_self
+                || receipt.source.is_from_me
+                || (!viewer_jid.is_empty() && self.is_own_jid(&viewer_jid));
+            if is_self_viewed {
+                if let Some(ref store) = self.store {
+                    let (any_updated, missing_ids) = store
+                        .in_transaction(|store| {
+                            let mut updated = false;
+                            let mut missing = Vec::new();
+                            for msg_id in &receipt.message_ids {
+                                let id = msg_id.to_string();
+                                if store.mark_status_viewed(&id).unwrap_or(false) {
+                                    updated = true;
+                                } else if !store.is_status_id(&id) {
+                                    missing.push(id);
+                                }
+                            }
+                            (updated, missing)
+                        })
+                        .unwrap_or((false, Vec::new()));
+                    for id in missing_ids {
+                        self.early_events
+                            .wait_receipt("status@broadcast", &id, true, true);
+                    }
+                    if any_updated {
+                        self.statuses_dirty = true;
+                    }
+                    tracing::debug!(
+                        receipt_type = ?receipt.r#type,
+                        is_from_me = receipt.source.is_from_me,
+                        count = receipt.message_ids.len(),
+                        updated = any_updated,
+                        "Processed status viewed receipt"
+                    );
+                }
+            } else if !viewer_jid.is_empty()
+                && let Some(ref store) = self.store
+            {
+                let any_updated = store
+                    .in_transaction(|store| {
+                        let mut updated = false;
+                        for msg_id in &receipt.message_ids {
+                            let id = msg_id.to_string();
+                            if store.record_status_view(&id, &viewer_jid).unwrap_or(false) {
+                                updated = true;
+                            }
+                        }
+                        updated
+                    })
+                    .unwrap_or(false);
+                if any_updated {
+                    self.statuses_dirty = true;
+                }
+                tracing::debug!(
+                    receipt_type = ?receipt.r#type,
+                    is_from_me = receipt.source.is_from_me,
+                    count = receipt.message_ids.len(),
+                    updated = any_updated,
+                    "Processed status viewer receipt"
+                );
+            }
+            return;
+        }
         let chat_alt = receipt
             .source
             .recipient_alt
@@ -1806,10 +2179,20 @@ impl Worker {
         let chat_jid = self.resolve_jid_async(&receipt.source.chat, chat_alt).await;
 
         match receipt.r#type {
-            ReceiptType::ReadSelf => {
+            ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
                 let through_ms = receipt.timestamp.as_millis();
+                let mut status_updated = false;
                 if let Some(ref store) = self.store {
                     let _ = store.mark_read_through(&chat_jid, through_ms);
+                    for msg_id in &receipt.message_ids {
+                        let id = msg_id.to_string();
+                        if store.mark_status_viewed(&id).unwrap_or(false) {
+                            status_updated = true;
+                        }
+                    }
+                }
+                if status_updated {
+                    self.statuses_dirty = true;
                 }
                 self.pending_read_sync.remove(&chat_jid);
                 self.chats_dirty = true;
@@ -1914,6 +2297,15 @@ impl Worker {
             self.open_chat_dirty = false;
             self.emit_open_chat_refresh();
         }
+        if self.statuses_dirty {
+            self.statuses_dirty = false;
+            if let Some(ref store) = self.store {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                self.emit(BackendEvent::StatusesUpdated(
+                    store.get_active_status_groups(now_ms),
+                ));
+            }
+        }
     }
 
     fn apply_history_chunk(&mut self, chunk: ParsedHistoryChunk) {
@@ -1934,6 +2326,10 @@ impl Worker {
             learned,
             saved_pushnames,
             saved_messages,
+            saved_statuses,
+            revoked_status_media,
+            status_images,
+            status_senders,
             mut open_chat_affected,
             open_conv_saved,
             on_demand_outcomes,
@@ -1951,6 +2347,82 @@ impl Worker {
                     let canonical = lid_dir.canonical_str(raw_jid);
                     if store.upsert_push_name(&canonical, push_name).is_ok() {
                         saved_pushnames += 1;
+                    }
+                }
+
+                let mut saved_statuses = 0usize;
+                let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
+                let mut status_images: Vec<String> = Vec::new();
+                let mut status_senders: Vec<String> = Vec::new();
+                for status in chunk.status_updates {
+                    let is_from_me = status.is_from_me
+                        || (!status.raw_sender.is_empty()
+                            && (own_pn.as_deref() == Some(status.raw_sender.as_str())
+                                || own_lid.as_deref() == Some(status.raw_sender.as_str())));
+                    let sender_jid = if is_from_me {
+                        "me".to_string()
+                    } else {
+                        lid_dir.canonical_str(&status.raw_sender)
+                    };
+                    if !is_from_me && sender_jid.is_empty() {
+                        continue;
+                    }
+                    let status_id = status.id.clone();
+                    let is_image = status.kind == MessageKind::Image;
+                    let early_viewed = matches!(
+                        early_events.take_receipt("status@broadcast", &status_id),
+                        Some((_, true))
+                    );
+                    let saved = store
+                        .save_status(&NewStatus {
+                            id: status.id,
+                            sender_jid: sender_jid.clone(),
+                            is_from_me,
+                            text_content: status.text_content,
+                            media_type: status.kind.as_str().to_string(),
+                            bg_argb: status.bg_argb,
+                            timestamp: status.timestamp_ms,
+                            push_name: status.push_name.clone(),
+                            raw_proto: status.raw_proto,
+                            is_viewed: status.is_viewed || early_viewed,
+                            is_reshared: status.is_reshared,
+                            receipt_sender_jid: (!is_from_me && !status.raw_sender.is_empty())
+                                .then(|| normalize_bare_jid(&status.raw_sender)),
+                            mentioned_jids: status.mentioned_jids,
+                        })
+                        .unwrap_or(false);
+                    for raw_viewer in status.viewers {
+                        let canon = lid_dir.canonical_str(&raw_viewer);
+                        if !canon.is_empty()
+                            && own_pn.as_deref() != Some(canon.as_str())
+                            && own_lid.as_deref() != Some(canon.as_str())
+                            && store.record_status_view(&status_id, &canon).unwrap_or(false)
+                        {
+                            saved_statuses += 1;
+                        }
+                    }
+                    if saved {
+                        saved_statuses += 1;
+                        if !is_from_me {
+                            if !status.push_name.is_empty() {
+                                let _ = store.upsert_push_name(&sender_jid, &status.push_name);
+                            }
+                            if let Some(ref biz_name) = status.verified_biz_name {
+                                let _ = store.upsert_verified_name(&sender_jid, biz_name);
+                            }
+                            status_senders.push(sender_jid);
+                        }
+                        if is_image {
+                            status_images.push(status_id);
+                        }
+                    }
+                }
+                for target_id in chunk.status_revokes {
+                    let old_media = store.get_status_media_proto(&target_id);
+                    if store.revoke_status(&target_id).unwrap_or(false)
+                        && let Some((media_type, raw_proto)) = old_media
+                    {
+                        revoked_status_media.push((target_id, media_type, raw_proto));
                     }
                 }
 
@@ -2176,6 +2648,10 @@ impl Worker {
                     learned,
                     saved_pushnames,
                     saved_messages,
+                    saved_statuses,
+                    revoked_status_media,
+                    status_images,
+                    status_senders,
                     open_chat_affected,
                     open_conv_saved,
                     on_demand_outcomes,
@@ -2192,17 +2668,33 @@ impl Worker {
             }
             self.media.invalidate(&parent_id);
         }
+        let revoked_statuses = !revoked_status_media.is_empty();
+        for (status_id, media_type, raw_proto) in revoked_status_media {
+            media::remove_cached_media_for_proto(&status_id, &media_type, &raw_proto);
+            self.media.invalidate(&status_id);
+        }
+        let chats = store.get_chat_list();
+        let mut chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
+        chat_jids.extend(status_senders);
+
+        if !status_images.is_empty() {
+            for id in status_images {
+                self.media.enqueue(&id);
+            }
+            self.pump_media();
+        }
+        if saved_statuses > 0 || revoked_statuses || learned > 0 || saved_pushnames > 0 {
+            self.statuses_dirty = true;
+        }
 
         tracing::info!(
             sync_type = chunk.sync_type,
             lid_mappings = learned,
             pushnames = saved_pushnames,
             messages = saved_messages,
+            statuses = saved_statuses,
             "Applied history sync chunk"
         );
-
-        let chats = store.get_chat_list();
-        let chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
         if self.awaiting_initial_history {
             if saved_messages > 0 || is_initial_messages_sync(chunk.sync_type) {
                 self.awaiting_initial_history = false;
@@ -2549,7 +3041,10 @@ impl Worker {
             let Some((media_type, raw_proto)) = self
                 .store
                 .as_ref()
-                .and_then(|s| s.get_message_media_proto(&message_id))
+                .and_then(|s| {
+                    s.get_message_media_proto(&message_id)
+                        .or_else(|| s.get_status_media_proto(&message_id))
+                })
             else {
                 self.media.finish(&message_id, MediaOutcome::Unsupported);
                 continue;
@@ -2911,6 +3406,70 @@ impl Worker {
         self.enqueue_sticker_ids(sticker_ids);
     }
 
+    fn handle_reply_to_status(&self, status_id: String, sender_jid: String, text: String) {
+        if !self.connected || sender_jid == "me" || sender_jid.is_empty() {
+            return;
+        }
+        let Some(trimmed) = normalize_outgoing_text(&text) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(parsed_jid) = sender_jid.parse::<Jid>() else {
+            return;
+        };
+        let quote_info = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get_status_quote_info(&status_id));
+        let (quoted_text, quoted_media_type, quoted_raw) = quote_info
+            .unwrap_or_else(|| (None, "text".to_string(), None));
+        let quoted_msg = quoted_raw
+            .as_deref()
+            .and_then(|bytes| whatsapp_rust::waproto::codec::message_decode(bytes).ok())
+            .unwrap_or_else(|| {
+                wa::Message::text(quoted_text.as_deref().unwrap_or_default())
+            });
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some(status_id.clone());
+        context.participant = Some(sender_jid.clone());
+        context.remote_jid = Some("status@broadcast".to_string());
+        context.quoted_message = whatsapp_rust::protobuf::MessageField::some(quoted_msg);
+        let outgoing = wa::Message::text_with_context(&trimmed, context);
+        let reply_to = Some(QuotedMessage {
+            message_id: status_id,
+            sender_jid: sender_jid.clone(),
+            sender_name: String::new(),
+            sender_saved: false,
+            is_from_me: false,
+            text_content: quoted_text,
+            media_type: quoted_media_type,
+            thumb_uri: None,
+        });
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let message_id = match client.send(SendRequest::new(&parsed_jid, outgoing)).await {
+                Ok(res) => Some(res.message_id.to_string()),
+                Err(err) => {
+                    let (kind, iq_code) = classify_send_error(&err);
+                    tracing::warn!(kind, iq_code, "Failed to reply to status");
+                    None
+                }
+            };
+            let timestamp_ms = chrono::Utc::now().timestamp_millis();
+            let _ = cmd_tx.send(Command::TextSent {
+                session,
+                jid: sender_jid,
+                text: trimmed,
+                reply_to,
+                message_id,
+                timestamp_ms,
+            });
+        });
+    }
+
     fn handle_send_text(&self, jid: String, text: String, reply_to: Option<QuotedMessage>) {
         if !self.connected {
             return;
@@ -3238,6 +3797,7 @@ impl Worker {
         self.awaiting_initial_history = false;
         self.chats_dirty = false;
         self.open_chat_dirty = false;
+        self.statuses_dirty = false;
         self.open_chat = None;
         self.typing_states.clear();
         self.emit(BackendEvent::ChatPresenceChanged(HashMap::new()));

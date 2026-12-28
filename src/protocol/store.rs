@@ -16,7 +16,7 @@ const MAX_MEDIA_META_CACHE: usize = 4096;
 use super::contacts::phone_digits_from_jid;
 use super::models::{
     ChatListItem, ContactItem, MediaAttachment, MessageItem, NewChat, NewContact, NewMessage,
-    QuotedMessage,
+    NewStatus, QuotedMessage, STATUS_TTL_MS, StatusGroup, StatusItem, StatusViewer,
 };
 use crate::safety::sanitize_display_name;
 
@@ -184,11 +184,35 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_message_receipts_msg
                 ON message_receipts (message_id);
+            CREATE TABLE IF NOT EXISTS status_updates (
+                id TEXT PRIMARY KEY,
+                sender_jid TEXT NOT NULL,
+                is_from_me INTEGER NOT NULL DEFAULT 0,
+                text_content TEXT,
+                media_type TEXT NOT NULL,
+                bg_argb INTEGER,
+                timestamp INTEGER NOT NULL,
+                push_name TEXT NOT NULL DEFAULT '',
+                raw_proto BLOB,
+                is_viewed INTEGER NOT NULL DEFAULT 0,
+                is_liked INTEGER NOT NULL DEFAULT 0,
+                is_reshared INTEGER NOT NULL DEFAULT 0,
+                receipt_sender_jid TEXT,
+                mentioned_jids TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_status_updates_ts
+                ON status_updates (timestamp DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS status_views (
+                status_id TEXT NOT NULL,
+                viewer_jid TEXT NOT NULL,
+                PRIMARY KEY (status_id, viewer_jid)
+            );
             ",
         )?;
         self.ensure_chat_columns()?;
         self.ensure_message_columns()?;
         self.ensure_contact_columns()?;
+        self.ensure_status_columns()?;
         self.clean_group_sender_push_names()?;
         self.clean_paired_media_duplicates()?;
         self.backfill_chat_last_message_id()?;
@@ -232,6 +256,34 @@ impl Store {
             [],
         )?;
         self.set_meta("chats_last_message_id_v1", "1")?;
+        Ok(())
+    }
+
+    fn ensure_status_columns(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(status_updates)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        if !existing.iter().any(|name| name == "is_liked") {
+            self.conn.execute(
+                "ALTER TABLE status_updates ADD COLUMN is_liked INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing.iter().any(|name| name == "is_reshared") {
+            self.conn.execute(
+                "ALTER TABLE status_updates ADD COLUMN is_reshared INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing.iter().any(|name| name == "receipt_sender_jid") {
+            self.conn.execute(
+                "ALTER TABLE status_updates ADD COLUMN receipt_sender_jid TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -566,6 +618,54 @@ impl Store {
             .flatten()
     }
 
+    fn build_media_attachment(
+        &self,
+        id: &str,
+        media_type: &str,
+        raw_proto: &[u8],
+        decoded_slot: &mut Option<wa::Message>,
+    ) -> Option<(MediaAttachment, Option<String>)> {
+        let meta = self.get_or_decode_media_meta(id, media_type, raw_proto, decoded_slot)?;
+        let caption = meta.caption.clone();
+        let uri = if meta.is_view_once {
+            None
+        } else {
+            super::media::cached_media_uri(meta.kind, &meta.cache_key)
+        };
+        let thumb_uri = if meta.is_view_once {
+            None
+        } else if meta.kind == super::media::MediaKind::Video {
+            super::media::cached_video_hq_thumb_uri(&meta.cache_key).or_else(|| {
+                meta.jpeg_thumbnail
+                    .as_deref()
+                    .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
+            })
+        } else {
+            meta.jpeg_thumbnail
+                .as_deref()
+                .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
+        };
+        Some((
+            MediaAttachment {
+                is_video: meta.kind == super::media::MediaKind::Video,
+                is_audio: meta.kind == super::media::MediaKind::Audio,
+                is_ptt: meta.is_ptt,
+                uri,
+                thumb_uri,
+                width: meta.width,
+                height: meta.height,
+                duration_secs: meta.duration_secs,
+                file_length: meta.file_length,
+                is_gif: meta.is_gif,
+                is_view_once: meta.is_view_once,
+                is_hd: meta.is_hd,
+                downloading: false,
+                waveform: meta.waveform,
+            },
+            caption,
+        ))
+    }
+
     fn invalidate_media_meta(&self, message_id: &str) {
         self.media_meta_cache.borrow_mut().remove(message_id);
     }
@@ -891,50 +991,13 @@ impl Store {
                 && matches!(media_type.as_str(), "image" | "video" | "audio")
             {
                 if let Some(raw) = sticker_proto.as_deref()
-                    && let Some(meta) = self.get_or_decode_media_meta(
-                        &msg_id,
-                        &media_type,
-                        raw,
-                        &mut decoded_reply,
-                    )
+                    && let Some((attachment, caption)) =
+                        self.build_media_attachment(&msg_id, &media_type, raw, &mut decoded_reply)
                 {
-                    if text_content.is_none() && meta.caption.is_some() {
-                        text_content = meta.caption.clone();
+                    if text_content.is_none() && caption.is_some() {
+                        text_content = caption;
                     }
-                    let uri = if meta.is_view_once {
-                        None
-                    } else {
-                        super::media::cached_media_uri(meta.kind, &meta.cache_key)
-                    };
-                    let thumb_uri = if meta.is_view_once {
-                        None
-                    } else if meta.kind == super::media::MediaKind::Video {
-                        super::media::cached_video_hq_thumb_uri(&meta.cache_key).or_else(|| {
-                            meta.jpeg_thumbnail.as_deref().and_then(|b| {
-                                super::media::ensure_thumbnail_uri(&meta.cache_key, b)
-                            })
-                        })
-                    } else {
-                        meta.jpeg_thumbnail
-                            .as_deref()
-                            .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
-                    };
-                    Some(MediaAttachment {
-                        is_video: meta.kind == super::media::MediaKind::Video,
-                        is_audio: meta.kind == super::media::MediaKind::Audio,
-                        is_ptt: meta.is_ptt,
-                        uri,
-                        thumb_uri,
-                        width: meta.width,
-                        height: meta.height,
-                        duration_secs: meta.duration_secs,
-                        file_length: meta.file_length,
-                        is_gif: meta.is_gif,
-                        is_view_once: meta.is_view_once,
-                        is_hd: meta.is_hd,
-                        downloading: false,
-                        waveform: meta.waveform,
-                    })
+                    Some(attachment)
                 } else {
                     None
                 }
@@ -1524,6 +1587,19 @@ impl Store {
             )?;
             self.conn.execute(
                 "DELETE FROM message_receipts WHERE recipient_jid = ?1",
+                params![lid],
+            )?;
+            self.conn.execute(
+                "UPDATE status_updates SET sender_jid = ?2 WHERE sender_jid = ?1",
+                params![lid, pn],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO status_views (status_id, viewer_jid)
+                 SELECT status_id, ?2 FROM status_views WHERE viewer_jid = ?1",
+                params![lid, pn],
+            )?;
+            self.conn.execute(
+                "DELETE FROM status_views WHERE viewer_jid = ?1",
                 params![lid],
             )?;
             self.refresh_chat_last_message(pn, false)?;
@@ -2215,6 +2291,372 @@ impl Store {
             .ok()
             .flatten()?;
         Some((media_type, raw?))
+    }
+
+    pub fn save_status(&self, status: &NewStatus) -> Result<bool, StoreError> {
+        let mentioned_jids = (!status.mentioned_jids.is_empty())
+            .then(|| status.mentioned_jids.join(","));
+        let bg_argb = status.bg_argb.map(i64::from);
+        let is_viewed = i64::from(status.is_from_me || status.is_viewed);
+        let is_reshared = i64::from(status.is_reshared);
+        let rows = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO status_updates
+                 (id, sender_jid, is_from_me, text_content, media_type, bg_argb,
+                  timestamp, push_name, raw_proto, is_viewed, is_reshared, receipt_sender_jid,
+                  mentioned_jids)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                     is_viewed = MAX(status_updates.is_viewed, excluded.is_viewed),
+                     is_reshared = MAX(status_updates.is_reshared, excluded.is_reshared),
+                     receipt_sender_jid = COALESCE(status_updates.receipt_sender_jid, excluded.receipt_sender_jid)
+                 WHERE status_updates.is_viewed < excluded.is_viewed
+                    OR status_updates.is_reshared < excluded.is_reshared
+                    OR (status_updates.receipt_sender_jid IS NULL AND excluded.receipt_sender_jid IS NOT NULL)",
+            )?
+            .execute(params![
+                status.id,
+                status.sender_jid,
+                i64::from(status.is_from_me),
+                status.text_content,
+                status.media_type,
+                bg_argb,
+                status.timestamp,
+                status.push_name,
+                status.raw_proto,
+                is_viewed,
+                is_reshared,
+                status.receipt_sender_jid,
+                mentioned_jids,
+            ])?;
+        Ok(rows > 0)
+    }
+
+    pub fn revoke_status(&self, status_id: &str) -> Result<bool, StoreError> {
+        let rows = self
+            .conn
+            .prepare_cached("DELETE FROM status_updates WHERE id = ?1")?
+            .execute(params![status_id])?;
+        if rows > 0 {
+            let _ = self
+                .conn
+                .prepare_cached("DELETE FROM status_views WHERE status_id = ?1")?
+                .execute(params![status_id]);
+            self.invalidate_media_meta(status_id);
+        }
+        Ok(rows > 0)
+    }
+
+    pub fn record_status_view(&self, status_id: &str, viewer_jid: &str) -> Result<bool, StoreError> {
+        if status_id.is_empty() || viewer_jid.is_empty() {
+            return Ok(false);
+        }
+        let rows = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO status_views (status_id, viewer_jid) VALUES (?1, ?2)",
+            )?
+            .execute(params![status_id, viewer_jid])?;
+        Ok(rows > 0)
+    }
+
+    pub fn mark_status_viewed(&self, status_id: &str) -> Result<bool, StoreError> {
+        let rows = self
+            .conn
+            .prepare_cached(
+                "UPDATE status_updates SET is_viewed = 1 WHERE id = ?1 AND is_viewed = 0",
+            )?
+            .execute(params![status_id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn mark_statuses_viewed_through(&self, through_ms: i64) -> Result<bool, StoreError> {
+        let rows = self
+            .conn
+            .prepare_cached(
+                "UPDATE status_updates SET is_viewed = 1 WHERE is_viewed = 0 AND timestamp <= ?1",
+            )?
+            .execute(params![through_ms])?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_status_receipt_sender(&self, status_id: &str) -> Option<String> {
+        self.conn
+            .prepare_cached("SELECT receipt_sender_jid FROM status_updates WHERE id = ?1")
+            .ok()?
+            .query_row(params![status_id], |row| row.get::<_, Option<String>>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_status_liked(&self, status_id: &str, liked: bool) -> Result<bool, StoreError> {
+        let val = i64::from(liked);
+        let rows = self
+            .conn
+            .prepare_cached(
+                "UPDATE status_updates SET is_liked = ?2 WHERE id = ?1 AND is_liked != ?2",
+            )?
+            .execute(params![status_id, val])?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_status_quote_info(
+        &self,
+        status_id: &str,
+    ) -> Option<(Option<String>, String, Option<Vec<u8>>)> {
+        self.conn
+            .prepare_cached(
+                "SELECT text_content, media_type, raw_proto FROM status_updates WHERE id = ?1",
+            )
+            .ok()?
+            .query_row(params![status_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn get_status_media_proto(&self, status_id: &str) -> Option<(String, Vec<u8>)> {
+        let (media_type, raw): (String, Option<Vec<u8>>) = self
+            .conn
+            .prepare_cached("SELECT media_type, raw_proto FROM status_updates WHERE id = ?1")
+            .ok()?
+            .query_row(params![status_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .ok()
+            .flatten()?;
+        Some((media_type, raw?))
+    }
+
+    pub fn is_status_id(&self, status_id: &str) -> bool {
+        self.conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM status_updates WHERE id = ?1)")
+            .ok()
+            .and_then(|mut stmt| stmt.query_row(params![status_id], |row| row.get::<_, i64>(0)).ok())
+            .is_some_and(|exists| exists != 0)
+    }
+
+    fn get_status_viewers(&self, status_id: &str) -> Vec<StatusViewer> {
+        let sql = "
+            SELECT
+                sv.viewer_jid,
+                COALESCE(
+                    NULLIF(ct.first_name, ''),
+                    NULLIF(ct.full_name, ''),
+                    NULLIF(ct.verified_name, ''),
+                    NULLIF(ct.push_name, ''),
+                    ''
+                ),
+                CASE
+                    WHEN COALESCE(ct.saved, 0) != 0 OR NULLIF(ct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END
+            FROM status_views sv
+            LEFT JOIN contacts ct ON ct.jid = sv.viewer_jid
+            WHERE sv.status_id = ?1
+            ORDER BY sv.rowid ASC
+        ";
+        let Ok(mut stmt) = self.conn.prepare_cached(sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![status_id], |row| {
+            let jid: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let saved = row.get::<_, i64>(2)? != 0;
+            Ok(StatusViewer {
+                avatar_uri: super::avatars::avatar_uri(&jid),
+                jid,
+                display_name: sanitize_display_name(&name),
+                saved,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn get_active_status_groups(&self, now_ms: i64) -> Vec<StatusGroup> {
+        let cutoff = now_ms.saturating_sub(STATUS_TTL_MS);
+        let _ = self
+            .conn
+            .execute("DELETE FROM status_updates WHERE timestamp < ?1", params![cutoff]);
+        let _ = self.conn.execute(
+            "DELETE FROM status_views WHERE status_id NOT IN (SELECT id FROM status_updates)",
+            [],
+        );
+
+        let sql = "
+            SELECT
+                s.id,
+                s.sender_jid,
+                s.is_from_me,
+                s.text_content,
+                s.media_type,
+                s.bg_argb,
+                s.timestamp,
+                s.push_name,
+                s.raw_proto,
+                s.is_viewed,
+                s.is_liked,
+                s.is_reshared,
+                s.mentioned_jids,
+                COALESCE(
+                    NULLIF(ct.first_name, ''),
+                    NULLIF(ct.full_name, ''),
+                    NULLIF(ct.verified_name, ''),
+                    NULLIF(ct.push_name, ''),
+                    ''
+                ),
+                CASE
+                    WHEN COALESCE(ct.saved, 0) != 0 OR NULLIF(ct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END,
+                (SELECT COUNT(*) FROM status_views sv WHERE sv.status_id = s.id)
+            FROM status_updates s
+            LEFT JOIN contacts ct ON ct.jid = s.sender_jid
+            WHERE s.timestamp >= ?1
+            ORDER BY s.timestamp ASC, s.id ASC
+        ";
+
+        let Ok(mut stmt) = self.conn.prepare_cached(sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![cutoff], |row| {
+            let id: String = row.get(0)?;
+            let sender_jid: String = row.get(1)?;
+            let is_from_me = row.get::<_, i64>(2)? != 0;
+            let mut text_content: Option<String> = row.get(3)?;
+            let media_type: String = row.get(4)?;
+            let bg_argb: Option<u32> = row.get::<_, Option<i64>>(5)?.map(|v| v as u32);
+            let timestamp: i64 = row.get(6)?;
+            let push_name: String = row.get(7)?;
+            let raw_proto: Option<Vec<u8>> = row.get(8)?;
+            let is_viewed = is_from_me || row.get::<_, i64>(9)? != 0;
+            let is_liked = row.get::<_, i64>(10)? != 0;
+            let mut is_reshared = row.get::<_, i64>(11)? != 0;
+            let mentioned_jids: Option<String> = row.get(12)?;
+            let contact_name: String = row.get(13)?;
+            let contact_saved = row.get::<_, i64>(14)? != 0;
+            let (viewers, view_count) = if is_from_me {
+                let list = self.get_status_viewers(&id);
+                let count = list.len();
+                (list, count)
+            } else {
+                (Vec::new(), row.get::<_, i64>(15)?.max(0) as usize)
+            };
+
+            let media = if matches!(media_type.as_str(), "image" | "video" | "audio")
+                && let Some(raw) = raw_proto.as_deref()
+            {
+                let mut decoded_slot = None;
+                let attachment = self
+                    .build_media_attachment(&id, &media_type, raw, &mut decoded_slot)
+                    .map(|(attachment, caption)| {
+                        if text_content.is_none() && caption.is_some() {
+                            text_content = caption;
+                        }
+                        attachment
+                    });
+                if !is_reshared && decoded_slot.is_some() {
+                    is_reshared = super::history::extract_status_is_reshared(decoded_slot.as_ref());
+                }
+                attachment
+            } else {
+                None
+            };
+
+            let text_content = text_content
+                .map(|text| self.resolve_mentions_in_text(&text, mentioned_jids.as_deref()));
+
+            Ok((
+                StatusItem {
+                    id,
+                    sender_jid,
+                    is_from_me,
+                    text_content,
+                    media_type,
+                    bg_argb,
+                    timestamp,
+                    push_name: sanitize_display_name(&push_name),
+                    is_viewed,
+                    is_liked,
+                    is_reshared,
+                    view_count,
+                    viewers,
+                    media,
+                },
+                sanitize_display_name(&contact_name),
+                contact_saved,
+            ))
+        }) else {
+            return Vec::new();
+        };
+
+        let mut grouped: HashMap<String, StatusGroup> = HashMap::new();
+        for (item, contact_name, contact_saved) in rows.filter_map(Result::ok) {
+            let group_key = if item.is_from_me {
+                "me".to_string()
+            } else {
+                item.sender_jid.clone()
+            };
+            let entry = grouped.entry(group_key).or_insert_with(|| {
+                let is_from_me = item.is_from_me;
+                let avatar_uri = if is_from_me {
+                    if item.sender_jid.is_empty() || item.sender_jid == "me" {
+                        None
+                    } else {
+                        super::avatars::avatar_uri(&item.sender_jid)
+                    }
+                } else {
+                    super::avatars::avatar_uri(&item.sender_jid)
+                };
+                StatusGroup {
+                    sender_jid: if is_from_me {
+                        "me".to_string()
+                    } else {
+                        item.sender_jid.clone()
+                    },
+                    is_from_me,
+                    display_name: if is_from_me {
+                        "My status".to_string()
+                    } else if !contact_name.is_empty() {
+                        contact_name
+                    } else {
+                        item.push_name.clone()
+                    },
+                    contact_saved: !is_from_me && contact_saved,
+                    avatar_uri,
+                    latest_timestamp: item.timestamp,
+                    unviewed_count: 0,
+                    items: Vec::new(),
+                }
+            });
+            if !entry.is_from_me && entry.display_name.is_empty() && !item.push_name.is_empty() {
+                entry.display_name = item.push_name.clone();
+            }
+            if item.timestamp > entry.latest_timestamp {
+                entry.latest_timestamp = item.timestamp;
+            }
+            if !item.is_viewed {
+                entry.unviewed_count += 1;
+            }
+            entry.items.push(item);
+        }
+
+        let mut groups: Vec<StatusGroup> = grouped.into_values().collect();
+        groups.sort_by(|a, b| {
+            b.is_from_me
+                .cmp(&a.is_from_me)
+                .then_with(|| (b.unviewed_count > 0).cmp(&(a.unviewed_count > 0)))
+                .then_with(|| b.latest_timestamp.cmp(&a.latest_timestamp))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        groups
     }
 
     pub fn message_chat_jid(&self, message_id: &str) -> Option<String> {
@@ -3847,5 +4289,129 @@ mod tests {
             chats[0].last_message.as_deref(),
             Some(format!("Legacy @Alice e @{expected_phone}").as_str())
         );
+    }
+
+    #[test]
+    fn status_updates_store_group_sort_prune_view_revoke_and_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x7Au8; 32]).unwrap();
+        let now = 1_700_100_000_000i64;
+        let alice_lid = "111222333444@lid";
+        let alice_pn = "5511999887766@s.whatsapp.net";
+        let bob_pn = "5511988776655@s.whatsapp.net";
+
+        store
+            .upsert_contact(&NewContact {
+                jid: alice_pn.to_string(),
+                full_name: Some("Alice".to_string()),
+                first_name: Some("Alice".to_string()),
+                push_name: None,
+                phone_number: Some("5511999887766".to_string()),
+                saved: true,
+            })
+            .unwrap();
+        store
+            .upsert_contact(&NewContact {
+                jid: bob_pn.to_string(),
+                full_name: Some("Bob".to_string()),
+                first_name: Some("Bob".to_string()),
+                push_name: None,
+                phone_number: Some("5511988776655".to_string()),
+                saved: true,
+            })
+            .unwrap();
+
+        let make_status = |id: &str, sender: &str, from_me: bool, ts: i64, text: &str, mentions: Vec<&str>| {
+            NewStatus {
+                id: id.to_string(),
+                sender_jid: sender.to_string(),
+                is_from_me: from_me,
+                text_content: Some(text.to_string()),
+                media_type: "text".to_string(),
+                bg_argb: Some(0xFF1B_8755),
+                timestamp: ts,
+                push_name: "Push".to_string(),
+                raw_proto: None,
+                is_viewed: false,
+                is_reshared: false,
+                receipt_sender_jid: (!from_me).then(|| sender.to_string()),
+                mentioned_jids: mentions.into_iter().map(str::to_string).collect(),
+            }
+        };
+
+        assert!(store.save_status(&make_status("expired", bob_pn, false, now - STATUS_TTL_MS - 1, "old", vec![])).unwrap());
+        assert!(store.save_status(&make_status("alice_1", alice_lid, false, now - 5_000, "hi @5511988776655", vec![bob_pn])).unwrap());
+        assert!(!store.save_status(&make_status("alice_1", alice_lid, false, now - 5_000, "dup", vec![])).unwrap());
+        assert!(store.save_status(&make_status("alice_2", alice_lid, false, now - 3_000, "second", vec![])).unwrap());
+        assert!(store.save_status(&make_status("bob_1", bob_pn, false, now - 1_000, "bob latest", vec![])).unwrap());
+        assert!(store.save_status(&make_status("me_1", "me", true, now - 9_000, "mine", vec![])).unwrap());
+
+        store.reconcile_lid_to_pn(alice_lid, alice_pn).unwrap();
+
+        let groups = store.get_active_status_groups(now);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].sender_jid, "me");
+        assert!(groups[0].is_from_me);
+        assert_eq!(groups[0].unviewed_count, 0);
+        assert_eq!(groups[1].sender_jid, bob_pn);
+        assert_eq!(groups[1].unviewed_count, 1);
+        assert_eq!(groups[2].sender_jid, alice_pn);
+        assert_eq!(groups[2].display_name, "Alice");
+        assert_eq!(groups[2].unviewed_count, 2);
+        assert_eq!(groups[2].items.len(), 2);
+        assert_eq!(groups[2].items[0].id, "alice_1");
+        assert_eq!(groups[2].items[0].text_content.as_deref(), Some("hi @Bob"));
+        assert_eq!(groups[2].items[1].id, "alice_2");
+
+        assert!(store.mark_status_viewed("bob_1").unwrap());
+        assert!(!store.mark_status_viewed("bob_1").unwrap());
+        let after_view = store.get_active_status_groups(now);
+        assert_eq!(after_view[1].sender_jid, alice_pn);
+        assert_eq!(after_view[2].sender_jid, bob_pn);
+        assert_eq!(after_view[2].unviewed_count, 0);
+
+        let mut alice_2_viewed = make_status("alice_2", alice_pn, false, now - 3_000, "second", vec![]);
+        alice_2_viewed.is_viewed = true;
+        assert!(store.save_status(&alice_2_viewed).unwrap());
+        assert!(!store.save_status(&alice_2_viewed).unwrap());
+        assert_eq!(store.get_active_status_groups(now)[1].unviewed_count, 1);
+
+        assert!(store.set_status_liked("alice_1", true).unwrap());
+        assert!(!store.set_status_liked("alice_1", true).unwrap());
+        assert!(store.get_active_status_groups(now)[1].items[0].is_liked);
+        assert!(store.set_status_liked("alice_1", false).unwrap());
+        assert!(!store.get_active_status_groups(now)[1].items[0].is_liked);
+
+        let mut alice_1_reshared = make_status("alice_1", alice_pn, false, now - 5_000, "hi @5511988776655", vec![bob_pn]);
+        alice_1_reshared.is_reshared = true;
+        assert!(store.save_status(&alice_1_reshared).unwrap());
+        assert!(store.get_active_status_groups(now)[1].items[0].is_reshared);
+        assert_eq!(
+            store.get_status_receipt_sender("alice_1").as_deref(),
+            Some(alice_lid)
+        );
+        assert_eq!(store.get_status_receipt_sender("me_1"), None);
+
+        assert!(store.record_status_view("me_1", alice_lid).unwrap());
+        assert!(!store.record_status_view("me_1", alice_lid).unwrap());
+        assert!(store.record_status_view("me_1", bob_pn).unwrap());
+        store.reconcile_lid_to_pn(alice_lid, alice_pn).unwrap();
+        let my_item = &store.get_active_status_groups(now)[0].items[0];
+        assert_eq!(my_item.view_count, 2);
+        let viewer_names: Vec<&str> = my_item
+            .viewers
+            .iter()
+            .map(|v| v.display_name.as_str())
+            .collect();
+        assert_eq!(viewer_names.len(), 2);
+        assert!(viewer_names.contains(&"Alice"));
+        assert!(viewer_names.contains(&"Bob"));
+
+        assert!(store.is_status_id("alice_2"));
+        assert!(store.revoke_status("alice_2").unwrap());
+        assert!(!store.is_status_id("alice_2"));
+        let after_revoke = store.get_active_status_groups(now);
+        assert_eq!(after_revoke[1].items.len(), 1);
+        assert_eq!(after_revoke[1].unviewed_count, 1);
     }
 }

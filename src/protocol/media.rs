@@ -370,7 +370,7 @@ fn safe_media_stem(raw: &str) -> String {
         .collect()
 }
 
-fn format_file_uri(path: &Path) -> String {
+pub(crate) fn format_file_uri(path: &Path) -> String {
     let forward = path.to_string_lossy().replace('\\', "/");
     format!("file:///{forward}")
 }

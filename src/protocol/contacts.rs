@@ -54,6 +54,13 @@ impl LidDirectory {
         bare
     }
 
+    pub fn lid_for_pn(&self, pn: &str) -> Option<&str> {
+        let bare = normalize_bare_jid(pn);
+        self.lid_to_pn
+            .iter()
+            .find_map(|(lid, mapped_pn)| (mapped_pn == &bare).then_some(lid.as_str()))
+    }
+
     pub fn learn_pair(
         &mut self,
         store: &Store,

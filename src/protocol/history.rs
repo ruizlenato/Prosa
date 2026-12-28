@@ -11,6 +11,26 @@ pub struct ParsedHistoryChunk {
     pub lid_pairs: Vec<(String, String)>,
     pub pushnames: Vec<(String, String)>,
     pub conversations: Vec<ParsedHistoryConversation>,
+    pub status_updates: Vec<ParsedStatusMessage>,
+    pub status_revokes: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct ParsedStatusMessage {
+    pub id: String,
+    pub is_from_me: bool,
+    pub raw_sender: String,
+    pub text_content: Option<String>,
+    pub kind: MessageKind,
+    pub bg_argb: Option<u32>,
+    pub raw_proto: Option<Vec<u8>>,
+    pub timestamp_ms: i64,
+    pub push_name: String,
+    pub verified_biz_name: Option<String>,
+    pub is_viewed: bool,
+    pub is_reshared: bool,
+    pub viewers: Vec<String>,
+    pub mentioned_jids: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -536,6 +556,125 @@ pub fn extract_message_mutation(
     None
 }
 
+pub fn extract_status_bg_argb(msg: Option<&Message>) -> Option<u32> {
+    let base = unwrap_container(msg?);
+    base.extended_text_message
+        .as_option()
+        .and_then(|etm| etm.background_argb)
+        .filter(|&argb| argb != 0)
+}
+
+pub fn extract_status_is_reshared(msg: Option<&Message>) -> bool {
+    let Some(base) = msg.map(unwrap_container) else {
+        return false;
+    };
+    let Some(ctx) = base.context_info() else {
+        return false;
+    };
+    if ctx
+        .status_attribution_type
+        .is_some_and(|t| t != wa::context_info::StatusAttributionType::NONE)
+    {
+        return true;
+    }
+    if ctx.status_attributions.iter().any(|attr| {
+        attr.r#type == Some(wa::status_attribution::Type::RESHARE)
+            || matches!(
+                attr.attribution_data,
+                Some(wa::status_attribution::AttributionData::StatusReshare(_))
+            )
+    }) {
+        return true;
+    }
+    ctx.is_forwarded == Some(true) || ctx.forwarding_score.is_some_and(|s| s > 0)
+}
+
+fn parse_status_wmi(
+    wmi: &wa::WebMessageInfo,
+    status_updates: &mut Vec<ParsedStatusMessage>,
+    status_revokes: &mut Vec<String>,
+) {
+    let id = wmi.key.id.as_deref().unwrap_or("").to_string();
+    if id.is_empty() {
+        return;
+    }
+    let is_from_me = wmi.key.from_me.unwrap_or(false);
+    let raw_sender = wmi
+        .key
+        .participant
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            wmi.key
+                .remote_jid
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "status@broadcast")
+        })
+        .unwrap_or("")
+        .to_string();
+    if raw_sender.is_empty() && !is_from_me {
+        return;
+    }
+    let timestamp_ms = (wmi.message_timestamp.unwrap_or(0) as i64) * 1000;
+    let push_name = wmi.push_name.as_deref().unwrap_or("").to_string();
+    let verified_biz_name = wmi
+        .verified_biz_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let Some((text_content, kind, raw_proto)) = extract_message_content(wmi.message.as_option())
+    else {
+        if let Some(MessageMutation::Revoke { target_id }) =
+            extract_message_mutation(wmi.message.as_option(), timestamp_ms)
+        {
+            status_revokes.push(target_id);
+        }
+        return;
+    };
+
+    let bg_argb = extract_status_bg_argb(wmi.message.as_option());
+    let is_reshared = extract_status_is_reshared(wmi.message.as_option());
+    let mentioned_jids = extract_mentioned_jids(wmi.message.as_option());
+    let is_viewed = is_from_me
+        || matches!(
+            wmi.status,
+            Some(web_message_info::Status::Read | web_message_info::Status::Played)
+        )
+        || wmi.user_receipt.iter().any(|r| {
+            r.read_timestamp.is_some_and(|t| t > 0)
+                || r.played_timestamp.is_some_and(|t| t > 0)
+        });
+    let viewers = if is_from_me {
+        wmi.user_receipt
+            .iter()
+            .filter_map(|r| {
+                let read = r.read_timestamp.is_some_and(|t| t > 0)
+                    || r.played_timestamp.is_some_and(|t| t > 0);
+                (read && !r.user_jid.is_empty()).then(|| r.user_jid.clone())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    status_updates.push(ParsedStatusMessage {
+        id,
+        is_from_me,
+        raw_sender,
+        text_content,
+        kind,
+        bg_argb,
+        raw_proto,
+        timestamp_ms,
+        push_name,
+        verified_biz_name,
+        is_viewed,
+        is_reshared,
+        viewers,
+        mentioned_jids,
+    });
+}
+
 pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
     let sync_type = history.sync_type as i32;
     let lid_pairs: Vec<(String, String)> = history
@@ -549,9 +688,23 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
         .filter_map(|p| Some((p.id.clone()?, p.pushname.clone()?)))
         .collect();
 
+    let mut status_updates = Vec::with_capacity(history.status_v3_messages.len());
+    let mut status_revokes = Vec::new();
+    for wmi in &history.status_v3_messages {
+        parse_status_wmi(wmi, &mut status_updates, &mut status_revokes);
+    }
+
     let mut conversations = Vec::with_capacity(history.conversations.len());
     for conv in &history.conversations {
         let raw_jid = conv.id.clone();
+        if raw_jid == "status@broadcast" {
+            for hs_msg in &conv.messages {
+                if let Some(wmi) = hs_msg.message.as_option() {
+                    parse_status_wmi(wmi, &mut status_updates, &mut status_revokes);
+                }
+            }
+            continue;
+        }
         if raw_jid.is_empty()
             || raw_jid.ends_with("@broadcast")
             || raw_jid.ends_with("@status")
@@ -709,6 +862,8 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
         lid_pairs,
         pushnames,
         conversations,
+        status_updates,
+        status_revokes,
     }
 }
 
@@ -1143,5 +1298,112 @@ mod tests {
         plain.conversation = Some("no mentions".to_string());
         assert!(extract_mentioned_jids(Some(&plain)).is_empty());
         assert!(extract_mentioned_jids(None).is_empty());
+    }
+
+    #[test]
+    fn parses_status_v3_and_status_broadcast_with_bg_and_revokes() {
+        let mut etm = wa::message::ExtendedTextMessage::default();
+        etm.text = Some("Good morning".to_string());
+        etm.background_argb = Some(0xFF1B_8755);
+        let mut text_status_msg = wa::Message::default();
+        text_status_msg.extended_text_message = Some(etm).into();
+
+        assert_eq!(extract_status_bg_argb(Some(&text_status_msg)), Some(0xFF1B_8755));
+
+        let mut key1 = wa::MessageKey::default();
+        key1.id = Some("st_1".to_string());
+        key1.remote_jid = Some("status@broadcast".to_string());
+        key1.participant = Some("5511999990001@s.whatsapp.net".to_string());
+        let mut wmi1 = wa::WebMessageInfo::default();
+        wmi1.key = Some(key1).into();
+        wmi1.message = Some(text_status_msg).into();
+        wmi1.message_timestamp = Some(1_700_000_000);
+        wmi1.push_name = Some("Alice".to_string());
+        wmi1.status = Some(web_message_info::Status::Read);
+
+        let mut revoke_proto = wa::message::ProtocolMessage::default();
+        revoke_proto.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+        let mut rkey = wa::MessageKey::default();
+        rkey.id = Some("st_old".to_string());
+        revoke_proto.key = Some(rkey).into();
+        let mut revoke_msg = wa::Message::default();
+        revoke_msg.protocol_message = Some(revoke_proto).into();
+        let mut key_r = wa::MessageKey::default();
+        key_r.id = Some("st_rev_ev".to_string());
+        key_r.remote_jid = Some("status@broadcast".to_string());
+        key_r.participant = Some("5511999990001@s.whatsapp.net".to_string());
+        let mut wmi_r = wa::WebMessageInfo::default();
+        wmi_r.key = Some(key_r).into();
+        wmi_r.message = Some(revoke_msg).into();
+        wmi_r.message_timestamp = Some(1_700_000_010);
+
+        let mut img_msg = wa::Message::default();
+        let mut img = wa::message::ImageMessage::default();
+        img.caption = Some("Sunset".to_string());
+        img_msg.image_message = Some(img).into();
+        let mut key2 = wa::MessageKey::default();
+        key2.id = Some("st_2".to_string());
+        key2.remote_jid = Some("status@broadcast".to_string());
+        key2.from_me = Some(true);
+        let mut wmi2 = wa::WebMessageInfo::default();
+        wmi2.key = Some(key2).into();
+        wmi2.message = Some(img_msg).into();
+        wmi2.message_timestamp = Some(1_700_000_020);
+        let mut hs_msg = wa::HistorySyncMsg::default();
+        hs_msg.message = Some(wmi2).into();
+        let mut conv = wa::Conversation::default();
+        conv.id = "status@broadcast".to_string();
+        conv.messages = vec![hs_msg];
+
+        let mut hs = HistorySync::default();
+        hs.status_v3_messages = vec![wmi1, wmi_r];
+        hs.conversations = vec![conv];
+
+        let parsed = parse_history_sync(&hs);
+        assert!(parsed.conversations.is_empty());
+        assert_eq!(parsed.status_updates.len(), 2);
+        assert_eq!(parsed.status_updates[0].id, "st_1");
+        assert_eq!(parsed.status_updates[0].bg_argb, Some(0xFF1B_8755));
+        assert_eq!(parsed.status_updates[0].push_name, "Alice");
+        assert!(parsed.status_updates[0].is_viewed);
+        assert_eq!(parsed.status_updates[1].id, "st_2");
+        assert!(parsed.status_updates[1].is_from_me);
+        assert!(parsed.status_updates[1].is_viewed);
+        assert_eq!(parsed.status_updates[1].kind, MessageKind::Image);
+        assert_eq!(parsed.status_revokes, vec!["st_old".to_string()]);
+    }
+
+    #[test]
+    fn detects_reshared_status_flags() {
+        let mut plain = wa::Message::default();
+        plain.conversation = Some("hello".to_string());
+        assert!(!extract_status_is_reshared(Some(&plain)));
+
+        let mut from_mention = wa::Message::default();
+        let mut img_mention = wa::message::ImageMessage::default();
+        let mut ctx_mention = wa::ContextInfo::default();
+        ctx_mention.status_attribution_type =
+            Some(wa::context_info::StatusAttributionType::RESHARED_FROM_MENTION);
+        img_mention.context_info = Some(ctx_mention).into();
+        from_mention.image_message = Some(img_mention).into();
+        assert!(extract_status_is_reshared(Some(&from_mention)));
+
+        let mut from_attr = wa::Message::default();
+        let mut vid_attr = wa::message::VideoMessage::default();
+        let mut ctx_attr = wa::ContextInfo::default();
+        let mut attr = wa::StatusAttribution::default();
+        attr.r#type = Some(wa::status_attribution::Type::RESHARE);
+        ctx_attr.status_attributions = vec![attr];
+        vid_attr.context_info = Some(ctx_attr).into();
+        from_attr.video_message = Some(vid_attr).into();
+        assert!(extract_status_is_reshared(Some(&from_attr)));
+
+        let mut forwarded = wa::Message::default();
+        let mut etm = wa::message::ExtendedTextMessage::default();
+        let mut ctx_fwd = wa::ContextInfo::default();
+        ctx_fwd.is_forwarded = Some(true);
+        etm.context_info = Some(ctx_fwd).into();
+        forwarded.extended_text_message = Some(etm).into();
+        assert!(extract_status_is_reshared(Some(&forwarded)));
     }
 }

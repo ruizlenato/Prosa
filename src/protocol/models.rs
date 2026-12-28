@@ -179,6 +179,62 @@ pub struct MessageItem {
 }
 
 pub const REVOKE_WINDOW_MS: i64 = 2 * 24 * 60 * 60 * 1000;
+pub const STATUS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug)]
+pub struct NewStatus {
+    pub id: String,
+    pub sender_jid: String,
+    pub is_from_me: bool,
+    pub text_content: Option<String>,
+    pub media_type: String,
+    pub bg_argb: Option<u32>,
+    pub timestamp: i64,
+    pub push_name: String,
+    pub raw_proto: Option<Vec<u8>>,
+    pub is_viewed: bool,
+    pub is_reshared: bool,
+    pub receipt_sender_jid: Option<String>,
+    pub mentioned_jids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusViewer {
+    pub jid: String,
+    pub display_name: String,
+    pub saved: bool,
+    pub avatar_uri: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusItem {
+    pub id: String,
+    pub sender_jid: String,
+    pub is_from_me: bool,
+    pub text_content: Option<String>,
+    pub media_type: String,
+    pub bg_argb: Option<u32>,
+    pub timestamp: i64,
+    pub push_name: String,
+    pub is_viewed: bool,
+    pub is_liked: bool,
+    pub is_reshared: bool,
+    pub view_count: usize,
+    pub viewers: Vec<StatusViewer>,
+    pub media: Option<MediaAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusGroup {
+    pub sender_jid: String,
+    pub is_from_me: bool,
+    pub display_name: String,
+    pub contact_saved: bool,
+    pub avatar_uri: Option<String>,
+    pub latest_timestamp: i64,
+    pub unviewed_count: usize,
+    pub items: Vec<StatusItem>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageDeleteTarget {
