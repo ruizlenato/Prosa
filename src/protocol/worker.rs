@@ -384,6 +384,12 @@ pub enum Command {
         message_id: String,
         outcome: MediaOutcome,
     },
+    VideoThumbReady {
+        session: u64,
+        chat_jid: String,
+        cache_key: String,
+        ok: bool,
+    },
     OnDemandHistoryRequested {
         session: u64,
         jid: String,
@@ -547,6 +553,8 @@ struct Worker {
     group_meta_fetched: HashSet<String>,
     business_info_in_flight: HashSet<String>,
     business_info_fetched: HashSet<String>,
+    video_hq_thumbs_in_flight: HashSet<String>,
+    video_hq_thumbs_done: HashSet<String>,
     connected: bool,
     awaiting_initial_history: bool,
     chats_dirty: bool,
@@ -624,6 +632,8 @@ impl Worker {
             group_meta_fetched: HashSet::new(),
             business_info_in_flight: HashSet::new(),
             business_info_fetched: HashSet::new(),
+            video_hq_thumbs_in_flight: HashSet::new(),
+            video_hq_thumbs_done: HashSet::new(),
             connected: false,
             awaiting_initial_history: false,
             chats_dirty: false,
@@ -829,6 +839,27 @@ impl Worker {
                                 self.pump_media();
                             }
                         }
+                        Command::VideoThumbReady {
+                            session,
+                            chat_jid,
+                            cache_key,
+                            ok,
+                        } => {
+                            if session == self.session_gen {
+                                self.video_hq_thumbs_in_flight.remove(&cache_key);
+                                self.video_hq_thumbs_done.insert(cache_key);
+                                if ok
+                                    && self
+                                        .open_chat
+                                        .as_ref()
+                                        .is_some_and(|open| {
+                                            self.lid_dir.canonical_str(&open.jid) == chat_jid
+                                        })
+                                {
+                                    self.open_chat_dirty = true;
+                                }
+                            }
+                        }
                         Command::OnDemandHistoryRequested { session, jid, ok } => {
                             if session == self.session_gen && !ok {
                                 self.on_demand_in_flight.remove(&jid);
@@ -947,6 +978,8 @@ impl Worker {
         self.group_meta_fetched.clear();
         self.business_info_in_flight.clear();
         self.business_info_fetched.clear();
+        self.video_hq_thumbs_in_flight.clear();
+        self.video_hq_thumbs_done.clear();
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
@@ -2567,6 +2600,7 @@ impl Worker {
             .ok()
             .map(|(targets, max_ts)| (targets, max_ts, store.get_chat_list()));
         self.enqueue_auto_images(&messages);
+        self.enqueue_missing_video_hq_thumbs(&jid, &messages);
         self.stamp_media_downloading(&mut messages);
         self.emit(BackendEvent::MessagesLoaded {
             jid: jid.clone(),
@@ -2620,6 +2654,7 @@ impl Worker {
             .map(|m| m.id.clone())
             .collect();
         self.enqueue_auto_images(&messages);
+        self.enqueue_missing_video_hq_thumbs(&canonical, &messages);
         self.stamp_media_downloading(&mut messages);
         self.emit(BackendEvent::MessagesUpdated {
             jid: canonical,
@@ -2629,6 +2664,55 @@ impl Worker {
         });
         self.enqueue_group_sender_avatars(senders);
         self.enqueue_sticker_ids(sticker_ids);
+    }
+
+    fn enqueue_missing_video_hq_thumbs(&mut self, chat_jid: &str, messages: &[MessageItem]) {
+        for msg in messages {
+            if msg.is_deleted {
+                continue;
+            }
+            let Some(ref att) = msg.media else {
+                continue;
+            };
+            if !att.is_video || att.is_view_once {
+                continue;
+            }
+            if att.thumb_uri.as_deref().is_some_and(|u| u.ends_with("_hq.jpg")) {
+                continue;
+            }
+            let Some(video_uri) = att.uri.as_deref() else {
+                continue;
+            };
+            let Some(video_path) = media::local_path_from_file_uri(video_uri) else {
+                continue;
+            };
+            let Some(cache_key) = video_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if self.video_hq_thumbs_in_flight.contains(&cache_key)
+                || self.video_hq_thumbs_done.contains(&cache_key)
+            {
+                continue;
+            }
+            self.video_hq_thumbs_in_flight.insert(cache_key.clone());
+            let session = self.session_gen;
+            let chat = chat_jid.to_string();
+            let cmd_tx = self.cmd_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let ok = media::extract_video_hq_thumbnail(&cache_key, &video_path).is_some();
+                let _ = cmd_tx.send(Command::VideoThumbReady {
+                    session,
+                    chat_jid: chat,
+                    cache_key,
+                    ok,
+                });
+            });
+        }
     }
 
     fn spawn_mark_as_read(&self, chat_jid: &str, targets: Vec<(String, String)>) {
@@ -2770,6 +2854,7 @@ impl Worker {
             .map(|m| m.id.clone())
             .collect();
         self.enqueue_auto_images(&messages);
+        self.enqueue_missing_video_hq_thumbs(&jid, &messages);
         self.stamp_media_downloading(&mut messages);
         if let Some(ref mut open) = self.open_chat
             && open.jid == jid
@@ -3162,6 +3247,8 @@ impl Worker {
         self.group_meta_fetched.clear();
         self.business_info_in_flight.clear();
         self.business_info_fetched.clear();
+        self.video_hq_thumbs_in_flight.clear();
+        self.video_hq_thumbs_done.clear();
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();

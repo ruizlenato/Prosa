@@ -37,6 +37,7 @@ windows = { version = "0.101", features = [
     "Media_Core",
     "Media_Playback",
     "Storage",
+    "Storage_FileProperties",
     "Storage_Pickers",
     "Storage_Streams",
     "UI_ViewManagement",

@@ -637,6 +637,11 @@ impl Store {
                 {
                     return Some(uri);
                 }
+                if meta.kind == super::media::MediaKind::Video
+                    && let Some(uri) = super::media::cached_video_hq_thumb_uri(&meta.cache_key)
+                {
+                    return Some(uri);
+                }
                 if let Some(thumb) = meta.jpeg_thumbnail.as_deref()
                     && let Some(uri) = super::media::ensure_thumbnail_uri(&meta.cache_key, thumb)
                 {
@@ -674,10 +679,11 @@ impl Store {
             });
         }
         if quoted_media_type == "video" {
-            return meta
-                .jpeg_thumbnail
-                .as_deref()
-                .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b));
+            return super::media::cached_video_hq_thumb_uri(&meta.cache_key).or_else(|| {
+                meta.jpeg_thumbnail
+                    .as_deref()
+                    .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
+            });
         }
         None
     }
@@ -902,6 +908,12 @@ impl Store {
                     };
                     let thumb_uri = if meta.is_view_once {
                         None
+                    } else if meta.kind == super::media::MediaKind::Video {
+                        super::media::cached_video_hq_thumb_uri(&meta.cache_key).or_else(|| {
+                            meta.jpeg_thumbnail.as_deref().and_then(|b| {
+                                super::media::ensure_thumbnail_uri(&meta.cache_key, b)
+                            })
+                        })
                     } else {
                         meta.jpeg_thumbnail
                             .as_deref()

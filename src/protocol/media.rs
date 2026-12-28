@@ -13,6 +13,7 @@ const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_THUMB_BYTES: usize = 512 * 1024;
+const MAX_VIDEO_HQ_THUMB_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_MEDIA: usize = 4;
 const MEDIA_MAX_ATTEMPTS: u32 = 2;
 const MAX_MEDIA_URI_CACHE: usize = 4096;
@@ -23,6 +24,8 @@ static AUDIOS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static THUMBS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static MEDIA_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static THUMB_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+static VIDEO_HQ_THUMB_URI_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> =
+    OnceLock::new();
 static VIDEO_CODEC_SUPPORT: OnceLock<VideoCodecSupport> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -245,6 +248,116 @@ fn thumb_uri_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
     THUMB_URI_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn video_hq_thumb_uri_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
+    VIDEO_HQ_THUMB_URI_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn local_path_from_file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .strip_prefix("file:///")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    let mut decoded: Vec<u8> = Vec::with_capacity(rest.len());
+    let bytes = rest.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = (bytes[index] == b'%')
+            .then(|| rest.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match escape {
+            Some(value) => {
+                decoded.push(value);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?.replace('/', "\\");
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+pub fn video_hq_thumb_path(cache_key: &str) -> PathBuf {
+    thumbs_dir().join(format!("{cache_key}_hq.jpg"))
+}
+
+pub fn cached_video_hq_thumb_uri(cache_key: &str) -> Option<String> {
+    if cache_key.is_empty() {
+        return None;
+    }
+    if let Ok(cache) = video_hq_thumb_uri_cache().read()
+        && let Some(cached) = cache.get(cache_key)
+    {
+        return cached.clone();
+    }
+    let uri = non_empty_file_uri(video_hq_thumb_path(cache_key));
+    if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
+        if cache.len() >= MAX_MEDIA_URI_CACHE {
+            cache.clear();
+        }
+        cache.insert(cache_key.to_string(), uri.clone());
+    }
+    uri
+}
+
+pub fn extract_video_hq_thumbnail(cache_key: &str, video_path: &Path) -> Option<String> {
+    use windows::Storage::FileProperties::{ThumbnailMode, ThumbnailOptions, ThumbnailType};
+    use windows::Storage::StorageFile;
+    use windows::Storage::Streams::DataReader;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::core::HSTRING;
+
+    if cache_key.is_empty() {
+        return None;
+    }
+    if let Some(existing) = cached_video_hq_thumb_uri(cache_key) {
+        return Some(existing);
+    }
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(video_path.as_os_str()))
+        .ok()?
+        .join()
+        .ok()?;
+    let thumb = file
+        .GetThumbnailAsync(
+            ThumbnailMode::VideosView,
+            640,
+            ThumbnailOptions::ResizeThumbnail,
+        )
+        .ok()?
+        .join()
+        .ok()?;
+    if thumb.Type().ok()? != ThumbnailType::Image {
+        return None;
+    }
+    let size = thumb.Size().ok()?;
+    if size == 0 || (size as usize) > MAX_VIDEO_HQ_THUMB_BYTES {
+        return None;
+    }
+    let stream = thumb.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    let path = video_hq_thumb_path(cache_key);
+    write_file_atomic(&path, &bytes).ok()?;
+    let uri = format_file_uri(&path);
+    if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
+        if cache.len() >= MAX_MEDIA_URI_CACHE {
+            cache.clear();
+        }
+        cache.insert(cache_key.to_string(), Some(uri.clone()));
+    }
+    Some(uri)
+}
+
 fn safe_media_stem(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -403,6 +516,12 @@ pub fn remove_cached_media_for_proto(message_id: &str, media_type: &str, raw_pro
             let _ = std::fs::remove_file(dir.join(format!("{key}.{ext}")));
         }
         invalidate_media_uri(meta.kind, key);
+        if meta.kind == MediaKind::Video {
+            let _ = std::fs::remove_file(video_hq_thumb_path(key));
+            if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
+                cache.remove(key);
+            }
+        }
     }
 }
 
@@ -437,6 +556,9 @@ pub fn clear_media_cache() {
         cache.clear();
     }
     if let Ok(mut cache) = thumb_uri_cache().write() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
         cache.clear();
     }
     for dir in [images_dir(), videos_dir(), audios_dir(), thumbs_dir()] {
@@ -772,6 +894,7 @@ pub async fn fetch_media_to_cache(
                 .await;
                 return MediaOutcome::Failed;
             };
+            let hq_key = meta.cache_key.clone();
             let saved_uri = tokio::task::spawn_blocking(move || {
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
                 drop(file);
@@ -783,6 +906,7 @@ pub async fn fetch_media_to_cache(
                     let _ = std::fs::remove_file(&tmp_path);
                     return None;
                 }
+                let _ = extract_video_hq_thumbnail(&hq_key, &final_path);
                 Some(format_file_uri(&final_path))
             })
             .await
@@ -897,6 +1021,33 @@ mod tests {
         assert_eq!(vmeta.duration_secs, Some(65));
         assert!(vmeta.is_gif);
         assert!(!vmeta.is_view_once);
+    }
+
+    #[test]
+    fn video_hq_thumb_cache_reads_and_cleans_hq_file() {
+        let key = format!("test_hq_thumb_{}", std::process::id());
+        let hq_path = video_hq_thumb_path(&key);
+        let _ = std::fs::remove_file(&hq_path);
+        if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
+            cache.remove(&key);
+        }
+        assert_eq!(cached_video_hq_thumb_uri(&key), None);
+
+        std::fs::write(&hq_path, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        if let Ok(mut cache) = video_hq_thumb_uri_cache().write() {
+            cache.remove(&key);
+        }
+        let uri = cached_video_hq_thumb_uri(&key);
+        assert!(uri.as_deref().is_some_and(|u| u.ends_with("_hq.jpg")));
+
+        let mut vid = wa::message::VideoMessage::default();
+        vid.mimetype = Some("video/mp4".to_string());
+        let mut msg = wa::Message::default();
+        msg.video_message = Some(vid).into();
+        let raw = msg.try_encode_to_vec().unwrap();
+        remove_cached_media_for_proto(&key, "video", &raw);
+        assert!(!hq_path.exists());
+        assert_eq!(cached_video_hq_thumb_uri(&key), None);
     }
 
     #[test]
