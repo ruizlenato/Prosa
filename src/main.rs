@@ -249,12 +249,29 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
+                        let messages_len = messages.len();
                         self.messages = wrap_messages(messages);
-                        self.messages_chat_jid = Some(jid);
+                        self.messages_chat_jid = Some(jid.clone());
                         self.older_available = older_available;
                         self.jump_seq = self.jump_seq.wrapping_add(1);
-                        self.jump_request = Some((self.jump_seq, target_id));
+                        self.jump_request = Some((self.jump_seq, target_id.clone()));
                         messages_changed = true;
+                        tracing::info!(
+                            chat_jid = %jid,
+                            target_id = %target_id,
+                            messages_len,
+                            jump_seq = self.jump_seq,
+                            "jump to message ready applied"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event_jid = %jid,
+                            selected_jid = ?self.selected_chat_jid,
+                            event_generation = generation,
+                            current_generation = self.chat_open_generation,
+                            target_id = %target_id,
+                            "jump to message ready ignored due to chat or generation mismatch"
+                        );
                     }
                 }
                 BackendEvent::ChatCanonicalized { from, to } => {
@@ -380,7 +397,16 @@ impl Component for ProsaApp {
                 }
             }
             Message::JumpToMessage(jid, target_id) => {
-                if self.messages.iter().any(|m| m.id == target_id) {
+                let in_memory = self.messages.iter().any(|m| m.id == target_id);
+                tracing::info!(
+                    chat_jid = %jid,
+                    target_id = %target_id,
+                    in_memory,
+                    loaded_count = self.messages.len(),
+                    generation = self.chat_open_generation,
+                    "jump to message requested"
+                );
+                if in_memory {
                     self.jump_seq = self.jump_seq.wrapping_add(1);
                     self.jump_request = Some((self.jump_seq, target_id));
                 } else {

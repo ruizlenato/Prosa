@@ -3369,18 +3369,34 @@ impl Worker {
 
     fn handle_jump_to_message(&mut self, jid: String, target_id: String, generation: u64) {
         let Some(ref store) = self.store else {
+            tracing::warn!(chat_jid = %jid, target_id = %target_id, "jump skipped: no store");
             return;
         };
         let Some(ref mut open) = self.open_chat else {
+            tracing::warn!(chat_jid = %jid, target_id = %target_id, "jump skipped: no open_chat");
             return;
         };
         let canonical = self.lid_dir.canonical_str(&open.jid);
         if open.generation != generation
             || (canonical != jid && open.jid != jid && canonical != self.lid_dir.canonical_str(&jid))
         {
+            tracing::warn!(
+                request_jid = %jid,
+                open_jid = %open.jid,
+                canonical = %canonical,
+                request_generation = generation,
+                open_generation = open.generation,
+                target_id = %target_id,
+                "jump skipped: generation or jid mismatch"
+            );
             return;
         }
         let Some(needed) = store.count_messages_from_target(&canonical, &target_id) else {
+            tracing::warn!(
+                chat_jid = %canonical,
+                target_id = %target_id,
+                "jump skipped: target not found in sqlite store"
+            );
             return;
         };
         open.loaded_limit = open.loaded_limit.max(needed);
@@ -3395,6 +3411,14 @@ impl Worker {
             .collect();
         self.enqueue_auto_images(&messages);
         self.stamp_media_downloading(&mut messages);
+        tracing::info!(
+            chat_jid = %canonical,
+            target_id = %target_id,
+            needed,
+            loaded_limit,
+            messages_len = messages.len(),
+            "emitting jump to message ready"
+        );
         self.emit(BackendEvent::JumpToMessageReady {
             jid: canonical,
             generation,

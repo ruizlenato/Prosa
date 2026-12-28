@@ -416,21 +416,34 @@ fn quote_sender_label(quoted: &QuotedMessage) -> Option<String> {
 }
 
 fn quote_preview_text(quoted: &QuotedMessage) -> String {
-    let collapsed = quoted
+    let normalized = quoted
         .text_content
         .as_deref()
-        .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|raw| {
+            let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+            let mut lines: Vec<String> = unified
+                .split('\n')
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            while lines.first().is_some_and(String::is_empty) {
+                lines.remove(0);
+            }
+            while lines.last().is_some_and(String::is_empty) {
+                lines.pop();
+            }
+            lines.join("\n")
+        })
         .filter(|s| !s.is_empty());
     let has_media = !quoted.media_type.is_empty()
         && quoted.media_type != "text"
         && quoted.media_type != "unknown";
     if has_media {
         let label = media_label(&quoted.media_type);
-        match collapsed {
+        match normalized {
             Some(caption) => format!("{label} {caption}"),
             None => label.to_string(),
         }
-    } else if let Some(text) = collapsed {
+    } else if let Some(text) = normalized {
         text
     } else {
         "Message".to_string()
@@ -747,7 +760,22 @@ fn build_quoted_card(
         let on_jump = actions.on_jump_to_quote.clone();
         card = card.on_pointer_pressed(move |info: PointerEventInfo| {
             if is_primary_press(&info) {
+                tracing::info!(
+                    chat_jid = %jid,
+                    target_id = %target_id,
+                    "quote card clicked"
+                );
                 on_jump.call((jid.clone(), target_id.clone()));
+            }
+        });
+    } else {
+        let jid = chat_jid.to_string();
+        card = card.on_pointer_pressed(move |info: PointerEventInfo| {
+            if is_primary_press(&info) {
+                tracing::warn!(
+                    chat_jid = %jid,
+                    "quote card clicked with empty target message_id"
+                );
             }
         });
     }
@@ -2002,6 +2030,7 @@ enum MessageListMessage {
     OpenReady,
     RevealTimeout,
     JumpReady,
+    JumpLayoutTimeout,
     LoadOlder(String),
     LoadOlderTimeout,
     JumpToQuote(String, String),
@@ -2633,6 +2662,7 @@ struct MessageList {
     last_jump_seq: u64,
     pending_jump_id: Option<String>,
     jump_needs_layout: bool,
+    _jump_layout_timer: Option<ComponentTimer>,
     last_message_count: usize,
     highlighted_id: Option<String>,
     _highlight_timer: Option<ComponentTimer>,
@@ -2770,12 +2800,20 @@ impl MessageList {
     }
 
     fn try_jump_to_target(&mut self, input: &MessageListProps) {
-        if self.jump_needs_layout || self.metrics.viewport_height <= 0.0 || self.metrics.extent_height <= 0.0 {
-            return;
-        }
         let Some(ref target_id) = self.pending_jump_id else {
             return;
         };
+        if self.jump_needs_layout || self.metrics.viewport_height <= 0.0 || self.metrics.extent_height <= 0.0 {
+            tracing::info!(
+                chat_jid = %self.chat_jid,
+                target_id = %target_id,
+                jump_needs_layout = self.jump_needs_layout,
+                extent_height = self.metrics.extent_height,
+                viewport_height = self.metrics.viewport_height,
+                "jump to target deferred"
+            );
+            return;
+        }
         let Some(target_y) = estimate_message_scroll_offset(
             &input.messages,
             target_id,
@@ -2783,12 +2821,27 @@ impl MessageList {
             self.metrics.extent_height,
             self.metrics.viewport_height,
         ) else {
+            tracing::warn!(
+                chat_jid = %self.chat_jid,
+                target_id = %target_id,
+                messages_len = input.messages.len(),
+                "jump to target offset not found"
+            );
             self.pending_jump_id = None;
             return;
         };
         let accepted = self
             .scroll_view
             .request_scroll_to(0.0, target_y, true, |_| {});
+        tracing::info!(
+            chat_jid = %self.chat_jid,
+            target_id = %target_id,
+            target_y,
+            extent_height = self.metrics.extent_height,
+            viewport_height = self.metrics.viewport_height,
+            accepted,
+            "jump to target scroll requested"
+        );
         if accepted {
             self.pending_jump_id = None;
         }
@@ -2847,6 +2900,7 @@ impl Component for MessageList {
             last_jump_seq: input.jump_request.as_ref().map_or(0, |(seq, _)| *seq),
             pending_jump_id: None,
             jump_needs_layout: false,
+            _jump_layout_timer: None,
             last_message_count: input.messages.len(),
             highlighted_id: None,
             _highlight_timer: None,
@@ -2879,6 +2933,7 @@ impl Component for MessageList {
             self.pending_prepend = None;
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
+            self._jump_layout_timer = None;
             self.highlighted_id = None;
             self._highlight_timer = None;
             self.last_message_count = input.messages.len();
@@ -2923,6 +2978,7 @@ impl Component for MessageList {
             self.pending_prepend = None;
             self.pending_jump_id = None;
             self.jump_needs_layout = false;
+            self._jump_layout_timer = None;
             self.highlighted_id = None;
             self._highlight_timer = None;
         }
@@ -2954,10 +3010,27 @@ impl Component for MessageList {
             self._reveal_timer = None;
             self.jump_needs_layout =
                 input.messages.len() != self.last_message_count && self.metrics.extent_height > 0.0;
+            self._jump_layout_timer = self.jump_needs_layout.then(|| {
+                context.set_timeout(
+                    Duration::from_millis(250),
+                    MessageListMessage::JumpLayoutTimeout,
+                )
+            });
             self.pending_jump_id = Some(target_id.clone());
             self.highlighted_id = Some(target_id.clone());
             self._highlight_timer = Some(
                 context.set_timeout(Duration::from_millis(1800), MessageListMessage::ClearHighlight),
+            );
+            tracing::info!(
+                chat_jid = %self.chat_jid,
+                seq,
+                target_id = %target_id,
+                messages_len = input.messages.len(),
+                last_message_count = self.last_message_count,
+                jump_needs_layout = self.jump_needs_layout,
+                extent_height = self.metrics.extent_height,
+                viewport_height = self.metrics.viewport_height,
+                "jump request latched"
             );
         }
         self.last_message_count = input.messages.len();
@@ -2970,6 +3043,7 @@ impl Component for MessageList {
             MessageListMessage::View(metrics) => {
                 if self.jump_needs_layout && (metrics.extent_height - self.metrics.extent_height).abs() > 1.0 {
                     self.jump_needs_layout = false;
+                    self._jump_layout_timer = None;
                 }
                 self.metrics = metrics;
             }
@@ -2979,6 +3053,19 @@ impl Component for MessageList {
                 self._reveal_timer = None;
             }
             MessageListMessage::JumpReady => {}
+            MessageListMessage::JumpLayoutTimeout => {
+                if self.jump_needs_layout {
+                    tracing::warn!(
+                        chat_jid = %self.chat_jid,
+                        pending_jump_id = ?self.pending_jump_id,
+                        extent_height = self.metrics.extent_height,
+                        viewport_height = self.metrics.viewport_height,
+                        "jump layout timeout fired before extent_height changed"
+                    );
+                    self.jump_needs_layout = false;
+                }
+                self._jump_layout_timer = None;
+            }
             MessageListMessage::LoadOlder(_jid) => {
                 self.request_load_older(context.input(), context);
             }
@@ -3567,7 +3654,7 @@ impl Component for MessageComposer {
             text_children.push(KeyedView::new(
                 "reply-preview",
                 TextBlock::new()
-                    .text(&quote_preview_text(reply))
+                    .text(&quote_preview_text(reply).replace('\n', " "))
                     .font_size(12.5)
                     .foreground(quote_text_color(scheme))
                     .max_lines(1)
@@ -4078,6 +4165,21 @@ mod tests {
     }
 
     #[test]
+    fn quote_preview_preserves_line_breaks() {
+        let quoted = QuotedMessage {
+            message_id: "q-multiline".to_string(),
+            sender_jid: "5591999999999@s.whatsapp.net".to_string(),
+            sender_name: "Fernanda".to_string(),
+            sender_saved: false,
+            is_from_me: false,
+            text_content: Some("\n  1.10 x 0.80\r\nFaço   35.00 cada ok\n\n".to_string()),
+            media_type: "text".to_string(),
+            thumb_uri: None,
+        };
+        assert_eq!(quote_preview_text(&quoted), "1.10 x 0.80\nFaço 35.00 cada ok");
+    }
+
+    #[test]
     fn quote_sender_and_preview_never_leak_lid() {
         let self_quote = QuotedMessage {
             message_id: "q1".to_string(),
@@ -4090,7 +4192,7 @@ mod tests {
             thumb_uri: None,
         };
         assert_eq!(quote_sender_label(&self_quote).as_deref(), Some("You"));
-        assert_eq!(quote_preview_text(&self_quote), "line1 line2 line3");
+        assert_eq!(quote_preview_text(&self_quote), "line1\nline2 line3");
 
         let unsaved = QuotedMessage {
             message_id: "q2".to_string(),
