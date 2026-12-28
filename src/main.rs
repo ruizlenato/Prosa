@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use protocol::models::{
-    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, TypingParticipant,
+    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, StatusGroup, TypingParticipant,
 };
 use protocol::{BackendEvent, BackendHandle, Command, LinkStatus};
 use windows_reactor::*;
@@ -53,6 +53,13 @@ enum Message {
     OpenMedia(String),
     CloseMedia,
     SelectMedia(String),
+    OpenStatusViewer(String, usize),
+    CloseStatusViewer,
+    NavigateStatusViewer(String, usize),
+    MarkStatusViewed(String, String),
+    LikeStatus(String, String, bool),
+    ReplyToStatus(String, String, String),
+    DownloadStatusMedia(String),
 }
 
 struct ProsaApp {
@@ -67,6 +74,7 @@ struct ProsaApp {
     sync_completed_count: i32,
     chat_list: Arc<[ChatListItem]>,
     channel_list: Arc<[ChatListItem]>,
+    status_groups: Arc<[StatusGroup]>,
     typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     profile_picture_url: Option<String>,
     messages: Arc<[Arc<MessageItem>]>,
@@ -81,6 +89,8 @@ struct ProsaApp {
     render_gen: u64,
     lightbox_message_id: Option<String>,
     lightbox_items: Arc<[screens::lightbox::LightboxItem]>,
+    active_status_viewer: Option<(String, usize)>,
+    status_viewer_keys: screens::status_viewer::StatusViewerKeyBridge,
 }
 
 fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<ProsaApp>) {
@@ -118,12 +128,14 @@ impl ProsaApp {
                         self.qr_image_path = None;
                         self.profile_picture_url = None;
                         self.chat_list = Arc::from([]);
+                        self.status_groups = Arc::from([]);
                         self.typing_by_chat = Arc::new(HashMap::new());
                         self.messages = Arc::from([]);
                         self.messages_chat_jid = None;
                         self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
                         self.lightbox_items = Arc::from([]);
+                        self.active_status_viewer = None;
                     }
                     LinkStatus::Starting | LinkStatus::Connecting => {
                         self.error = None;
@@ -158,11 +170,16 @@ impl ProsaApp {
                         self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
                         self.lightbox_items = Arc::from([]);
+                        self.status_groups = Arc::from([]);
+                        self.active_status_viewer = None;
                         self.screen = AppScreen::Welcome;
                     }
                 },
                 BackendEvent::ChatsUpdated(chats) => {
                     self.chat_list = Arc::from(chats);
+                }
+                BackendEvent::StatusesUpdated(groups) => {
+                    self.status_groups = Arc::from(groups);
                 }
                 BackendEvent::ProfilePictureUpdated(uri) => {
                     self.profile_picture_url = uri;
@@ -300,6 +317,7 @@ impl Component for ProsaApp {
             sync_completed_count: 0,
             chat_list: Arc::from([]),
             channel_list: Arc::from([]),
+            status_groups: Arc::from([]),
             typing_by_chat: Arc::new(HashMap::new()),
             profile_picture_url: None,
             messages: Arc::from([]),
@@ -314,6 +332,8 @@ impl Component for ProsaApp {
             render_gen: 0,
             lightbox_message_id: None,
             lightbox_items: Arc::from([]),
+            active_status_viewer: None,
+            status_viewer_keys: screens::status_viewer::StatusViewerKeyBridge::default(),
         }
     }
 
@@ -406,6 +426,40 @@ impl Component for ProsaApp {
                     self.lightbox_message_id = Some(message_id);
                 }
             }
+            Message::OpenStatusViewer(sender, index) => {
+                self.lightbox_message_id = None;
+                self.lightbox_items = Arc::from([]);
+                self.active_status_viewer = Some((sender, index));
+            }
+            Message::CloseStatusViewer => {
+                self.active_status_viewer = None;
+            }
+            Message::NavigateStatusViewer(sender, index) => {
+                self.active_status_viewer = Some((sender, index));
+            }
+            Message::MarkStatusViewed(sender_jid, status_id) => {
+                self.backend.send(Command::MarkStatusViewed {
+                    status_id,
+                    sender_jid,
+                });
+            }
+            Message::LikeStatus(sender_jid, status_id, liked) => {
+                self.backend.send(Command::LikeStatus {
+                    status_id,
+                    sender_jid,
+                    liked,
+                });
+            }
+            Message::ReplyToStatus(sender_jid, status_id, text) => {
+                self.backend.send(Command::ReplyToStatus {
+                    status_id,
+                    sender_jid,
+                    text,
+                });
+            }
+            Message::DownloadStatusMedia(status_id) => {
+                self.backend.send(Command::DownloadStatusMedia { status_id });
+            }
         }
     }
 
@@ -484,9 +538,12 @@ impl Component for ProsaApp {
                 let dismiss_error_cb = context.message(Message::DismissError);
                 let open_media_cb = context.callback(Message::OpenMedia);
                 let close_media_cb = context.message(Message::CloseMedia);
+                let open_status_cb = context
+                    .callback(|(sender, index)| Message::OpenStatusViewer(sender, index));
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
                     channel_list: Arc::clone(&self.channel_list),
+                    status_groups: Arc::clone(&self.status_groups),
                     typing_by_chat: Arc::clone(&self.typing_by_chat),
                     profile_picture_url: self.profile_picture_url.clone(),
                     render_gen: self.render_gen,
@@ -510,6 +567,7 @@ impl Component for ProsaApp {
                     on_left_panel_ratio_changed: ratio_cb,
                     on_open_media: open_media_cb,
                     on_close_media: close_media_cb,
+                    on_open_status: open_status_cb,
                 })
             }
         };
@@ -548,11 +606,49 @@ impl Component for ProsaApp {
                 Border::new().grid_row(0).grid_row_span(2).content(overlay),
             ));
         }
+        if is_main
+            && let Some((sender_jid, item_index)) = &self.active_status_viewer
+        {
+            let overlay = View::component::<screens::status_viewer::StatusViewerOverlay>(
+                screens::status_viewer::StatusViewerProps {
+                    groups: Arc::clone(&self.status_groups),
+                    sender_jid: sender_jid.clone(),
+                    item_index: *item_index,
+                    profile_picture_url: self.profile_picture_url.clone(),
+                    key_bridge: self.status_viewer_keys.clone(),
+                    on_close: context.message(Message::CloseStatusViewer),
+                    on_navigate: context
+                        .callback(|(sender, index)| Message::NavigateStatusViewer(sender, index)),
+                    on_mark_viewed: context
+                        .callback(|(sender, id)| Message::MarkStatusViewed(sender, id)),
+                    on_like_status: context.callback(|(sender, id, liked)| {
+                        Message::LikeStatus(sender, id, liked)
+                    }),
+                    on_reply_status: context.callback(|(sender, id, text)| {
+                        Message::ReplyToStatus(sender, id, text)
+                    }),
+                    on_download_media: context.callback(Message::DownloadStatusMedia),
+                },
+            );
+            root_children.push(KeyedView::new(
+                "status-viewer",
+                Border::new().grid_row(0).grid_row_span(2).content(overlay),
+            ));
+        }
 
-        Grid::new()
-            .rows([GridLength::Auto, GridLength::STAR])
-            .background(screens::main_background(self.scheme))
-            .keyed_children(root_children)
+        let status_keys = self.status_viewer_keys.clone();
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+                status_keys.handle_key(info)
+            }))
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR])
+                    .background(screens::main_background(self.scheme))
+                    .keyed_children(root_children),
+            )
             .into()
     }
 }

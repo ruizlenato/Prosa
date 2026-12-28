@@ -1,6 +1,6 @@
 use crate::components::assets::default_avatar_uri;
 use crate::protocol::models::{
-    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, TypingParticipant,
+    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, StatusGroup, TypingParticipant,
     selection_can_revoke_for_everyone,
 };
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::screens::chat_detail;
 use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
+use crate::screens::status;
 use crate::screens::{
     badge_fill, badge_text, chat_canvas_background, layer_fill, secondary_text,
 };
@@ -24,6 +25,7 @@ const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
 pub struct HomeProps {
     pub chat_list: Arc<[ChatListItem]>,
     pub channel_list: Arc<[ChatListItem]>,
+    pub status_groups: Arc<[StatusGroup]>,
     pub typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     pub profile_picture_url: Option<String>,
     pub render_gen: u64,
@@ -47,6 +49,7 @@ pub struct HomeProps {
     pub on_left_panel_ratio_changed: Callback<f64>,
     pub on_open_media: Callback<String>,
     pub on_close_media: Callback<()>,
+    pub on_open_status: Callback<(String, usize)>,
 }
 
 impl PartialEq for HomeProps {
@@ -54,6 +57,8 @@ impl PartialEq for HomeProps {
         (Arc::ptr_eq(&self.chat_list, &other.chat_list) || self.chat_list == other.chat_list)
             && (Arc::ptr_eq(&self.channel_list, &other.channel_list)
                 || self.channel_list == other.channel_list)
+            && (Arc::ptr_eq(&self.status_groups, &other.status_groups)
+                || self.status_groups == other.status_groups)
             && (Arc::ptr_eq(&self.typing_by_chat, &other.typing_by_chat)
                 || self.typing_by_chat == other.typing_by_chat)
             && self.profile_picture_url == other.profile_picture_url
@@ -77,6 +82,7 @@ pub enum HomeMessage {
     NavSelected(Option<String>),
     SearchChanged(String),
     SelectChat(String),
+    OpenStatus(String, usize),
     OpenMedia(String),
     PanelMetrics(ScrollViewMetrics),
     DragStart,
@@ -118,6 +124,7 @@ pub struct HomeScreen {
     on_left_panel_ratio_changed: Callback<f64>,
     on_open_media: Callback<String>,
     on_close_media: Callback<()>,
+    on_open_status: Callback<(String, usize)>,
 }
 
 impl HomeScreen {
@@ -159,6 +166,7 @@ impl Component for HomeScreen {
             on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
             on_open_media: input.on_open_media.clone(),
             on_close_media: input.on_close_media.clone(),
+            on_open_status: input.on_open_status.clone(),
         }
     }
 
@@ -167,6 +175,7 @@ impl Component for HomeScreen {
         self.on_left_panel_ratio_changed = input.on_left_panel_ratio_changed.clone();
         self.on_open_media = input.on_open_media.clone();
         self.on_close_media = input.on_close_media.clone();
+        self.on_open_status = input.on_open_status.clone();
         if !self.is_dragging {
             self.left_panel_ratio = input.left_panel_ratio;
         }
@@ -204,6 +213,9 @@ impl Component for HomeScreen {
                 self.composer_focused.store(false, Ordering::Release);
                 self.cancel_selection();
                 (self.on_chat_selected).call(jid);
+            }
+            HomeMessage::OpenStatus(sender, index) => {
+                (self.on_open_status).call((sender, index));
             }
             HomeMessage::OpenMedia(message_id) => {
                 (self.on_open_media).call(message_id);
@@ -340,6 +352,16 @@ impl Component for HomeScreen {
             } else {
                 unread_total.to_string()
             })
+        } else {
+            None
+        };
+        let unviewed_status_contacts = input
+            .status_groups
+            .iter()
+            .filter(|g| !g.is_from_me && g.unviewed_count > 0)
+            .count();
+        let status_badge = if unviewed_status_contacts > 0 {
+            Some(unviewed_status_contacts.to_string())
         } else {
             None
         };
@@ -553,6 +575,23 @@ impl Component for HomeScreen {
                 (chat_list_panel, splitter, chat_detail),
                 context,
             )
+        } else if self.selected_nav == "status" {
+            let on_open_status =
+                context.callback(|(sender, index)| HomeMessage::OpenStatus(sender, index));
+            let list_panel = status::status_list_panel(
+                &input.status_groups,
+                input.profile_picture_url.as_deref(),
+                scheme,
+                &on_open_status,
+            );
+            let detail_panel = status::status_detail_panel(scheme);
+            let splitter = panel_splitter(scheme, self.splitter_hovered, self.is_dragging, context);
+            split_grid(
+                left_width,
+                &self.panel_probe,
+                (list_panel, splitter, detail_panel),
+                context,
+            )
         } else {
             Border::new()
                 .background(chat_canvas_background(scheme))
@@ -604,6 +643,17 @@ impl Component for HomeScreen {
                                 Symbol::Message,
                                 self.selected_nav == "chats",
                                 chats_badge.as_deref(),
+                                scheme,
+                            ),
+                        ),
+                        KeyedView::new(
+                            "status",
+                            nav_item(
+                                "Status",
+                                "status",
+                                Icon::path(status::STATUS_ICON_PATH),
+                                self.selected_nav == "status",
+                                status_badge.as_deref(),
                                 scheme,
                             ),
                         ),
@@ -811,7 +861,7 @@ fn split_grid(
 fn nav_item(
     label: &str,
     tag: &str,
-    icon: Symbol,
+    icon: impl Into<Icon>,
     selected: bool,
     badge: Option<&str>,
     scheme: ColorScheme,

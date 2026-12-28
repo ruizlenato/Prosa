@@ -129,7 +129,7 @@ pub enum LightboxMessage {
     Noop,
 }
 
-pub struct SendHostEvent(CompositionHostEvent);
+pub(crate) struct SendHostEvent(pub(crate) CompositionHostEvent);
 
 // `observe_composition_host` invokes its callback and delivers via `LocalSender` on the UI thread.
 unsafe impl Send for SendHostEvent {}
@@ -2027,7 +2027,7 @@ fn save_to_destination(
         .map(|_| SAVE_FAILED.to_string())
 }
 
-fn start_source(player: &MediaPlayer, uri: &str) -> bool {
+pub(crate) fn start_source(player: &MediaPlayer, uri: &str) -> bool {
     match Uri::CreateUri(&HSTRING::from(uri)).and_then(|uri| MediaSource::CreateFromUri(&uri)) {
         Ok(source) if player.SetSource(&source).is_ok() => {
             let _ = player.Play();
@@ -2037,7 +2037,7 @@ fn start_source(player: &MediaPlayer, uri: &str) -> bool {
     }
 }
 
-fn create_d3d_d2d_devices() -> windows::core::Result<(ID3D11Device, ID2D1Device)> {
+pub(crate) fn create_d3d_d2d_devices() -> windows::core::Result<(ID3D11Device, ID2D1Device)> {
     let mut device: Option<ID3D11Device> = None;
     let hw = unsafe {
         D3D11CreateDevice(

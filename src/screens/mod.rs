@@ -5,6 +5,8 @@ pub mod home;
 pub mod lightbox;
 pub mod loading;
 pub mod login;
+pub mod status;
+pub mod status_viewer;
 pub mod wallpaper;
 pub mod welcome;
 
