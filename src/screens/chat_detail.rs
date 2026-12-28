@@ -1890,6 +1890,7 @@ impl PartialEq for MessageListProps {
 enum MessageListMessage {
     View(ScrollViewMetrics),
     OpenReady,
+    RevealTimeout,
     JumpReady,
     LoadOlder(String),
     LoadOlderTimeout,
@@ -2432,6 +2433,8 @@ struct MessageList {
     scroll_request: Option<u64>,
     pending_open: bool,
     open_ready: bool,
+    hide_until_scrolled: bool,
+    _reveal_timer: Option<ComponentTimer>,
     loading_older: bool,
     last_first_message_id: Option<String>,
     last_newest_message_id: Option<String>,
@@ -2560,6 +2563,8 @@ impl MessageList {
         if self.metrics.vertical_offset >= max_offset - 1.0 {
             self.pending_open = false;
             self.open_ready = false;
+            self.hide_until_scrolled = false;
+            self._reveal_timer = None;
             return;
         }
         let _ = self
@@ -2694,6 +2699,10 @@ impl Component for MessageList {
             open_generation: input.open_generation,
             pending_open: scroll_request.is_some(),
             open_ready: false,
+            hide_until_scrolled: scroll_request.is_some(),
+            _reveal_timer: scroll_request.map(|_| {
+                context.set_timeout(Duration::from_millis(180), MessageListMessage::RevealTimeout)
+            }),
             loading_older: false,
             last_first_message_id: input.messages.first().map(|m| m.id.clone()),
             last_newest_message_id: input.messages.last().map(|m| m.id.clone()),
@@ -2729,6 +2738,8 @@ impl Component for MessageList {
             self.scroll_request = None;
             self.pending_open = false;
             self.open_ready = false;
+            self.hide_until_scrolled = true;
+            self._reveal_timer = None;
             self.loading_older = false;
             self._load_older_timer = None;
             self.last_first_message_id = input.messages.first().map(|m| m.id.clone());
@@ -2769,6 +2780,10 @@ impl Component for MessageList {
             self.scroll_request = (!input.messages.is_empty()).then_some(input.open_generation);
             self.pending_open = self.scroll_request.is_some();
             self.open_ready = false;
+            self.hide_until_scrolled = self.pending_open;
+            self._reveal_timer = self.pending_open.then(|| {
+                context.set_timeout(Duration::from_millis(180), MessageListMessage::RevealTimeout)
+            });
             self.loading_older = false;
             self._load_older_timer = None;
             self.last_first_message_id = input.messages.first().map(|m| m.id.clone());
@@ -2803,6 +2818,8 @@ impl Component for MessageList {
         {
             self.last_jump_seq = *seq;
             self.pending_open = false;
+            self.hide_until_scrolled = false;
+            self._reveal_timer = None;
             self.jump_needs_layout =
                 input.messages.len() != self.last_message_count && self.metrics.extent_height > 0.0;
             self.pending_jump_id = Some(target_id.clone());
@@ -2825,6 +2842,10 @@ impl Component for MessageList {
                 self.metrics = metrics;
             }
             MessageListMessage::OpenReady => self.open_ready = true,
+            MessageListMessage::RevealTimeout => {
+                self.hide_until_scrolled = false;
+                self._reveal_timer = None;
+            }
             MessageListMessage::JumpReady => {}
             MessageListMessage::LoadOlder(_jid) => {
                 self.request_load_older(context.input(), context);
@@ -3165,6 +3186,7 @@ impl Component for MessageList {
             Border::new()
                 .background(Color::transparent())
                 .grid_row(1)
+                .opacity(if self.hide_until_scrolled { 0.0 } else { 1.0 })
                 .content(
                     ScrollView::new()
                         .element_ref(&self.scroll_view)
