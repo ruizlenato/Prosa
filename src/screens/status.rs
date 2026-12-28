@@ -1,24 +1,21 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::f64::consts::TAU;
+use std::fmt::Write;
+use std::sync::Arc;
 
 use windows_reactor::*;
 
 use crate::components::assets::default_avatar_uri;
-use crate::protocol::media::format_file_uri;
 use crate::protocol::models::StatusGroup;
 use crate::screens::chat_row::avatar_placeholder;
 use crate::screens::{
-    chat_canvas_background, chat_list_background, contact_display_title, image, secondary_text,
-    subtle_fill,
+    chat_canvas_background, chat_list_background, contact_display_title, secondary_text, subtle_fill,
 };
 
 const DEFAULT_STATUS_BG: u32 = 0xFF1B_8755;
 const RING_OUTER_SIZE: f64 = 48.0;
-const RING_PIXEL_SCALE: u32 = 3;
+const RING_RADIUS: f64 = RING_OUTER_SIZE / 2.0 - 1.5;
 const RING_STROKE_DIP: f64 = 2.5;
 pub(crate) const STATUS_ICON_PATH: &str = "F0 M2.05,2.65 A8,8 0 0 1 13.95,2.65 L12.98,3.52 A6.7,6.7 0 0 0 3.02,3.52 Z M15.61,5.53 A8,8 0 0 1 9.66,15.82 L9.39,14.55 A6.7,6.7 0 0 0 14.37,5.93 Z M6.34,15.82 A8,8 0 0 1 0.39,5.53 L1.63,5.93 A6.7,6.7 0 0 0 6.61,14.55 Z M8,3.4 A4.6,4.6 0 1 1 7.99,3.4 Z M8,4.7 A3.3,3.3 0 1 1 7.99,4.7 Z";
-
-static RING_URI_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 pub(crate) fn status_bg_color(bg_argb: Option<u32>) -> Color {
     let raw = bg_argb.filter(|&v| v != 0).unwrap_or(DEFAULT_STATUS_BG);
@@ -79,115 +76,78 @@ pub(crate) fn status_avatar_uri<'a>(
     }
 }
 
-fn ring_cache_key(seen: &[bool], scheme: ColorScheme) -> String {
-    let tag = match scheme {
-        ColorScheme::Light => 'l',
-        ColorScheme::Dark => 'd',
-    };
-    if seen.len() <= 32 {
-        let bits: String = seen
-            .iter()
-            .map(|&v| if v { 'v' } else { 'u' })
-            .collect();
-        format!("{tag}_{bits}")
-    } else {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &v in seen {
-            hash ^= u64::from(v);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        format!("{tag}_{}_{hash:016x}", seen.len())
+fn ring_color(seen: bool, scheme: ColorScheme) -> Color {
+    match (seen, scheme) {
+        (false, _) => Color::rgb(0x25, 0xD3, 0x66),
+        (true, ColorScheme::Light) => Color::argb(0x45, 0, 0, 0),
+        (true, ColorScheme::Dark) => Color::argb(0x55, 255, 255, 255),
     }
 }
 
-fn render_ring_rgba(seen: &[bool], scheme: ColorScheme) -> Option<::image::RgbaImage> {
-    let n = seen.len();
-    if n == 0 {
-        return None;
-    }
-    let px = (RING_OUTER_SIZE as u32) * RING_PIXEL_SCALE;
-    let centre = px as f64 / 2.0;
-    let radius = (RING_OUTER_SIZE / 2.0 - 1.5) * RING_PIXEL_SCALE as f64;
-    let half_stroke = (RING_STROKE_DIP / 2.0) * RING_PIXEL_SCALE as f64;
-    let sweep_rad = std::f64::consts::TAU / n as f64;
-    let gap_rad = if n == 1 {
-        0.0
-    } else {
-        (sweep_rad * 0.3).min(10.0_f64.to_radians())
-    };
-    let unviewed = (0x25u8, 0xD3u8, 0x66u8, 0xFFu8);
-    let viewed = match scheme {
-        ColorScheme::Light => (0x00u8, 0x00u8, 0x00u8, 0x45u8),
-        ColorScheme::Dark => (0xFFu8, 0xFFu8, 0xFFu8, 0x55u8),
-    };
-
-    let mut img = ::image::RgbaImage::new(px, px);
-    for y in 0..px {
-        let dy = y as f64 + 0.5 - centre;
-        for x in 0..px {
-            let dx = x as f64 + 0.5 - centre;
-            let r = dx.hypot(dy);
-            if (r - radius).abs() > half_stroke + 1.5 {
-                continue;
-            }
-            let (idx, dist) = if n == 1 {
-                (0usize, (r - radius).abs())
-            } else {
-                let ang =
-                    (dy.atan2(dx) + std::f64::consts::FRAC_PI_2).rem_euclid(std::f64::consts::TAU);
-                let idx = ((ang / sweep_rad).floor() as usize).min(n - 1);
-                let seg_start = idx as f64 * sweep_rad + gap_rad / 2.0;
-                let seg_end = (idx as f64 + 1.0) * sweep_rad - gap_rad / 2.0;
-                let dist = if ang >= seg_start && ang <= seg_end {
-                    (r - radius).abs()
-                } else {
-                    let s_ang = seg_start - std::f64::consts::FRAC_PI_2;
-                    let e_ang = seg_end - std::f64::consts::FRAC_PI_2;
-                    let d_start = (dx - radius * s_ang.cos()).hypot(dy - radius * s_ang.sin());
-                    let d_end = (dx - radius * e_ang.cos()).hypot(dy - radius * e_ang.sin());
-                    d_start.min(d_end)
-                };
-                (idx, dist)
-            };
-            let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let (cr, cg, cb, ca) = if seen[idx] { viewed } else { unviewed };
-                img.put_pixel(
-                    x,
-                    y,
-                    ::image::Rgba([cr, cg, cb, (ca as f64 * cov).round() as u8]),
-                );
-            }
-        }
-    }
-    Some(img)
+fn ring_point(angle: f64) -> (f64, f64) {
+    let center = RING_OUTER_SIZE / 2.0;
+    let (sin, cos) = angle.sin_cos();
+    (center + RING_RADIUS * sin, center - RING_RADIUS * cos)
 }
 
-fn status_ring_uri(seen: &[bool], scheme: ColorScheme) -> Option<String> {
-    if seen.is_empty() {
-        return None;
+fn ring_angles(index: usize, count: usize) -> (f64, f64) {
+    let sweep = TAU / count as f64;
+    let half_gap = (sweep * 0.3).min(10.0_f64.to_radians()) / 2.0;
+    let start = index as f64 * sweep;
+    (start + half_gap, start + sweep - half_gap)
+}
+
+fn ring_paths(seen: &[bool], scheme: ColorScheme) -> String {
+    let mut paths = String::new();
+    for (index, &viewed) in seen.iter().enumerate() {
+        let (start, end) = ring_angles(index, seen.len());
+        let (x1, y1) = ring_point(start);
+        let (x2, y2) = ring_point(end);
+        let Color { a, r, g, b } = ring_color(viewed, scheme);
+        let opacity = f64::from(a) / 255.0;
+        write!(
+            paths,
+            r##"<path d="M{x1:.4} {y1:.4} A{RING_RADIUS} {RING_RADIUS} 0 0 1 {x2:.4} {y2:.4}"
+                fill="none" stroke="#{r:02X}{g:02X}{b:02X}" stroke-opacity="{opacity:.6}"
+                stroke-width="{RING_STROKE_DIP}" stroke-linecap="round"/>"##
+        )
+        .unwrap();
     }
-    let key = ring_cache_key(seen, scheme);
-    let cache = RING_URI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(uri) = guard.get(&key)
-    {
-        return Some(uri.clone());
-    }
-    let dir = crate::protocol::worker::base_dir().join("media").join("rings");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("{key}.png"));
-    if !path.exists() {
-        let img = render_ring_rgba(seen, scheme)?;
-        if img.save(&path).is_err() {
-            return None;
+    paths
+}
+
+fn status_svg(view_box: f64, paths: &str) -> Image {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{RING_OUTER_SIZE}"
+            height="{RING_OUTER_SIZE}" viewBox="0 0 {view_box} {view_box}">{paths}</svg>"#
+    );
+    Image::new()
+        .source_svg(EncodedImage::new(svg.into_bytes()))
+        .width(RING_OUTER_SIZE)
+        .height(RING_OUTER_SIZE)
+        .stretch(Stretch::Uniform)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+}
+
+fn status_ring(seen: &[bool], scheme: ColorScheme) -> Option<View> {
+    match seen {
+        [] => None,
+        [viewed] => {
+            let diameter = 2.0 * RING_RADIUS + RING_STROKE_DIP;
+            Some(
+                Ellipse::new()
+                    .width(diameter)
+                    .height(diameter)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .stroke(ring_color(*viewed, scheme))
+                    .stroke_thickness(RING_STROKE_DIP)
+                    .into(),
+            )
         }
+        _ => Some(status_svg(RING_OUTER_SIZE, &ring_paths(seen, scheme)).into()),
     }
-    let uri = format_file_uri(&path);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, uri.clone());
-    }
-    Some(uri)
 }
 
 fn status_ring_avatar(avatar_uri: &str, size: f64, seen: &[bool], scheme: ColorScheme) -> View {
@@ -199,16 +159,8 @@ fn status_ring_avatar(avatar_uri: &str, size: f64, seen: &[bool], scheme: ColorS
         .vertical_alignment(VerticalAlignment::Center)
         .content(avatar_placeholder(avatar_uri, size, radius, scheme));
     let mut children: Vec<KeyedView> = Vec::with_capacity(2);
-    if let Some(ring_uri) = status_ring_uri(seen, scheme) {
-        children.push(KeyedView::new(
-            "ring",
-            image(&ring_uri)
-                .grid_row(0)
-                .grid_column(0)
-                .width(RING_OUTER_SIZE)
-                .height(RING_OUTER_SIZE)
-                .stretch(Stretch::Uniform),
-        ));
+    if let Some(ring) = status_ring(seen, scheme) {
+        children.push(KeyedView::new("ring", ring));
     }
     children.push(KeyedView::new("avatar", avatar));
     Grid::new()
@@ -460,85 +412,16 @@ pub fn status_list_panel(
         .into()
 }
 
-fn render_empty_status_icon_rgba(scheme: ColorScheme) -> ::image::RgbaImage {
-    let px = (RING_OUTER_SIZE as u32) * RING_PIXEL_SCALE;
-    let centre = px as f64 / 2.0;
-    let unit = px as f64 / 16.0;
-    let inner_mid = 3.95 * unit;
-    let outer_mid = 7.35 * unit;
-    let half_band = 0.65 * unit;
-    let sector_rad = std::f64::consts::TAU / 3.0;
-    let half_sector_rad = sector_rad / 2.0;
-    let arc_half_rad = 48.0_f64.to_radians();
-    let (cr, cg, cb) = match scheme {
-        ColorScheme::Light => (0x5Eu8, 0x5Eu8, 0x5Eu8),
-        ColorScheme::Dark => (0x9Eu8, 0x9Eu8, 0x9Eu8),
-    };
-
-    let mut img = ::image::RgbaImage::new(px, px);
-    for y in 0..px {
-        let dy = y as f64 + 0.5 - centre;
-        for x in 0..px {
-            let dx = x as f64 + 0.5 - centre;
-            let r = dx.hypot(dy);
-            let inner_cov = (half_band + 0.5 - (r - inner_mid).abs()).clamp(0.0, 1.0);
-            let outer_rad_cov = (half_band + 0.5 - (r - outer_mid).abs()).clamp(0.0, 1.0);
-            let outer_cov = if outer_rad_cov > 0.0 {
-                let ang = (dy.atan2(dx) + std::f64::consts::FRAC_PI_2)
-                    .rem_euclid(std::f64::consts::TAU);
-                let local = (ang + half_sector_rad).rem_euclid(sector_rad) - half_sector_rad;
-                let ang_dist_px = (local.abs() - arc_half_rad) * r;
-                let ang_cov = (0.5 - ang_dist_px).clamp(0.0, 1.0);
-                outer_rad_cov.min(ang_cov)
-            } else {
-                0.0
-            };
-            let cov = inner_cov.max(outer_cov);
-            if cov > 0.0 {
-                img.put_pixel(x, y, ::image::Rgba([cr, cg, cb, (255.0 * cov).round() as u8]));
-            }
-        }
-    }
-    img
-}
-
-fn empty_status_icon_uri(scheme: ColorScheme) -> Option<String> {
-    let key = match scheme {
-        ColorScheme::Light => "empty_l",
-        ColorScheme::Dark => "empty_d",
-    };
-    let cache = RING_URI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(uri) = guard.get(key)
-    {
-        return Some(uri.clone());
-    }
-    let dir = crate::protocol::worker::base_dir().join("media").join("rings");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("{key}.png"));
-    if !path.exists() {
-        let img = render_empty_status_icon_rgba(scheme);
-        if img.save(&path).is_err() {
-            return None;
-        }
-    }
-    let uri = format_file_uri(&path);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key.to_string(), uri.clone());
-    }
-    Some(uri)
-}
-
 fn empty_detail(scheme: ColorScheme) -> View {
-    let icon: View = match empty_status_icon_uri(scheme) {
-        Some(uri) => image(&uri)
-            .width(48.0)
-            .height(48.0)
-            .stretch(Stretch::Uniform)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .into(),
-        None => TextBlock::new().into(),
+    let fill = match scheme {
+        ColorScheme::Light => "#5E5E5E",
+        ColorScheme::Dark => "#9E9E9E",
     };
+    let path = STATUS_ICON_PATH.trim_start_matches("F0 ");
+    let icon = status_svg(
+        16.0,
+        &format!(r#"<path d="{path}" fill="{fill}" fill-rule="evenodd"/>"#),
+    );
     let center = StackPanel::new()
         .grid_row(0)
         .grid_column(0)
@@ -597,38 +480,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_render_empty_returns_none() {
-        assert!(render_ring_rgba(&[], ColorScheme::Dark).is_none());
-        assert!(render_ring_rgba(&[], ColorScheme::Light).is_none());
+    fn empty_status_has_no_ring_and_single_status_has_a_full_circle() {
+        assert!(status_ring(&[], ColorScheme::Dark).is_none());
+        let circle: View = Ellipse::new()
+            .width(47.5)
+            .height(47.5)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .stroke(Color::rgb(0x25, 0xD3, 0x66))
+            .stroke_thickness(2.5)
+            .into();
+        assert_eq!(status_ring(&[false], ColorScheme::Light), Some(circle));
     }
 
     #[test]
-    fn ring_render_segments_colors_and_gaps() {
-        let img = render_ring_rgba(&[false, true, false], ColorScheme::Dark).unwrap();
-        assert_eq!(img.dimensions(), (144, 144));
-        assert_eq!(img.get_pixel(72, 72).0[3], 0);
-        assert_eq!(img.get_pixel(72, 4).0[3], 0);
-
-        let seg0 = img.get_pixel(130, 38).0;
-        assert_eq!((seg0[0], seg0[1], seg0[2]), (0x25, 0xD3, 0x66));
-        assert!(seg0[3] > 200);
-
-        let seg1 = img.get_pixel(72, 139).0;
-        assert_eq!((seg1[0], seg1[1], seg1[2]), (0xFF, 0xFF, 0xFF));
-        assert!(seg1[3] > 0 && seg1[3] <= 0x55);
-
-        let seg2 = img.get_pixel(13, 38).0;
-        assert_eq!((seg2[0], seg2[1], seg2[2]), (0x25, 0xD3, 0x66));
-        assert!(seg2[3] > 200);
+    fn segments_run_clockwise_from_the_top_in_dips() {
+        let points = [(24.0, 1.5), (46.5, 24.0), (24.0, 46.5), (1.5, 24.0)];
+        for (index, (x, y)) in points.into_iter().enumerate() {
+            let (px, py) = ring_point(index as f64 * TAU / 4.0);
+            assert!((px - x).hypot(py - y) < 1e-9);
+        }
     }
 
     #[test]
-    fn empty_status_icon_has_three_arcs_and_inner_ring() {
-        let img = render_empty_status_icon_rgba(ColorScheme::Dark);
-        assert_eq!(img.dimensions(), (144, 144));
-        assert_eq!(img.get_pixel(72, 72).0[3], 0);
-        assert_eq!(img.get_pixel(72, 138).0[3], 0);
-        assert!(img.get_pixel(72, 6).0[3] > 200);
-        assert!(img.get_pixel(72, 36).0[3] > 200);
+    fn gaps_are_centered_and_shrink_for_dense_rings() {
+        for (count, gap_degrees) in [(2, 10.0_f64), (3, 10.0), (36, 3.0)] {
+            let half_gap = gap_degrees.to_radians() / 2.0;
+            for index in 0..count {
+                let (start, end) = ring_angles(index, count);
+                let sector = TAU / count as f64;
+                assert!((start - index as f64 * sector - half_gap).abs() < 1e-9);
+                assert!((end - (index + 1) as f64 * sector + half_gap).abs() < 1e-9);
+                assert!(start < end && end - start < TAU / 2.0);
+            }
+        }
+    }
+
+    #[test]
+    fn segment_colors_follow_seen_order_in_both_themes() {
+        for (scheme, gray, alpha) in [
+            (ColorScheme::Light, "#000000", 0x45),
+            (ColorScheme::Dark, "#FFFFFF", 0x55),
+        ] {
+            assert_eq!(ring_color(true, scheme).a, alpha);
+            let paths = ring_paths(&[false, true, true], scheme);
+            let colors: Vec<_> = paths
+                .split("stroke=\"")
+                .skip(1)
+                .map(|value| value.split_once('"').unwrap().0)
+                .collect();
+            assert_eq!(colors, ["#25D366", gray, gray]);
+        }
     }
 }
