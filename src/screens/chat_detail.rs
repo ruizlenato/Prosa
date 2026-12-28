@@ -10,7 +10,6 @@ use crate::screens::{
     badge_fill, badge_text, chat_canvas_background, chat_header_background, chat_list_background,
     contact_display_title, image, intl_phone, jid_phone, layer_fill, secondary_text, sender_color,
 };
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -169,19 +168,31 @@ fn styled_spans(text: &str) -> Vec<(String, bool)> {
     spans
 }
 
-fn link_bounds(text: &str) -> Option<(usize, usize)> {
+fn link_ranges(text: &str) -> Vec<(usize, usize)> {
     let lowered = text.to_ascii_lowercase();
-    let start = match (lowered.find("http://"), lowered.find("https://")) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return None,
-    };
-    let rest = &text[start..];
-    let length = rest
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(rest.len());
-    Some((start, start + length))
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while cursor < lowered.len() {
+        let rest_lower = &lowered[cursor..];
+        let next = match (rest_lower.find("http://"), rest_lower.find("https://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(rel_start) = next else {
+            break;
+        };
+        let start = cursor + rel_start;
+        let rest = &text[start..];
+        let length = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let end = start + length;
+        ranges.push((start, end));
+        cursor = end;
+    }
+    ranges
 }
 
 fn message_segments(raw: &str) -> Vec<(String, bool, bool)> {
@@ -190,31 +201,34 @@ fn message_segments(raw: &str) -> Vec<(String, bool, bool)> {
     for (text, _) in &spans {
         combined.push_str(text);
     }
-    let link = link_bounds(&combined);
+    let links = link_ranges(&combined);
     let mut segments: Vec<(String, bool, bool)> = Vec::new();
     let mut offset = 0;
     for (text, bold) in spans {
         let start = offset;
         let end = offset + text.len();
         offset = end;
+        let mut cursor = start;
         let mut parts: Vec<(String, bool, bool)> = Vec::new();
-        let mut handled = false;
-        if let Some((link_start, link_end)) = link {
-            let low = link_start.max(start);
-            let high = link_end.min(end);
-            if low < high {
-                handled = true;
-                if low > start {
-                    parts.push((text[..low - start].to_string(), bold, false));
-                }
-                parts.push((text[low - start..high - start].to_string(), bold, true));
-                if high < end {
-                    parts.push((text[high - start..].to_string(), bold, false));
-                }
+        for &(link_start, link_end) in &links {
+            if link_end <= cursor {
+                continue;
             }
+            if link_start >= end {
+                break;
+            }
+            let low = link_start.max(cursor);
+            let high = link_end.min(end);
+            if low > cursor {
+                parts.push((text[cursor - start..low - start].to_string(), bold, false));
+            }
+            if high > low {
+                parts.push((text[low - start..high - start].to_string(), bold, true));
+            }
+            cursor = high;
         }
-        if !handled {
-            parts.push((text, bold, false));
+        if cursor < end {
+            parts.push((text[cursor - start..].to_string(), bold, false));
         }
         for part in parts {
             if part.0.is_empty() {
@@ -230,6 +244,46 @@ fn message_segments(raw: &str) -> Vec<(String, bool, bool)> {
         segments.push((raw.to_string(), false, false));
     }
     segments
+}
+
+fn is_valid_hyperlink_uri(uri: &str) -> bool {
+    let lowered = uri.to_ascii_lowercase();
+    let rest = if let Some(rest) = lowered.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = lowered.strip_prefix("http://") {
+        rest
+    } else {
+        return false;
+    };
+    !rest.is_empty() && Uri::CreateUri(&HSTRING::from(uri)).is_ok()
+}
+
+fn rich_text_inlines(segments: &[(String, bool, bool)]) -> Vec<RichTextInline> {
+    let mut inlines = Vec::with_capacity(segments.len());
+    for (text, bold, is_link) in segments {
+        if *is_link && is_valid_hyperlink_uri(text) {
+            inlines.push(RichTextInline::Hyperlink(RichTextHyperlink {
+                text: text.clone(),
+                uri: text.clone(),
+            }));
+            continue;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut parts = normalized.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            if !part.is_empty() {
+                inlines.push(RichTextInline::Run(RichTextRun {
+                    text: part.to_string(),
+                    is_bold: *bold,
+                    is_italic: false,
+                }));
+            }
+            if parts.peek().is_some() {
+                inlines.push(RichTextInline::LineBreak);
+            }
+        }
+    }
+    inlines
 }
 
 fn sender_fallback(sender_jid: &str) -> String {
@@ -256,13 +310,6 @@ fn group_sender_header_parts(msg: &MessageItem) -> (String, Option<String>) {
         return (primary, secondary);
     }
     (sender_fallback(&msg.sender_jid), None)
-}
-
-fn link_text_color(scheme: ColorScheme) -> Color {
-    match scheme {
-        ColorScheme::Light => Color::rgb(0x00, 0x3D, 0x92),
-        ColorScheme::Dark => Color::rgb(0x99, 0xEB, 0xFF),
-    }
 }
 
 fn bubble_fill(is_from_me: bool, scheme: ColorScheme) -> Color {
@@ -2310,59 +2357,27 @@ impl Component for MessageRow {
                 .foreground(bubble_meta_color(scheme))
                 .text_wrapping(TextWrapping::Wrap)
                 .into()
-        } else {
-            let mut segment_views = Vec::with_capacity(self.text.segments.len());
-            for (segment_text, bold, is_link) in &self.text.segments {
-                let foreground = if *is_link {
-                    link_text_color(scheme)
-                } else {
-                    bubble_text_color(scheme)
-                };
-                let weight = if *bold {
-                    FontWeight::SEMI_BOLD
-                } else {
-                    FontWeight::NORMAL
-                };
-                let label: View = TextBlock::new()
-                    .text(segment_text)
-                    .font_size(14.0)
-                    .font_weight(weight)
-                    .foreground(foreground)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into();
-                if *is_link {
-                    let url = segment_text.clone();
-                    let clickable: View = Border::new()
-                        .background(Color::transparent())
-                        .horizontal_alignment(HorizontalAlignment::Left)
-                        .on_pointer_pressed(move |info: PointerEventInfo| {
-                            if is_primary_press(&info) {
-                                let _ = Command::new("rundll32.exe")
-                                    .args(["url.dll,FileProtocolHandler", &url])
-                                    .spawn();
-                            }
-                        })
-                        .content(label)
-                        .into();
-                    segment_views.push(clickable);
-                } else {
-                    segment_views.push(label);
-                }
-            }
-
-            if segment_views.len() == 1 {
-                segment_views.pop().unwrap()
+        } else if let [(segment_text, bold, false)] = self.text.segments.as_slice() {
+            let weight = if *bold {
+                FontWeight::SEMI_BOLD
             } else {
-                let keyed: Vec<KeyedView> = segment_views
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, view)| KeyedView::new(format!("segment-{index}"), view))
-                    .collect();
-                StackPanel::new()
-                    .spacing(0.0)
-                    .keyed_children(keyed)
-                    .into()
-            }
+                FontWeight::NORMAL
+            };
+            TextBlock::new()
+                .text(segment_text)
+                .font_size(14.0)
+                .font_weight(weight)
+                .foreground(bubble_text_color(scheme))
+                .text_wrapping(TextWrapping::Wrap)
+                .into()
+        } else {
+            RichTextBlock::new()
+                .paragraphs(RichText::single_paragraph(rich_text_inlines(
+                    &self.text.segments,
+                )))
+                .font_size(14.0)
+                .text_wrapping(TextWrapping::Wrap)
+                .into()
         };
 
         let bubble: View = if !msg.is_deleted && msg.media_type == "sticker" {
@@ -4347,5 +4362,85 @@ mod tests {
         assert_eq!(printable_type_to_focus_char(0x08), None);
         assert_eq!(printable_type_to_focus_char(0x03), None);
         assert_eq!(printable_type_to_focus_char(0xD800), None);
+    }
+
+    #[test]
+    fn rich_text_inlines_flow_bold_plain_links_and_preserve_newlines() {
+        let segments = message_segments(
+            "📣 *Fora Trump de Cuba e da América Latina!* Nós do MSI...\n\nVeja https://example.com e http://prosa.test/ok",
+        );
+        let inlines = rich_text_inlines(&segments);
+        assert_eq!(
+            inlines,
+            vec![
+                RichTextInline::Run(RichTextRun {
+                    text: "📣 ".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                }),
+                RichTextInline::Run(RichTextRun {
+                    text: "Fora Trump de Cuba e da América Latina!".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                }),
+                RichTextInline::Run(RichTextRun {
+                    text: " Nós do MSI...".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                }),
+                RichTextInline::LineBreak,
+                RichTextInline::LineBreak,
+                RichTextInline::Run(RichTextRun {
+                    text: "Veja ".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                }),
+                RichTextInline::Hyperlink(RichTextHyperlink {
+                    text: "https://example.com".to_string(),
+                    uri: "https://example.com".to_string(),
+                }),
+                RichTextInline::Run(RichTextRun {
+                    text: " e ".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                }),
+                RichTextInline::Hyperlink(RichTextHyperlink {
+                    text: "http://prosa.test/ok".to_string(),
+                    uri: "http://prosa.test/ok".to_string(),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_text_inlines_preserve_bold_across_crlf_and_fallback_invalid_links() {
+        let segments = message_segments("*linha 1\r\nlinha 2* https://");
+        let inlines = rich_text_inlines(&segments);
+        assert_eq!(
+            inlines,
+            vec![
+                RichTextInline::Run(RichTextRun {
+                    text: "linha 1".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                }),
+                RichTextInline::LineBreak,
+                RichTextInline::Run(RichTextRun {
+                    text: "linha 2".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                }),
+                RichTextInline::Run(RichTextRun {
+                    text: " ".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                }),
+                RichTextInline::Run(RichTextRun {
+                    text: "https://".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                }),
+            ]
+        );
     }
 }
