@@ -137,7 +137,7 @@ impl Component for ChatListPanel {
 
         let chat_list_header = Grid::new()
             .height(48.0)
-            .margin(Thickness::xy(16.0, 5.0))
+            .margin(Thickness::xy(20.0, 5.0))
             .grid_row(0)
             .children((chats_title,));
 
@@ -152,7 +152,7 @@ impl Component for ChatListPanel {
                 }
             })
             .grid_row(1)
-            .margin(Thickness::new(8.0, 12.0, 8.0, 12.0));
+            .margin(Thickness::new(20.0, 12.0, 20.0, 12.0));
 
         let items: Vec<DataItem> = self
             .cached_items
@@ -213,7 +213,6 @@ impl Component for ChatListPanel {
         Border::new()
             .background(chat_list_background(scheme))
             .corner_radius(CornerRadius::new(7.0, 0.0, 0.0, 0.0))
-            .padding(Thickness::new(12.0, 0.0, 12.0, 0.0))
             .grid_column(0)
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(

@@ -266,30 +266,31 @@ pub fn chat_row(
     let timestamp = format_timestamp(item.last_message_timestamp, now);
     let unread = item.unread_count;
 
-    let unread_badge: View = if unread > 0 {
+    let unread_cell: View = if unread > 0 {
         let badge_label = if unread > 999 {
             "999+".to_string()
         } else {
             unread.to_string()
         };
-        TextBlock::new()
+        let badge_padding = if badge_label.len() > 1 {
+            Thickness::new(5.0, 0.0, 5.0, 0.0)
+        } else {
+            Thickness::new(0.0, 0.0, 0.0, 0.0)
+        };
+        let unread_badge = TextBlock::new()
             .text(&badge_label)
-            .font_size(10.78)
+            .font_size(11.0)
             .font_weight(FontWeight::SEMI_BOLD)
             .foreground(badge_text(scheme))
+            .margin(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-    } else {
-        TextBlock::new().into()
-    };
-
-    let unread_cell: View = if unread > 0 {
+            .vertical_alignment(VerticalAlignment::Center);
         Border::new()
             .background(Color::rgb(0x1D, 0xAA, 0x61))
             .corner_radius(9.0)
-            .min_width(20.0)
+            .min_width(18.0)
             .height(18.0)
+            .padding(badge_padding)
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .content(unread_badge)
@@ -301,7 +302,7 @@ pub fn chat_row(
     let muted_icon: View = if item.muted {
         FontIcon::new()
             .glyph("\u{E74F}")
-            .font_size(14.0)
+            .font_size(13.0)
             .foreground(snippet_text(scheme))
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
@@ -313,7 +314,7 @@ pub fn chat_row(
     let pin_icon: View = if item.pinned {
         FontIcon::new()
             .glyph("\u{E718}")
-            .font_size(14.0)
+            .font_size(11.5)
             .foreground(snippet_text(scheme))
             .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
@@ -340,12 +341,13 @@ pub fn chat_row(
         .columns([GridLength::STAR, GridLength::Auto])
         .grid_row(0)
         .vertical_alignment(VerticalAlignment::Bottom)
-        .margin(Thickness::new(0.0, 0.0, 0.0, -1.0))
+        .margin(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .children((
             TextBlock::new()
                 .text(&display_name)
                 .font_size(14.0)
                 .font_weight(FontWeight::SEMI_BOLD)
+                .line_height(20.0)
                 .foreground(ThemeBrush::PrimaryText)
                 .text_wrapping(TextWrapping::NoWrap)
                 .text_trimming(TextTrimming::CharacterEllipsis)
@@ -355,17 +357,19 @@ pub fn chat_row(
                 .text(&timestamp)
                 .font_size(12.0)
                 .font_weight(timestamp_style.1)
+                .line_height(16.0)
                 .foreground(timestamp_style.0)
-                .margin(Thickness::new(14.0, 0.0, 0.0, 0.0))
+                .margin(Thickness::new(14.0, 0.0, 0.0, 1.0))
                 .grid_column(1)
                 .horizontal_alignment(HorizontalAlignment::Right)
-                .vertical_alignment(VerticalAlignment::Center),
+                .vertical_alignment(VerticalAlignment::Bottom),
         ));
 
     let preview_left: View = if let Some(ref status) = typing_text {
         TextBlock::new()
             .text(status)
             .font_size(13.0)
+            .font_weight(FontWeight::SEMI_BOLD)
             .foreground(typing_status_color(scheme))
             .text_wrapping(TextWrapping::NoWrap)
             .text_trimming(TextTrimming::CharacterEllipsis)
@@ -402,9 +406,8 @@ pub fn chat_row(
     let preview_row = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .grid_row(1)
-        .height(18.0)
         .vertical_alignment(VerticalAlignment::Top)
-        .margin(Thickness::new(0.0, -1.0, 0.0, 0.0))
+        .margin(Thickness::new(0.0, 1.0, 0.0, 0.0))
         .children((preview_left, flags_strip));
 
     let text_stack = Grid::new()
@@ -437,7 +440,7 @@ pub fn chat_row(
         .children((avatar, text_stack));
 
     Border::new()
-        .margin(Thickness::new(-28.0, 0.0, -12.0, 0.0))
+        .margin(Thickness::new(-16.0, 0.0, -12.0, 0.0))
         .background(Color::transparent())
         .on_pointer_released({
             let set_selected_chat = set_selected_chat.clone();
