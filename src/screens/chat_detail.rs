@@ -473,6 +473,7 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     let mut prev_sender: Option<(bool, &str)> = None;
     let mut total_weight = 8.0 + if has_older { 38.0 } else { 0.0 };
     let mut target_mid: Option<f64> = None;
+    let mut target_idx: Option<usize> = None;
 
     for (idx, msg) in messages.iter().enumerate() {
         let msg = std::borrow::Borrow::borrow(msg);
@@ -563,20 +564,28 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
         }
         if msg.id == target_id {
             target_mid = Some(total_weight + h * 0.5);
+            target_idx = Some(idx);
         }
         total_weight += h;
     }
     total_weight += 20.0;
 
     let mid = target_mid?;
+    let target_idx = target_idx?;
     if total_weight <= 0.0 {
         return None;
     }
     let max_offset = (extent_height - viewport_height).max(0.0);
     let ratio = (mid / total_weight).clamp(0.0, 1.0);
-    let proportional = ratio * extent_height;
+    let weight_proportional = ratio * extent_height;
+    let index_proportional =
+        ((target_idx as f64 + 0.5) / messages.len() as f64) * extent_height;
+    let mismatch = (extent_height / total_weight).max(total_weight / extent_height);
+    let index_blend = ((mismatch - 1.25) / 0.75).clamp(0.0, 1.0);
+    let proportional =
+        weight_proportional * (1.0 - index_blend) + index_proportional * index_blend;
     let dist_from_bottom = (total_weight - mid).max(0.0);
-    let zone = (viewport_height * 1.5).max(600.0).min(total_weight * 0.45);
+    let zone = (viewport_height * 2.0).max(800.0).min(total_weight * 0.45);
     let target_px = if zone > 0.0 && dist_from_bottom <= zone {
         let w = (dist_from_bottom / zone).clamp(0.0, 1.0);
         let from_bottom = (extent_height - dist_from_bottom).max(0.0);
@@ -2737,7 +2746,7 @@ struct MessageList {
     pending_prepend: Option<PrependAnchor>,
     last_jump_seq: u64,
     pending_jump_id: Option<String>,
-    jump_needs_layout: bool,
+    jump_layout_base_extent: Option<f64>,
     _jump_layout_timer: Option<ComponentTimer>,
     jump_retarget: Option<(String, f64, u8)>,
     _jump_retarget_timer: Option<ComponentTimer>,
@@ -2890,11 +2899,20 @@ impl MessageList {
                 self.metrics = gate.metrics;
             }
         }
-        if self.jump_needs_layout || self.metrics.viewport_height <= 0.0 || self.metrics.extent_height <= 0.0 {
+        if let Some(base_extent) = self.jump_layout_base_extent
+            && (self.metrics.extent_height - base_extent).abs() > 1.0
+        {
+            self.jump_layout_base_extent = None;
+            self._jump_layout_timer = None;
+        }
+        if self.jump_layout_base_extent.is_some()
+            || self.metrics.viewport_height <= 0.0
+            || self.metrics.extent_height <= 0.0
+        {
             tracing::info!(
                 chat_jid = %self.chat_jid,
                 target_id = %target_id,
-                jump_needs_layout = self.jump_needs_layout,
+                jump_needs_layout = self.jump_layout_base_extent.is_some(),
                 extent_height = self.metrics.extent_height,
                 viewport_height = self.metrics.viewport_height,
                 "jump to target deferred"
@@ -2920,12 +2938,15 @@ impl MessageList {
             self.pending_jump_id = None;
             return;
         };
+        let target_idx = input.messages.iter().position(|m| m.id == *target_id);
         let accepted = self
             .scroll_view
             .request_scroll_to(0.0, target_y, false, |_| {});
         tracing::info!(
             chat_jid = %self.chat_jid,
             target_id = %target_id,
+            target_idx = ?target_idx,
+            messages_len = input.messages.len(),
             target_y,
             extent_height = self.metrics.extent_height,
             viewport_height = self.metrics.viewport_height,
@@ -2936,9 +2957,9 @@ impl MessageList {
         if accepted {
             let retarget_id = target_id.clone();
             self.pending_jump_id = None;
-            self.jump_retarget = Some((retarget_id, self.metrics.extent_height, 2));
+            self.jump_retarget = Some((retarget_id, self.metrics.extent_height, 4));
             self._jump_retarget_timer = Some(context.set_timeout(
-                Duration::from_millis(450),
+                Duration::from_millis(650),
                 MessageListMessage::ClearJumpRetarget,
             ));
         }
@@ -2996,7 +3017,7 @@ impl Component for MessageList {
             scroll_request,
             last_jump_seq: input.jump_request.as_ref().map_or(0, |(seq, _)| *seq),
             pending_jump_id: None,
-            jump_needs_layout: false,
+            jump_layout_base_extent: None,
             _jump_layout_timer: None,
             jump_retarget: None,
             _jump_retarget_timer: None,
@@ -3031,7 +3052,7 @@ impl Component for MessageList {
             self.last_newest_message_id = input.messages.last().map(|m| m.id.clone());
             self.pending_prepend = None;
             self.pending_jump_id = None;
-            self.jump_needs_layout = false;
+            self.jump_layout_base_extent = None;
             self._jump_layout_timer = None;
             self.jump_retarget = None;
             self._jump_retarget_timer = None;
@@ -3078,7 +3099,7 @@ impl Component for MessageList {
             self.last_newest_message_id = input.messages.last().map(|m| m.id.clone());
             self.pending_prepend = None;
             self.pending_jump_id = None;
-            self.jump_needs_layout = false;
+            self.jump_layout_base_extent = None;
             self._jump_layout_timer = None;
             self.jump_retarget = None;
             self._jump_retarget_timer = None;
@@ -3111,9 +3132,10 @@ impl Component for MessageList {
             self.pending_open = false;
             self.hide_until_scrolled = false;
             self._reveal_timer = None;
-            self.jump_needs_layout =
-                input.messages.len() != self.last_message_count && self.metrics.extent_height > 0.0;
-            self._jump_layout_timer = self.jump_needs_layout.then(|| {
+            self.jump_layout_base_extent = (input.messages.len() != self.last_message_count
+                && self.metrics.extent_height > 0.0)
+                .then_some(self.metrics.extent_height);
+            self._jump_layout_timer = self.jump_layout_base_extent.is_some().then(|| {
                 context.set_timeout(
                     Duration::from_millis(250),
                     MessageListMessage::JumpLayoutTimeout,
@@ -3130,7 +3152,7 @@ impl Component for MessageList {
                 target_id = %target_id,
                 messages_len = input.messages.len(),
                 last_message_count = self.last_message_count,
-                jump_needs_layout = self.jump_needs_layout,
+                jump_needs_layout = self.jump_layout_base_extent.is_some(),
                 extent_height = self.metrics.extent_height,
                 viewport_height = self.metrics.viewport_height,
                 "jump request latched"
@@ -3144,8 +3166,10 @@ impl Component for MessageList {
         let is_view_update = matches!(message, MessageListMessage::View(_));
         match message {
             MessageListMessage::View(metrics) => {
-                if self.jump_needs_layout && (metrics.extent_height - self.metrics.extent_height).abs() > 1.0 {
-                    self.jump_needs_layout = false;
+                if let Some(base_extent) = self.jump_layout_base_extent
+                    && (metrics.extent_height - base_extent).abs() > 1.0
+                {
+                    self.jump_layout_base_extent = None;
                     self._jump_layout_timer = None;
                 }
                 self.metrics = metrics;
@@ -3153,7 +3177,7 @@ impl Component for MessageList {
                     && remaining > 0
                     && metrics.viewport_height > 0.0
                     && metrics.extent_height > 0.0
-                    && (metrics.extent_height - prev_extent).abs() > 60.0
+                    && (metrics.extent_height - prev_extent).abs() > 40.0
                 {
                     let is_group = self.chat_jid.ends_with("@g.us");
                     if let Some(new_target_y) = estimate_message_scroll_offset(
@@ -3193,7 +3217,7 @@ impl Component for MessageList {
             }
             MessageListMessage::JumpReady => {}
             MessageListMessage::JumpLayoutTimeout => {
-                if self.jump_needs_layout {
+                if self.jump_layout_base_extent.take().is_some() {
                     tracing::warn!(
                         chat_jid = %self.chat_jid,
                         pending_jump_id = ?self.pending_jump_id,
@@ -3201,7 +3225,6 @@ impl Component for MessageList {
                         viewport_height = self.metrics.viewport_height,
                         "jump layout timeout fired before extent_height changed"
                     );
-                    self.jump_needs_layout = false;
                 }
                 self._jump_layout_timer = None;
             }
@@ -4471,6 +4494,46 @@ mod tests {
             "near_bottom={near_bottom} expected={expected_centered} proportional={proportional_only}"
         );
         assert!(near_bottom > proportional_only);
+    }
+
+    #[test]
+    fn estimate_message_scroll_offset_avoids_double_counting_inflated_extent() {
+        let msgs: Vec<MessageItem> = (0..48)
+            .map(|i| {
+                let mut m = make_test_msg("551100000001@s.whatsapp.net", "Ana", false);
+                m.id = format!("m_{i}");
+                m.timestamp = 1_700_000_000_000 + i * 60_000;
+                if i < 6 {
+                    m.media_type = "image".to_string();
+                    m.text_content = None;
+                    m.media = Some(MediaAttachment {
+                        is_video: false,
+                        is_audio: false,
+                        is_ptt: false,
+                        uri: Some("file:///img.jpg".to_string()),
+                        thumb_uri: None,
+                        width: Some(800),
+                        height: Some(800),
+                        duration_secs: None,
+                        file_length: None,
+                        waveform: None,
+                        is_view_once: false,
+                        is_gif: false,
+                        is_hd: false,
+                        downloading: false,
+                    });
+                } else {
+                    m.text_content = Some("hi".to_string());
+                }
+                m
+            })
+            .collect();
+
+        let offset = estimate_message_scroll_offset(
+            &msgs, "m_6", true, true, 1330.0, 14236.0, 870.0,
+        )
+        .unwrap();
+        assert!(offset > 800.0 && offset < 2200.0, "offset={offset}");
     }
 
     #[test]
