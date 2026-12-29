@@ -457,6 +457,20 @@ fn quote_highlight_color(scheme: ColorScheme) -> Color {
     }
 }
 
+struct JumpEstimate {
+    target_y: f64,
+    target_idx: usize,
+    mid: f64,
+    total_weight: f64,
+    dist_from_bottom: f64,
+    weight_proportional: f64,
+    index_proportional: f64,
+    index_blend: f64,
+    zone: f64,
+    target_px: f64,
+}
+
+#[cfg(test)]
 fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     messages: &[T],
     target_id: &str,
@@ -466,6 +480,27 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     extent_height: f64,
     viewport_height: f64,
 ) -> Option<f64> {
+    estimate_message_scroll_offset_details(
+        messages,
+        target_id,
+        has_older,
+        is_group,
+        viewport_width,
+        extent_height,
+        viewport_height,
+    )
+    .map(|est| est.target_y)
+}
+
+fn estimate_message_scroll_offset_details<T: std::borrow::Borrow<MessageItem>>(
+    messages: &[T],
+    target_id: &str,
+    has_older: bool,
+    is_group: bool,
+    viewport_width: f64,
+    extent_height: f64,
+    viewport_height: f64,
+) -> Option<JumpEstimate> {
     if extent_height <= 0.0 || messages.is_empty() {
         return None;
     }
@@ -596,8 +631,19 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     } else {
         proportional
     };
-    let target_y = target_px - viewport_height * 0.5;
-    Some(target_y.clamp(0.0, max_offset))
+    let target_y = (target_px - viewport_height * 0.5).clamp(0.0, max_offset);
+    Some(JumpEstimate {
+        target_y,
+        target_idx,
+        mid,
+        total_weight,
+        dist_from_bottom,
+        weight_proportional,
+        index_proportional,
+        index_blend,
+        zone,
+        target_px,
+    })
 }
 
 #[derive(Clone)]
@@ -2116,6 +2162,7 @@ enum MessageListMessage {
     JumpReady,
     JumpLayoutTimeout,
     ClearJumpRetarget,
+    JumpScrollCompleted(u64, ScrollViewMetrics),
     LoadOlder(String),
     LoadOlderTimeout,
     JumpToQuote(String, String),
@@ -2748,7 +2795,7 @@ struct MessageList {
     pending_jump_id: Option<String>,
     jump_layout_base_extent: Option<f64>,
     _jump_layout_timer: Option<ComponentTimer>,
-    jump_retarget: Option<(String, f64, u8)>,
+    jump_retarget: Option<(String, u8)>,
     _jump_retarget_timer: Option<ComponentTimer>,
     last_message_count: usize,
     highlighted_id: Option<String>,
@@ -2855,7 +2902,7 @@ impl MessageList {
         if let Ok(mut gate) = self.scroll_gate.lock() {
             gate.pending_open = self.pending_open;
             gate.pending_prepend = self.pending_prepend.is_some();
-            gate.pending_jump = self.pending_jump_id.is_some() || self.jump_retarget.is_some();
+            gate.pending_jump = self.pending_jump_id.is_some() || self.jump_retarget.is_some() || self.highlighted_id.is_some();
             gate.has_older = has_older;
             gate.loading_older = self.loading_older;
         }
@@ -2900,7 +2947,7 @@ impl MessageList {
             }
         }
         if let Some(base_extent) = self.jump_layout_base_extent
-            && (self.metrics.extent_height - base_extent).abs() > 1.0
+            && (self.metrics.extent_height - base_extent).abs() > 100.0
         {
             self.jump_layout_base_extent = None;
             self._jump_layout_timer = None;
@@ -2920,7 +2967,7 @@ impl MessageList {
             return;
         }
         let is_group = self.chat_jid.ends_with("@g.us");
-        let Some(target_y) = estimate_message_scroll_offset(
+        let Some(est) = estimate_message_scroll_offset_details(
             &input.messages,
             target_id,
             input.has_older,
@@ -2938,16 +2985,61 @@ impl MessageList {
             self.pending_jump_id = None;
             return;
         };
-        let target_idx = input.messages.iter().position(|m| m.id == *target_id);
+        let target_msg = &input.messages[est.target_idx];
+        let target_media = target_msg.media_type.as_str();
+        let target_preview: String = target_msg
+            .text_content
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .take(40)
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        let done_jid = self.chat_jid.clone();
+        let done_target = target_id.clone();
+        let requested_y = est.target_y;
+        let jump_seq = self.last_jump_seq;
+        let sender = context.sender();
         let accepted = self
             .scroll_view
-            .request_scroll_to(0.0, target_y, false, |_| {});
+            .request_scroll_to(0.0, est.target_y, false, move |res| match res {
+                Ok(m) => {
+                    tracing::info!(
+                        chat_jid = %done_jid,
+                        target_id = %done_target,
+                        requested_y,
+                        final_offset = m.vertical_offset,
+                        final_extent = m.extent_height,
+                        final_viewport = m.viewport_height,
+                        "jump scroll_to completed"
+                    );
+                    let _ = sender.send(MessageListMessage::JumpScrollCompleted(jump_seq, m));
+                }
+                Err(err) => tracing::warn!(
+                    chat_jid = %done_jid,
+                    target_id = %done_target,
+                    requested_y,
+                    error = ?err,
+                    "jump scroll_to failed"
+                ),
+            });
         tracing::info!(
             chat_jid = %self.chat_jid,
             target_id = %target_id,
-            target_idx = ?target_idx,
+            target_idx = est.target_idx,
             messages_len = input.messages.len(),
-            target_y,
+            target_media,
+            target_preview = %target_preview,
+            start_offset = self.metrics.vertical_offset,
+            target_y = est.target_y,
+            mid = est.mid,
+            total_weight = est.total_weight,
+            dist_from_bottom = est.dist_from_bottom,
+            weight_proportional = est.weight_proportional,
+            index_proportional = est.index_proportional,
+            index_blend = est.index_blend,
+            zone = est.zone,
+            target_px = est.target_px,
             extent_height = self.metrics.extent_height,
             viewport_height = self.metrics.viewport_height,
             viewport_width = self.metrics.viewport_width,
@@ -2957,9 +3049,9 @@ impl MessageList {
         if accepted {
             let retarget_id = target_id.clone();
             self.pending_jump_id = None;
-            self.jump_retarget = Some((retarget_id, self.metrics.extent_height, 4));
+            self.jump_retarget = Some((retarget_id, 3));
             self._jump_retarget_timer = Some(context.set_timeout(
-                Duration::from_millis(650),
+                Duration::from_millis(1200),
                 MessageListMessage::ClearJumpRetarget,
             ));
         }
@@ -3167,48 +3259,12 @@ impl Component for MessageList {
         match message {
             MessageListMessage::View(metrics) => {
                 if let Some(base_extent) = self.jump_layout_base_extent
-                    && (metrics.extent_height - base_extent).abs() > 1.0
+                    && (metrics.extent_height - base_extent).abs() > 100.0
                 {
                     self.jump_layout_base_extent = None;
                     self._jump_layout_timer = None;
                 }
                 self.metrics = metrics;
-                if let Some((target_id, prev_extent, remaining)) = self.jump_retarget.clone()
-                    && remaining > 0
-                    && metrics.viewport_height > 0.0
-                    && metrics.extent_height > 0.0
-                    && (metrics.extent_height - prev_extent).abs() > 40.0
-                {
-                    let is_group = self.chat_jid.ends_with("@g.us");
-                    if let Some(new_target_y) = estimate_message_scroll_offset(
-                        &context.input().messages,
-                        &target_id,
-                        context.input().has_older,
-                        is_group,
-                        metrics.viewport_width,
-                        metrics.extent_height,
-                        metrics.viewport_height,
-                    ) {
-                        let _ = self
-                            .scroll_view
-                            .request_scroll_to(0.0, new_target_y, false, |_| {});
-                        tracing::info!(
-                            chat_jid = %self.chat_jid,
-                            target_id = %target_id,
-                            prev_extent,
-                            new_extent = metrics.extent_height,
-                            new_target_y,
-                            actual_offset = metrics.vertical_offset,
-                            remaining = remaining - 1,
-                            "jump retargeted after extent change"
-                        );
-                    }
-                    self.jump_retarget = if remaining > 1 {
-                        Some((target_id, metrics.extent_height, remaining - 1))
-                    } else {
-                        None
-                    };
-                }
             }
             MessageListMessage::OpenReady => self.open_ready = true,
             MessageListMessage::RevealTimeout => {
@@ -3231,6 +3287,81 @@ impl Component for MessageList {
             MessageListMessage::ClearJumpRetarget => {
                 self.jump_retarget = None;
                 self._jump_retarget_timer = None;
+            }
+            MessageListMessage::JumpScrollCompleted(seq, metrics) => {
+                self.metrics = metrics;
+                if seq != self.last_jump_seq {
+                    return;
+                }
+                if let Some((target_id, remaining)) = self.jump_retarget.clone() {
+                    if remaining > 0
+                        && metrics.viewport_height > 0.0
+                        && metrics.extent_height > 0.0
+                        && let Some(est) = estimate_message_scroll_offset_details(
+                            &context.input().messages,
+                            &target_id,
+                            context.input().has_older,
+                            self.chat_jid.ends_with("@g.us"),
+                            metrics.viewport_width,
+                            metrics.extent_height,
+                            metrics.viewport_height,
+                        )
+                    {
+                        if (est.target_y - metrics.vertical_offset).abs() > 60.0 {
+                            let done_jid = self.chat_jid.clone();
+                            let done_target = target_id.clone();
+                            let requested_y = est.target_y;
+                            let sender = context.sender();
+                            let _ = self.scroll_view.request_scroll_to(
+                                0.0,
+                                est.target_y,
+                                false,
+                                move |res| match res {
+                                    Ok(m) => {
+                                        tracing::info!(
+                                            chat_jid = %done_jid,
+                                            target_id = %done_target,
+                                            requested_y,
+                                            final_offset = m.vertical_offset,
+                                            final_extent = m.extent_height,
+                                            final_viewport = m.viewport_height,
+                                            "jump retarget scroll_to completed"
+                                        );
+                                        let _ = sender.send(
+                                            MessageListMessage::JumpScrollCompleted(seq, m),
+                                        );
+                                    }
+                                    Err(err) => tracing::warn!(
+                                        chat_jid = %done_jid,
+                                        target_id = %done_target,
+                                        requested_y,
+                                        error = ?err,
+                                        "jump retarget scroll_to failed"
+                                    ),
+                                },
+                            );
+                            tracing::info!(
+                                chat_jid = %self.chat_jid,
+                                target_id = %target_id,
+                                new_extent = metrics.extent_height,
+                                actual_offset = metrics.vertical_offset,
+                                new_target_y = est.target_y,
+                                mid = est.mid,
+                                total_weight = est.total_weight,
+                                index_blend = est.index_blend,
+                                remaining = remaining - 1,
+                                "jump retargeted after scroll completed"
+                            );
+                            self.jump_retarget = Some((target_id, remaining - 1));
+                        } else {
+                            self.jump_retarget = None;
+                            self._jump_retarget_timer = None;
+                        }
+                    } else {
+                        self.jump_retarget = None;
+                        self._jump_retarget_timer = None;
+                    }
+                }
             }
             MessageListMessage::LoadOlder(_jid) => {
                 self.request_load_older(context.input(), context);
@@ -3336,7 +3467,7 @@ impl Component for MessageList {
                 self.pending_open,
                 self.loading_older,
                 self.pending_prepend.is_some(),
-                self.pending_jump_id.is_some(),
+                self.pending_jump_id.is_some() || self.jump_retarget.is_some() || self.highlighted_id.is_some(),
                 self.metrics,
             ) {
                 self.request_load_older(input, context);
