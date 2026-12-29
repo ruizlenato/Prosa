@@ -574,7 +574,20 @@ fn estimate_message_scroll_offset<T: std::borrow::Borrow<MessageItem>>(
     }
     let max_offset = (extent_height - viewport_height).max(0.0);
     let ratio = (mid / total_weight).clamp(0.0, 1.0);
-    let target_y = ratio * extent_height - viewport_height * 0.35;
+    let proportional = ratio * extent_height;
+    let dist_from_bottom = (total_weight - mid).max(0.0);
+    let zone = (viewport_height * 1.5).max(600.0).min(total_weight * 0.45);
+    let target_px = if zone > 0.0 && dist_from_bottom <= zone {
+        let w = (dist_from_bottom / zone).clamp(0.0, 1.0);
+        let from_bottom = (extent_height - dist_from_bottom).max(0.0);
+        from_bottom * (1.0 - w) + proportional * w
+    } else if zone > 0.0 && mid <= zone {
+        let w = (mid / zone).clamp(0.0, 1.0);
+        mid * (1.0 - w) + proportional * w
+    } else {
+        proportional
+    };
+    let target_y = target_px - viewport_height * 0.5;
     Some(target_y.clamp(0.0, max_offset))
 }
 
@@ -4430,6 +4443,34 @@ mod tests {
         let after_photo =
             estimate_message_scroll_offset(&msgs, "t_0", false, false, 800.0, 1000.0, 200.0).unwrap();
         assert!(after_photo > 350.0);
+    }
+
+    #[test]
+    fn estimate_message_scroll_offset_centers_near_bottom_without_overshooting() {
+        let msgs: Vec<MessageItem> = (0..40)
+            .map(|i| {
+                let mut m = make_test_msg("551100000001@s.whatsapp.net", "Ana", true);
+                m.id = format!("m_{i}");
+                m.text_content = Some("hi".to_string());
+                m.timestamp = 1_700_000_000_000 + i * 60_000;
+                m
+            })
+            .collect();
+
+        let extent_height = 6000.0;
+        let viewport_height = 800.0;
+        let near_bottom = estimate_message_scroll_offset(
+            &msgs, "m_30", false, false, 800.0, extent_height, viewport_height,
+        )
+        .unwrap();
+        let proportional_only = (30.5 / 40.0) * extent_height - viewport_height * 0.5;
+        let approx_dist_from_bottom = 20.0 + 9.5 * 39.5;
+        let expected_centered = extent_height - approx_dist_from_bottom - viewport_height * 0.5;
+        assert!(
+            (near_bottom - expected_centered).abs() < (proportional_only - expected_centered).abs(),
+            "near_bottom={near_bottom} expected={expected_centered} proportional={proportional_only}"
+        );
+        assert!(near_bottom > proportional_only);
     }
 
     #[test]
