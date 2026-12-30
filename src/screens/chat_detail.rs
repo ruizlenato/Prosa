@@ -2438,16 +2438,18 @@ impl Component for OutOfChatAudioBar {
         } else {
             0.0
         };
-        let (border_color, header_bg, body_bg) = match scheme {
+        let (border_color, header_bg, body_bg, title_color) = match scheme {
             ColorScheme::Light => (
-                Color::argb(0x1F, 0x00, 0x00, 0x00),
+                Color::argb(0x1A, 0x00, 0x00, 0x00),
                 Color::rgb(0xF3, 0xF3, 0xF3),
                 Color::rgb(0xFF, 0xFF, 0xFF),
+                Color::argb(0xE6, 0x20, 0x20, 0x20),
             ),
             ColorScheme::Dark => (
-                Color::argb(0x28, 0xFF, 0xFF, 0xFF),
+                Color::argb(0x1A, 0xFF, 0xFF, 0xFF),
                 Color::rgb(0x20, 0x20, 0x20),
                 Color::rgb(0x2C, 0x2C, 0x2C),
+                Color::argb(0xE6, 0xDF, 0xDF, 0xDF),
             ),
         };
         let default_avatar = crate::components::assets::default_avatar_uri();
@@ -2461,7 +2463,7 @@ impl Component for OutOfChatAudioBar {
             .corner_radius(CornerRadius::new(5.0, 5.0, 0.0, 0.0))
             .content(
                 Grid::new()
-                    .columns([GridLength::STAR, GridLength::Pixel(32.0)])
+                    .columns([GridLength::STAR, GridLength::Pixel(40.0)])
                     .children((
                         Border::new()
                             .grid_column(0)
@@ -2475,9 +2477,9 @@ impl Component for OutOfChatAudioBar {
                                 TextBlock::new()
                                     .text(&input.chat_name)
                                     .font_size(12.0)
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .foreground(secondary_text(scheme))
-                                    .margin(Thickness::new(10.0, 0.0, 4.0, 0.0))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .foreground(title_color)
+                                    .margin(Thickness::new(8.0, 0.0, 4.0, 0.0))
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .text_wrapping(TextWrapping::NoWrap)
                                     .max_lines(1)
@@ -2499,8 +2501,8 @@ impl Component for OutOfChatAudioBar {
                             .content(
                                 FontIcon::new()
                                     .glyph("\u{E711}")
-                                    .font_size(10.0)
-                                    .foreground(secondary_text(scheme))
+                                    .font_size(9.0)
+                                    .foreground(title_color)
                                     .horizontal_alignment(HorizontalAlignment::Center)
                                     .vertical_alignment(VerticalAlignment::Center),
                             ),
@@ -2554,28 +2556,28 @@ impl Component for OutOfChatAudioBar {
                         .vertical_alignment(VerticalAlignment::Center),
                 );
             Grid::new()
-                .width(40.0)
-                .height(40.0)
+                .width(44.0)
+                .height(44.0)
                 .children((
                     Border::new()
                         .horizontal_alignment(HorizontalAlignment::Left)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(avatar_placeholder(avatar_uri, 36.0, 18.0, scheme)),
+                        .content(avatar_placeholder(avatar_uri, 40.0, 20.0, scheme)),
                     mic_badge,
                 ))
                 .into()
         } else {
             Border::new()
-                .width(36.0)
-                .height(36.0)
-                .corner_radius(18.0)
+                .width(40.0)
+                .height(40.0)
+                .corner_radius(20.0)
                 .background(accent)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(
                     FontIcon::new()
                         .glyph("\u{E8D6}")
-                        .font_size(15.0)
+                        .font_size(16.0)
                         .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .vertical_alignment(VerticalAlignment::Center),
@@ -2589,6 +2591,7 @@ impl Component for OutOfChatAudioBar {
             .grid_column(1)
             .width(32.0)
             .height(32.0)
+            .margin(Thickness::new(4.0, 0.0, 4.0, 0.0))
             .corner_radius(16.0)
             .background(Color::transparent())
             .vertical_alignment(VerticalAlignment::Center)
@@ -2604,7 +2607,7 @@ impl Component for OutOfChatAudioBar {
                     } else {
                         "\u{E768}"
                     })
-                    .font_size(15.0)
+                    .font_size(16.0)
                     .foreground(ThemeBrush::PrimaryText)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center),
@@ -2614,7 +2617,7 @@ impl Component for OutOfChatAudioBar {
             ColorScheme::Light => Color::argb(0x4D, 0x00, 0x00, 0x00),
             ColorScheme::Dark => Color::argb(0x4D, 0xFF, 0xFF, 0xFF),
         };
-        let wave_width = (input.panel_width - 122.0).clamp(100.0, 220.0);
+        let wave_width = (input.panel_width - 126.0).clamp(100.0, 240.0);
         let bars = resample_waveform(input.waveform.as_deref(), AUDIO_WAVE_BARS);
         let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
             msg_id,
@@ -2625,6 +2628,18 @@ impl Component for OutOfChatAudioBar {
             inactive_color: inactive_bar,
             on_seek: input.on_seek.clone(),
         });
+        let thumb = Border::new()
+            .width(10.0)
+            .height(10.0)
+            .corner_radius(5.0)
+            .background(accent)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(Thickness::new((progress * (wave_width - 10.0)).max(0.0), 0.0, 0.0, 0.0));
+        let wave_stack = Grid::new()
+            .width(wave_width)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .children((wave_view, thumb));
 
         let shown_secs = if playback.is_playing || playback.position_secs > 0.5 {
             playback.position_secs.round().max(0.0) as u32
@@ -2639,6 +2654,7 @@ impl Component for OutOfChatAudioBar {
         let body_row = Border::new()
             .grid_row(1)
             .background(body_bg)
+            .padding(Thickness::uniform(6.0))
             .corner_radius(CornerRadius::new(0.0, 0.0, 5.0, 5.0))
             .content(
                 Grid::new()
@@ -2646,18 +2662,17 @@ impl Component for OutOfChatAudioBar {
                     .children((
                         Border::new()
                             .grid_column(0)
-                            .width(44.0)
-                            .height(44.0)
-                            .margin(Thickness::new(8.0, 0.0, 2.0, 0.0))
+                            .width(50.0)
+                            .height(48.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .content(leading_slot),
                         play_btn,
                         StackPanel::new()
                             .grid_column(2)
-                            .spacing(2.0)
-                            .margin(Thickness::new(4.0, 0.0, 10.0, 0.0))
+                            .spacing(1.0)
+                            .margin(Thickness::new(4.0, 0.0, 6.0, 0.0))
                             .vertical_alignment(VerticalAlignment::Center)
-                            .children((wave_view, duration_el)),
+                            .children((wave_stack, duration_el)),
                     )),
             );
 
