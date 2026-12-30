@@ -1920,6 +1920,17 @@ fn build_media_bubble(
     if caption_el.is_none() {
         let time = format_time(msg.timestamp);
         let mut pill_items: Vec<KeyedView> = Vec::new();
+        if msg.edited_at.is_some() && !msg.is_deleted {
+            pill_items.push(KeyedView::new(
+                "edited",
+                TextBlock::new()
+                    .text("Edited")
+                    .font_size(11.0)
+                    .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                    .margin(Thickness::new(0.0, 0.0, 2.0, 0.0))
+                    .vertical_alignment(VerticalAlignment::Center),
+            ));
+        }
         pill_items.push(KeyedView::new(
             "time",
             TextBlock::new()
@@ -2984,6 +2995,7 @@ impl Component for MessageRow {
                     .text("Edited")
                     .font_size(11.0)
                     .foreground(bubble_meta_color(scheme))
+                    .margin(Thickness::new(0.0, 0.0, 2.0, 0.0))
                     .vertical_alignment(VerticalAlignment::Center)
                     .into(),
             )
@@ -4504,14 +4516,25 @@ impl Component for MessageComposer {
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(1)
                 .children((
-                    TextBlock::new()
-                        .text("Editing message")
-                        .font_size(12.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(accent)
-                        .max_lines(1)
-                        .text_wrapping(TextWrapping::NoWrap)
-                        .text_trimming(TextTrimming::CharacterEllipsis),
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .children((
+                            FontIcon::new()
+                                .glyph("\u{E70F}")
+                                .font_size(12.0)
+                                .foreground(accent)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            TextBlock::new()
+                                .text("Editing message")
+                                .font_size(12.5)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .foreground(accent)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .max_lines(1)
+                                .text_wrapping(TextWrapping::NoWrap)
+                                .text_trimming(TextTrimming::CharacterEllipsis),
+                        )),
                     TextBlock::new()
                         .text(&edit.original_text.replace(['\r', '\n'], " "))
                         .font_size(12.5)
