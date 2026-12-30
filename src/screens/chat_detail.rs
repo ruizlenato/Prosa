@@ -1740,9 +1740,8 @@ fn build_media_bubble(
 
     let mut overlay_children: Vec<KeyedView> = Vec::new();
     if let Some(uri) = preview_uri {
-        let preview = crate::protocol::media::cached_image_preview_for_uri(uri)
-            .map(|bytes| Image::new().source_data(EncodedImage::new(bytes)))
-            .unwrap_or_else(|| image(uri));
+        let display_uri = crate::protocol::media::cached_image_preview_uri_for_uri(uri);
+        let preview = image(display_uri.as_deref().unwrap_or(uri));
         overlay_children.push(KeyedView::new(
             "preview",
             preview
