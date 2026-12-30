@@ -3,7 +3,8 @@ use crate::components::assets::{
 };
 use crate::protocol::media::{format_duration, format_file_size};
 use crate::protocol::models::{
-    MediaAttachment, MessageItem, MessageKind, QuotedMessage, TypingKind, TypingParticipant,
+    EditingMessage, MediaAttachment, MessageItem, MessageKind, QuotedMessage, TypingKind,
+    TypingParticipant,
 };
 use crate::screens::chat_row::{avatar_placeholder, typing_preview_text, typing_status_color};
 use crate::screens::{
@@ -679,6 +680,7 @@ struct RowActions {
     on_audio_cycle_speed: Callback<String>,
     on_audio_seek: Callback<(String, f64)>,
     on_reply: Callback<QuotedMessage>,
+    on_edit: Callback<EditingMessage>,
     on_start_select: Callback<String>,
     on_toggle_select: Callback<String>,
     on_delete_message: Callback<String>,
@@ -2239,6 +2241,7 @@ struct MessageListProps {
     on_download_media: Callback<String>,
     on_open_media: Callback<String>,
     on_reply: Callback<QuotedMessage>,
+    on_edit: Callback<EditingMessage>,
     active_audio: Option<AudioControl>,
     audio_callbacks: AudioCallbacks,
     selection: MessageSelection,
@@ -2282,6 +2285,7 @@ enum MessageListMessage {
     DownloadMedia(String),
     OpenMedia(String),
     Reply(QuotedMessage),
+    Edit(EditingMessage),
     StartSelect(String),
     ToggleSelect(String),
     DeleteMessage(String),
@@ -3143,9 +3147,13 @@ impl Component for MessageRow {
         let bubble: View = if msg.is_deleted || input.selection_active {
             bubble
         } else {
-            let mut items = Vec::with_capacity(3);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut items = Vec::with_capacity(4);
             if input.can_reply {
                 items.push(MenuItem::item("reply", "Reply"));
+            }
+            if input.can_reply && msg.can_edit(now_ms) {
+                items.push(MenuItem::item("edit", "Edit"));
             }
             if !chat_jid.ends_with("@newsletter") {
                 items.push(MenuItem::item("select", "Select"));
@@ -3155,12 +3163,22 @@ impl Component for MessageRow {
                 bubble
             } else {
                 let on_reply = actions.on_reply.clone();
+                let on_edit = actions.on_edit.clone();
                 let on_select = actions.on_start_select.clone();
                 let on_delete = actions.on_delete_message.clone();
                 let reply_target = quoted_from_message(msg);
+                let edit_target = msg.text_content.clone().map(|original_text| EditingMessage {
+                    message_id: msg.id.clone(),
+                    original_text,
+                });
                 let message_id = msg.id.clone();
                 bubble.menu(Menu::new(items, move |key: Key| match key.as_str() {
                     Some("reply") => on_reply.call(reply_target.clone()),
+                    Some("edit") => {
+                        if let Some(ref target) = edit_target {
+                            on_edit.call(target.clone());
+                        }
+                    }
                     Some("select") => on_select.call(message_id.clone()),
                     Some("delete") => on_delete.call(message_id.clone()),
                     _ => {}
@@ -3832,6 +3850,9 @@ impl Component for MessageList {
             MessageListMessage::Reply(quoted) => {
                 context.input().on_reply.call(quoted);
             }
+            MessageListMessage::Edit(editing) => {
+                context.input().on_edit.call(editing);
+            }
             MessageListMessage::StartSelect(message_id) => {
                 context.input().selection.on_start.call(message_id);
             }
@@ -3978,6 +3999,7 @@ impl Component for MessageList {
                 on_audio_cycle_speed: input.audio_callbacks.on_cycle_speed.clone(),
                 on_audio_seek: input.audio_callbacks.on_seek.clone(),
                 on_reply: context.callback(MessageListMessage::Reply),
+                on_edit: context.callback(MessageListMessage::Edit),
                 on_start_select: context.callback(MessageListMessage::StartSelect),
                 on_toggle_select: context.callback(MessageListMessage::ToggleSelect),
                 on_delete_message: context.callback(MessageListMessage::DeleteMessage),
@@ -4127,11 +4149,14 @@ fn printable_type_to_focus_char(code_unit: u16) -> Option<char> {
 struct MessageComposerProps {
     chat_jid: String,
     reply_to: Option<QuotedMessage>,
+    editing: Option<EditingMessage>,
     composer_focus_gen: u64,
     typed_char_event: Option<(u64, char)>,
     focused_flag: Arc<AtomicBool>,
     on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
+    on_edit_message: Callback<(String, String, String)>,
     on_cancel_reply: Callback<()>,
+    on_cancel_edit: Callback<()>,
     scheme: ColorScheme,
 }
 
@@ -4139,6 +4164,7 @@ impl PartialEq for MessageComposerProps {
     fn eq(&self, other: &Self) -> bool {
         self.chat_jid == other.chat_jid
             && self.reply_to == other.reply_to
+            && self.editing == other.editing
             && self.composer_focus_gen == other.composer_focus_gen
             && self.typed_char_event == other.typed_char_event
             && self.scheme == other.scheme
@@ -4150,6 +4176,7 @@ enum ComposerMessage {
     TextChanged(String),
     Submit,
     CancelReply,
+    CancelEdit,
     FocusInput,
 }
 
@@ -4157,6 +4184,7 @@ struct MessageComposer {
     chat_jid: String,
     draft: String,
     drafts: std::collections::HashMap<String, String>,
+    last_editing_id: Option<String>,
     input_ref: ElementRef<TextBox>,
     last_focus_gen: u64,
     last_typed_gen: u64,
@@ -4170,8 +4198,13 @@ impl Component for MessageComposer {
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         Self {
             chat_jid: input.chat_jid.clone(),
-            draft: String::new(),
+            draft: input
+                .editing
+                .as_ref()
+                .map(|e| e.original_text.clone())
+                .unwrap_or_default(),
             drafts: std::collections::HashMap::new(),
+            last_editing_id: input.editing.as_ref().map(|e| e.message_id.clone()),
             input_ref: ElementRef::new(),
             last_focus_gen: input.composer_focus_gen,
             last_typed_gen: input.typed_char_event.map_or(0, |(generation, _)| generation),
@@ -4183,13 +4216,30 @@ impl Component for MessageComposer {
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
         if self.chat_jid != input.chat_jid {
-            if self.draft.trim().is_empty() {
-                self.drafts.remove(&self.chat_jid);
+            if self.last_editing_id.is_none() {
+                if self.draft.trim().is_empty() {
+                    self.drafts.remove(&self.chat_jid);
+                } else {
+                    self.drafts.insert(self.chat_jid.clone(), std::mem::take(&mut self.draft));
+                }
             } else {
-                self.drafts.insert(self.chat_jid.clone(), std::mem::take(&mut self.draft));
+                self.last_editing_id = None;
             }
             self.chat_jid = input.chat_jid.clone();
             self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
+        }
+        let next_editing_id = input.editing.as_ref().map(|e| e.message_id.as_str());
+        if self.last_editing_id.as_deref() != next_editing_id {
+            if let Some(ref edit) = input.editing {
+                if self.last_editing_id.is_none() && !self.draft.trim().is_empty() {
+                    self.drafts.insert(self.chat_jid.clone(), std::mem::take(&mut self.draft));
+                }
+                self.draft = edit.original_text.clone();
+                self.last_editing_id = Some(edit.message_id.clone());
+            } else {
+                self.last_editing_id = None;
+                self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
+            }
         }
         if let Some((generation, ch)) = input.typed_char_event {
             if generation != self.last_typed_gen {
@@ -4211,19 +4261,37 @@ impl Component for MessageComposer {
             ComposerMessage::Submit => {
                 if let Some(trimmed) = crate::protocol::worker::normalize_outgoing_text(&self.draft) {
                     let input = context.input();
-                    let reply_to = input.reply_to.clone();
-                    input
-                        .on_send_text
-                        .call((self.chat_jid.clone(), trimmed, reply_to.clone()));
-                    if reply_to.is_some() {
-                        input.on_cancel_reply.call(());
+                    if let Some(ref edit) = input.editing {
+                        if trimmed != edit.original_text {
+                            input.on_edit_message.call((
+                                self.chat_jid.clone(),
+                                edit.message_id.clone(),
+                                trimmed,
+                            ));
+                        }
+                        self.last_editing_id = None;
+                        self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
+                        input.on_cancel_edit.call(());
+                    } else {
+                        let reply_to = input.reply_to.clone();
+                        input
+                            .on_send_text
+                            .call((self.chat_jid.clone(), trimmed, reply_to.clone()));
+                        if reply_to.is_some() {
+                            input.on_cancel_reply.call(());
+                        }
+                        self.draft.clear();
+                        self.drafts.remove(&self.chat_jid);
                     }
-                    self.draft.clear();
-                    self.drafts.remove(&self.chat_jid);
                 }
             }
             ComposerMessage::CancelReply => {
                 context.input().on_cancel_reply.call(());
+            }
+            ComposerMessage::CancelEdit => {
+                self.last_editing_id = None;
+                self.draft = self.drafts.remove(&self.chat_jid).unwrap_or_default();
+                context.input().on_cancel_edit.call(());
             }
             ComposerMessage::FocusInput => {
                 let _ = self.input_ref.request_focus();
@@ -4237,6 +4305,7 @@ impl Component for MessageComposer {
         let emoji_btn = composer_icon_button("\u{E76E}", 0, 4.0, scheme);
         let attach_btn = composer_icon_button("\u{E723}", 1, 4.0, scheme);
         let has_reply = input.reply_to.is_some();
+        let has_edit = input.editing.is_some();
 
         let key_sender = context.sender();
         let got_focus_flag = Arc::clone(&input.focused_flag);
@@ -4256,6 +4325,9 @@ impl Component for MessageComposer {
             .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
                 if info.key == VirtualKey::ENTER && !info.modifiers.contains(InputModifiers::SHIFT) {
                     let _ = key_sender.send(ComposerMessage::Submit);
+                    true
+                } else if info.key == VirtualKey::ESCAPE && has_edit {
+                    let _ = key_sender.send(ComposerMessage::CancelEdit);
                     true
                 } else if info.key == VirtualKey::ESCAPE && has_reply {
                     let _ = key_sender.send(ComposerMessage::CancelReply);
@@ -4416,8 +4488,79 @@ impl Component for MessageComposer {
                 .into()
         });
 
+        let edit_cancel_sender = context.sender();
+        let edit_banner: Option<View> = input.editing.as_ref().map(|edit| {
+            let accent = quote_own_accent_color(scheme);
+            let bar = Border::new()
+                .width(4.0)
+                .corner_radius(CornerRadius::new(8.0, 0.0, 0.0, 8.0))
+                .background(accent)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .grid_column(0);
+
+            let text_col = StackPanel::new()
+                .spacing(2.0)
+                .margin(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(1)
+                .children((
+                    TextBlock::new()
+                        .text("Editing message")
+                        .font_size(12.5)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .foreground(accent)
+                        .max_lines(1)
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                    TextBlock::new()
+                        .text(&edit.original_text.replace(['\r', '\n'], " "))
+                        .font_size(12.5)
+                        .foreground(quote_text_color(scheme))
+                        .max_lines(1)
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                ));
+
+            let close_btn = Border::new()
+                .width(32.0)
+                .height(32.0)
+                .corner_radius(4.0)
+                .background(Color::transparent())
+                .margin(Thickness::new(0.0, 4.0, 4.0, 4.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(2)
+                .on_pointer_released(move |_| {
+                    let _ = edit_cancel_sender.send(ComposerMessage::CancelEdit);
+                })
+                .content(
+                    FontIcon::new()
+                        .glyph("\u{E711}")
+                        .font_size(12.0)
+                        .foreground(secondary_text(scheme))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                );
+
+            Border::new()
+                .background(quote_background_color(scheme))
+                .corner_radius(8.0)
+                .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                .grid_row(0)
+                .grid_column(2)
+                .grid_column_span(2)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(
+                    Grid::new()
+                        .columns([GridLength::Pixel(4.0), GridLength::STAR, GridLength::Auto])
+                        .children((bar, text_col, close_btn)),
+                )
+                .into()
+        });
+
         let mut composer_children: Vec<KeyedView> = Vec::with_capacity(5);
-        if let Some(banner) = reply_banner {
+        if let Some(banner) = edit_banner {
+            composer_children.push(KeyedView::new("composer-edit", banner));
+        } else if let Some(banner) = reply_banner {
             composer_children.push(KeyedView::new("composer-reply", banner));
         }
         composer_children.push(KeyedView::new("composer-emoji", emoji_btn));
@@ -4462,13 +4605,17 @@ pub fn chat_detail(
     on_download_media: &Callback<String>,
     on_open_media: &Callback<String>,
     on_send_text: &Callback<(String, String, Option<QuotedMessage>)>,
+    on_edit_message: &Callback<(String, String, String)>,
     reply_to: Option<&QuotedMessage>,
+    editing: Option<&EditingMessage>,
     composer_focus_gen: u64,
     typed_char_event: Option<(u64, char)>,
     composer_focused: &Arc<AtomicBool>,
     on_type_to_focus: &Callback<char>,
     on_reply: &Callback<QuotedMessage>,
     on_cancel_reply: &Callback<()>,
+    on_start_edit: &Callback<EditingMessage>,
+    on_cancel_edit: &Callback<()>,
     chat_jid: &str,
     contact_saved: bool,
     admins_only: bool,
@@ -4553,6 +4700,7 @@ pub fn chat_detail(
             on_download_media: on_download_media.clone(),
             on_open_media: on_open_media.clone(),
             on_reply: on_reply.clone(),
+            on_edit: on_start_edit.clone(),
             active_audio: active_audio.cloned(),
             audio_callbacks: audio_callbacks.clone(),
             selection: selection.clone(),
@@ -4580,11 +4728,14 @@ pub fn chat_detail(
             View::component::<MessageComposer>(MessageComposerProps {
                 chat_jid: chat_jid.to_string(),
                 reply_to: reply_to.cloned(),
+                editing: editing.cloned(),
                 composer_focus_gen,
                 typed_char_event,
                 focused_flag: Arc::clone(composer_focused),
                 on_send_text: on_send_text.clone(),
+                on_edit_message: on_edit_message.clone(),
                 on_cancel_reply: on_cancel_reply.clone(),
+                on_cancel_edit: on_cancel_edit.clone(),
                 scheme,
             })
         };

@@ -23,8 +23,8 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::DecodeError;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
-    Client, Freshness, GroupError, IqError, Jid, MessageId, MessageRef, SendError, SendOptions,
-    SendRequest, wacore::store::DevicePropsOverride,
+    Client, EditRequest, Freshness, GroupError, IqError, Jid, MessageId, MessageRef, SendError,
+    SendOptions, SendRequest, wacore::store::DevicePropsOverride,
 };
 
 use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
@@ -353,6 +353,19 @@ pub enum Command {
         reply_to: Option<QuotedMessage>,
         message_id: Option<String>,
         timestamp_ms: i64,
+    },
+    EditMessage {
+        jid: String,
+        message_id: String,
+        text: String,
+    },
+    MessageEdited {
+        session: u64,
+        jid: String,
+        message_id: String,
+        text: String,
+        edited_at: i64,
+        ok: bool,
     },
     DeleteMessages {
         jid: String,
@@ -920,6 +933,30 @@ impl Worker {
                                 reply_to,
                                 message_id,
                                 timestamp_ms,
+                            );
+                        }
+                        Command::EditMessage {
+                            jid,
+                            message_id,
+                            text,
+                        } => {
+                            self.handle_edit_message(jid, message_id, text);
+                        }
+                        Command::MessageEdited {
+                            session,
+                            jid,
+                            message_id,
+                            text,
+                            edited_at,
+                            ok,
+                        } => {
+                            self.handle_message_edited(
+                                session,
+                                jid,
+                                message_id,
+                                text,
+                                edited_at,
+                                ok,
                             );
                         }
                         Command::DeleteMessages {
@@ -3929,6 +3966,95 @@ impl Worker {
                 timestamp_ms,
             });
         });
+    }
+
+    fn handle_edit_message(&self, jid: String, message_id: String, text: String) {
+        if !self.connected {
+            return;
+        }
+        let Some(trimmed) = normalize_outgoing_text(&text) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let canonical = self.lid_dir.canonical_str(&jid);
+        let Ok(parsed_jid) = canonical.parse::<Jid>() else {
+            return;
+        };
+        let Ok(parsed_id) = MessageId::try_from(message_id.clone()) else {
+            return;
+        };
+        let outgoing = build_outgoing_text_message(&trimmed, None, None, None);
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        let edited_at = chrono::Utc::now().timestamp_millis();
+        tokio::spawn(async move {
+            let ok = match MessageRef::new(&parsed_jid, parsed_id, None, true) {
+                Ok(target) => match client.edit_message(EditRequest::new(target, outgoing)).await {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            chat_jid = %canonical,
+                            reason = %protocol_summary(&err.to_string()),
+                            "Failed to edit message"
+                        );
+                        false
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        chat_jid = %canonical,
+                        reason = %protocol_summary(&err.to_string()),
+                        "Invalid message reference for edit"
+                    );
+                    false
+                }
+            };
+            let _ = cmd_tx.send(Command::MessageEdited {
+                session,
+                jid: canonical,
+                message_id,
+                text: trimmed,
+                edited_at,
+                ok,
+            });
+        });
+    }
+
+    fn handle_message_edited(
+        &mut self,
+        session: u64,
+        jid: String,
+        message_id: String,
+        text: String,
+        edited_at: i64,
+        ok: bool,
+    ) {
+        if session != self.session_gen {
+            return;
+        }
+        if !ok {
+            self.emit(BackendEvent::Error("Could not edit message.".to_string()));
+            return;
+        }
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let canonical = self.lid_dir.canonical_str(&jid);
+        if store
+            .apply_message_edit(&canonical, &message_id, &text, edited_at)
+            .unwrap_or(false)
+        {
+            self.chats_dirty = true;
+            if self
+                .open_chat
+                .as_ref()
+                .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == canonical)
+            {
+                self.open_chat_dirty = true;
+            }
+        }
     }
 
     fn handle_send_text(&self, jid: String, text: String, reply_to: Option<QuotedMessage>) {

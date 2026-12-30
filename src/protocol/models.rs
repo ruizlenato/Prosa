@@ -182,7 +182,14 @@ pub struct MessageItem {
 }
 
 pub const REVOKE_WINDOW_MS: i64 = 2 * 24 * 60 * 60 * 1000;
+pub const EDIT_WINDOW_MS: i64 = 15 * 60 * 1000;
 pub const STATUS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditingMessage {
+    pub message_id: String,
+    pub original_text: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct NewStatus {
@@ -252,6 +259,17 @@ impl MessageItem {
         self.is_from_me
             && !self.is_deleted
             && now_ms.saturating_sub(self.timestamp) <= REVOKE_WINDOW_MS
+    }
+
+    pub fn can_edit(&self, now_ms: i64) -> bool {
+        self.is_from_me
+            && !self.is_deleted
+            && self.media_type == "text"
+            && self
+                .text_content
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            && now_ms.saturating_sub(self.timestamp) < EDIT_WINDOW_MS
     }
 }
 
@@ -343,5 +361,23 @@ mod tests {
         assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["own", "peer"]), now));
         assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["own", "revoked"]), now));
         assert!(!selection_can_revoke_for_everyone(&messages, &ids(&["missing"]), now));
+    }
+
+    #[test]
+    fn edit_window_allows_only_own_recent_non_empty_text_messages() {
+        let now = 10 * EDIT_WINDOW_MS;
+        assert!(message("a", true, false, now).can_edit(now));
+        assert!(message("a", true, false, now - EDIT_WINDOW_MS + 1).can_edit(now));
+        assert!(!message("a", true, false, now - EDIT_WINDOW_MS).can_edit(now));
+        assert!(!message("a", false, false, now).can_edit(now));
+        assert!(!message("a", true, true, now).can_edit(now));
+
+        let mut media_msg = message("img", true, false, now);
+        media_msg.media_type = "image".to_string();
+        assert!(!media_msg.can_edit(now));
+
+        let mut empty_msg = message("empty", true, false, now);
+        empty_msg.text_content = Some("   ".to_string());
+        assert!(!empty_msg.can_edit(now));
     }
 }

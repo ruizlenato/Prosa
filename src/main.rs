@@ -49,6 +49,7 @@ enum Message {
     DownloadMedia(String),
     MarkAudioPlayed(String, String, String),
     SendText(String, String, Option<QuotedMessage>),
+    EditMessage(String, String, String),
     DeleteMessages(String, Vec<MessageDeleteTarget>, bool),
     DismissError,
     LeftPanelRatioChanged(f64),
@@ -539,6 +540,13 @@ impl Component for ProsaApp {
                     reply_to,
                 });
             }
+            Message::EditMessage(jid, message_id, text) => {
+                self.backend.send(Command::EditMessage {
+                    jid,
+                    message_id,
+                    text,
+                });
+            }
             Message::DeleteMessages(jid, targets, for_everyone) => {
                 self.backend.send(Command::DeleteMessages {
                     jid,
@@ -672,6 +680,8 @@ impl Component for ProsaApp {
                 });
                 let send_text_cb = context
                     .callback(|(jid, text, reply_to)| Message::SendText(jid, text, reply_to));
+                let edit_message_cb = context
+                    .callback(|(jid, message_id, text)| Message::EditMessage(jid, message_id, text));
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
                 let delete_cb = context.callback(|(jid, targets, for_everyone)| {
                     Message::DeleteMessages(jid, targets, for_everyone)
@@ -703,6 +713,7 @@ impl Component for ProsaApp {
                     on_download_media: download_cb,
                     on_mark_audio_played: mark_audio_played_cb,
                     on_send_text: send_text_cb,
+                    on_edit_message: edit_message_cb,
                     on_delete_messages: delete_cb,
                     on_dismiss_error: dismiss_error_cb,
                     error: self.error.clone(),

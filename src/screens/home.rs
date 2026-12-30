@@ -1,7 +1,7 @@
 use crate::components::assets::default_avatar_uri;
 use crate::protocol::models::{
-    ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, StatusGroup, TypingParticipant,
-    selection_can_revoke_for_everyone,
+    ChatListItem, EditingMessage, MessageDeleteTarget, MessageItem, QuotedMessage, StatusGroup,
+    TypingParticipant, selection_can_revoke_for_everyone,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +49,7 @@ pub struct HomeProps {
     pub on_download_media: Callback<String>,
     pub on_mark_audio_played: Callback<(String, String, String)>,
     pub on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
+    pub on_edit_message: Callback<(String, String, String)>,
     pub on_delete_messages: Callback<(String, Vec<MessageDeleteTarget>, bool)>,
     pub on_dismiss_error: Callback<()>,
     pub error: Option<String>,
@@ -98,6 +99,8 @@ pub enum HomeMessage {
     DragMove { x: f64, pressed: bool },
     StartReply(QuotedMessage),
     CancelReply,
+    StartEdit(EditingMessage),
+    CancelEdit,
     TypeToFocus(char),
     StartSelect(String),
     ToggleSelect(String),
@@ -132,6 +135,7 @@ pub struct HomeScreen {
     selected_chat: Option<String>,
     last_prop_selected_chat: Option<String>,
     reply_by_chat: HashMap<String, QuotedMessage>,
+    editing_message: Option<EditingMessage>,
     composer_focus_gen: u64,
     typed_char_event: Option<(u64, char)>,
     composer_focused: Arc<AtomicBool>,
@@ -266,6 +270,7 @@ impl Component for HomeScreen {
             selected_chat: input.selected_chat_jid.clone(),
             last_prop_selected_chat: input.selected_chat_jid.clone(),
             reply_by_chat: HashMap::new(),
+            editing_message: None,
             composer_focus_gen: 0,
             typed_char_event: None,
             composer_focused: Arc::new(AtomicBool::new(false)),
@@ -358,6 +363,7 @@ impl Component for HomeScreen {
             HomeMessage::SelectChat(jid) => {
                 self.selected_chat = Some(jid.clone());
                 (self.on_close_media).call(());
+                self.editing_message = None;
                 self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
                 self.typed_char_event = None;
                 self.composer_focused.store(false, Ordering::Release);
@@ -406,6 +412,7 @@ impl Component for HomeScreen {
             }
             HomeMessage::StartReply(quoted) => {
                 if let Some(ref jid) = self.selected_chat {
+                    self.editing_message = None;
                     self.reply_by_chat.insert(jid.clone(), quoted);
                     self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
                 }
@@ -414,6 +421,16 @@ impl Component for HomeScreen {
                 if let Some(ref jid) = self.selected_chat {
                     self.reply_by_chat.remove(jid);
                 }
+            }
+            HomeMessage::StartEdit(editing) => {
+                if let Some(ref jid) = self.selected_chat {
+                    self.reply_by_chat.remove(jid);
+                    self.editing_message = Some(editing);
+                    self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
+                }
+            }
+            HomeMessage::CancelEdit => {
+                self.editing_message = None;
             }
             HomeMessage::TypeToFocus(ch) => {
                 self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
@@ -606,8 +623,11 @@ impl Component for HomeScreen {
             .selected_chat
             .as_ref()
             .and_then(|jid| self.reply_by_chat.get(jid));
+        let active_edit = self.editing_message.as_ref();
         let on_reply = context.callback(HomeMessage::StartReply);
         let on_cancel_reply = context.callback(|_| HomeMessage::CancelReply);
+        let on_start_edit = context.callback(HomeMessage::StartEdit);
+        let on_cancel_edit = context.callback(|_| HomeMessage::CancelEdit);
         let on_type_to_focus = context.callback(HomeMessage::TypeToFocus);
         let selection = chat_detail::MessageSelection {
             active: self.selection_mode,
@@ -747,13 +767,17 @@ impl Component for HomeScreen {
                 &input.on_download_media,
                 &on_open_media,
                 &input.on_send_text,
+                &input.on_edit_message,
                 active_reply,
+                active_edit,
                 self.composer_focus_gen,
                 self.typed_char_event,
                 &self.composer_focused,
                 &on_type_to_focus,
                 &on_reply,
                 &on_cancel_reply,
+                &on_start_edit,
+                &on_cancel_edit,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 true,
@@ -847,13 +871,17 @@ impl Component for HomeScreen {
                 &input.on_download_media,
                 &on_open_media,
                 &input.on_send_text,
+                &input.on_edit_message,
                 active_reply,
+                active_edit,
                 self.composer_focus_gen,
                 self.typed_char_event,
                 &self.composer_focused,
                 &on_type_to_focus,
                 &on_reply,
                 &on_cancel_reply,
+                &on_start_edit,
+                &on_cancel_edit,
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 selected_chat_admins_only,
