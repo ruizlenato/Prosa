@@ -1046,19 +1046,44 @@ pub async fn fetch_media_to_cache(
             if aud.file_length.is_some_and(|n| n as usize > MAX_AUDIO_BYTES) {
                 return MediaOutcome::Unsupported;
             }
-            let Ok(bytes) = client.download(&aud, download_limits_for(MAX_AUDIO_BYTES)).await else {
-                return MediaOutcome::Failed;
-            };
-            if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
-                return MediaOutcome::Failed;
-            }
             let key = meta.cache_key.clone();
             let ext = meta.ext;
+            let prepared = tokio::task::spawn_blocking(move || {
+                let dir = audios_dir();
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = dir.join(format!("{key}.tmp.{}.{seq}", std::process::id()));
+                let final_path = dir.join(format!("{key}.{ext}"));
+                let tmp_file = std::fs::File::create(&tmp_path).ok()?;
+                Some((tmp_path, final_path, tmp_file))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((tmp_path, final_path, tmp_file)) = prepared else {
+                return MediaOutcome::Failed;
+            };
+            let result = client
+                .download_to_writer(&aud, tmp_file, download_limits_for(MAX_AUDIO_BYTES))
+                .await;
+            let Ok(file) = result else {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(&tmp_path);
+                })
+                .await;
+                return MediaOutcome::Failed;
+            };
             let saved_uri = tokio::task::spawn_blocking(move || {
-                let path = audios_dir().join(format!("{key}.{ext}"));
-                write_file_atomic(&path, &bytes)
-                    .ok()
-                    .map(|()| format_file_uri(&path))
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                drop(file);
+                if len == 0 || len as usize > MAX_AUDIO_BYTES {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return None;
+                }
+                if std::fs::rename(&tmp_path, &final_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return None;
+                }
+                Some(format_file_uri(&final_path))
             })
             .await
             .ok()

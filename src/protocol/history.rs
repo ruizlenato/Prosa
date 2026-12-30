@@ -1,4 +1,6 @@
+use whatsapp_rust::wacore::history_sync::HistorySyncStream;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
+use whatsapp_rust::wacore::types::events::LazyHistorySync;
 use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
 use whatsapp_rust::waproto::whatsapp::{self as wa, HistorySync, Message, UserReceipt, web_message_info};
 
@@ -676,52 +678,38 @@ fn parse_status_wmi(
     });
 }
 
-pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
-    let sync_type = history.sync_type as i32;
-    let lid_pairs: Vec<(String, String)> = history
-        .phone_number_to_lid_mappings
-        .into_iter()
-        .filter_map(|m| Some((m.lid_jid?, m.pn_jid?)))
-        .collect();
-    let pushnames: Vec<(String, String)> = history
-        .pushnames
-        .into_iter()
-        .filter_map(|p| Some((p.id?, p.pushname?)))
-        .collect();
-
-    let mut status_updates = Vec::with_capacity(history.status_v3_messages.len());
-    let mut status_revokes = Vec::new();
-    for wmi in &history.status_v3_messages {
-        parse_status_wmi(wmi, &mut status_updates, &mut status_revokes);
+fn parse_history_conversation(
+    conv: &wa::Conversation,
+    status_updates: &mut Vec<ParsedStatusMessage>,
+    status_revokes: &mut Vec<String>,
+) -> Option<ParsedHistoryConversation> {
+    let raw_jid = conv.id.clone();
+    if raw_jid == "status@broadcast" {
+        for hs_msg in &conv.messages {
+            if let Some(wmi) = hs_msg.message.as_option() {
+                parse_status_wmi(wmi, status_updates, status_revokes);
+            }
+        }
+        return None;
+    }
+    if raw_jid.is_empty()
+        || raw_jid.ends_with("@broadcast")
+        || raw_jid.ends_with("@status")
+        || raw_jid.ends_with("@newsletter")
+    {
+        return None;
     }
 
-    let mut conversations = Vec::with_capacity(history.conversations.len());
-    for conv in history.conversations {
-        let raw_jid = conv.id;
-        if raw_jid == "status@broadcast" {
-            for hs_msg in &conv.messages {
-                if let Some(wmi) = hs_msg.message.as_option() {
-                    parse_status_wmi(wmi, &mut status_updates, &mut status_revokes);
-                }
-            }
-            continue;
-        }
-        if raw_jid.is_empty()
-            || raw_jid.ends_with("@broadcast")
-            || raw_jid.ends_with("@status")
-            || raw_jid.ends_with("@newsletter")
-        {
-            continue;
-        }
-
-        let archived = conv.archived.unwrap_or(false)
-            || conv.suspended.unwrap_or(false)
-            || conv.terminated.unwrap_or(false);
-        let name = conv
-            .display_name
-            .filter(|s| !s.is_empty())
-            .or_else(|| conv.name.filter(|s| !s.is_empty()))
-            .unwrap_or_default();
+    let archived = conv.archived.unwrap_or(false)
+        || conv.suspended.unwrap_or(false)
+        || conv.terminated.unwrap_or(false);
+    let name = conv
+        .display_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| conv.name.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+        .to_string();
         let pinned = conv.pinned.unwrap_or(0) > 0;
         let muted = conv.mute_end_time.unwrap_or(0) > 0;
         let last_msg_time_ms = conv.last_msg_timestamp.unwrap_or(0) as i64 * 1000;
@@ -847,19 +835,57 @@ pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
             });
         }
 
-        conversations.push(ParsedHistoryConversation {
-            raw_jid,
-            name,
-            pinned,
-            archived,
-            muted,
-            last_msg_time_ms,
-            unread_count: conv.unread_count,
-            read_through_hint_ms,
-            messages,
-            mutations,
-            hd_upgrades,
-        });
+    Some(ParsedHistoryConversation {
+        raw_jid,
+        name,
+        pinned,
+        archived,
+        muted,
+        last_msg_time_ms,
+        unread_count: conv.unread_count,
+        read_through_hint_ms,
+        messages,
+        mutations,
+        hd_upgrades,
+    })
+}
+
+fn fill_history_remainder(
+    history: HistorySync,
+    mut conversations: Vec<ParsedHistoryConversation>,
+    mut conv_status_updates: Vec<ParsedStatusMessage>,
+    mut conv_status_revokes: Vec<String>,
+) -> ParsedHistoryChunk {
+    let sync_type = history.sync_type as i32;
+    let lid_pairs: Vec<(String, String)> = history
+        .phone_number_to_lid_mappings
+        .into_iter()
+        .filter_map(|m| Some((m.lid_jid?, m.pn_jid?)))
+        .collect();
+    let pushnames: Vec<(String, String)> = history
+        .pushnames
+        .into_iter()
+        .filter_map(|p| Some((p.id?, p.pushname?)))
+        .collect();
+
+    let mut status_updates =
+        Vec::with_capacity(history.status_v3_messages.len() + conv_status_updates.len());
+    let mut status_revokes = Vec::with_capacity(conv_status_revokes.len());
+    for wmi in &history.status_v3_messages {
+        parse_status_wmi(wmi, &mut status_updates, &mut status_revokes);
+    }
+    status_updates.append(&mut conv_status_updates);
+    status_revokes.append(&mut conv_status_revokes);
+
+    if !history.conversations.is_empty() {
+        conversations.reserve(history.conversations.len());
+        for conv in &history.conversations {
+            if let Some(parsed) =
+                parse_history_conversation(conv, &mut status_updates, &mut status_revokes)
+            {
+                conversations.push(parsed);
+            }
+        }
     }
 
     ParsedHistoryChunk {
@@ -870,6 +896,42 @@ pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
         status_updates,
         status_revokes,
     }
+}
+
+#[cfg(test)]
+pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
+    fill_history_remainder(history, Vec::new(), Vec::new(), Vec::new())
+}
+
+pub fn parse_history_sync_stream(mut stream: HistorySyncStream<'_>) -> Option<ParsedHistoryChunk> {
+    let mut conversations = Vec::new();
+    let mut status_updates = Vec::new();
+    let mut status_revokes = Vec::new();
+    let mut conv = wa::Conversation::default();
+
+    loop {
+        ProtoMessage::clear(&mut conv);
+        if !stream.next_conversation_into(&mut conv).ok()? {
+            break;
+        }
+        if let Some(parsed) =
+            parse_history_conversation(&conv, &mut status_updates, &mut status_revokes)
+        {
+            conversations.push(parsed);
+        }
+    }
+
+    let remainder = stream.remainder().ok()?;
+    Some(fill_history_remainder(
+        remainder,
+        conversations,
+        status_updates,
+        status_revokes,
+    ))
+}
+
+pub fn parse_history_sync_lazy(lazy: &LazyHistorySync) -> Option<ParsedHistoryChunk> {
+    parse_history_sync_stream(lazy.stream())
 }
 
 pub fn is_on_demand_sync(sync_type: i32) -> bool {
@@ -1410,5 +1472,106 @@ mod tests {
         etm.context_info = Some(ctx_fwd).into();
         forwarded.extended_text_message = Some(etm).into();
         assert!(extract_status_is_reshared(Some(&forwarded)));
+    }
+
+    #[test]
+    fn streams_history_sync_without_leaking_between_conversations() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        use whatsapp_rust::wacore::history_sync::MAX_DECOMPRESSED;
+
+        let make_text_wmi = |id: &str, chat_jid: &str, text: &str, ts: u64| {
+            let mut key = wa::MessageKey::default();
+            key.id = Some(id.to_string());
+            key.remote_jid = Some(chat_jid.to_string());
+            key.from_me = Some(false);
+            let mut msg = wa::Message::default();
+            msg.conversation = Some(text.to_string());
+            let mut wmi = wa::WebMessageInfo::default();
+            wmi.key = Some(key).into();
+            wmi.message = Some(msg).into();
+            wmi.message_timestamp = Some(ts);
+            let mut hs_msg = wa::HistorySyncMsg::default();
+            hs_msg.message = Some(wmi).into();
+            hs_msg
+        };
+
+        let mut hs = HistorySync::default();
+        hs.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        let mut lid = wa::PhoneNumberToLIDMapping::default();
+        lid.lid_jid = Some("12345@lid".to_string());
+        lid.pn_jid = Some("5511999990001@s.whatsapp.net".to_string());
+        hs.phone_number_to_lid_mappings = vec![lid];
+        let mut pn = wa::Pushname::default();
+        pn.id = Some("5511999990001@s.whatsapp.net".to_string());
+        pn.pushname = Some("Alice".to_string());
+        hs.pushnames = vec![pn];
+
+        let mut status_wmi = make_text_wmi("st_v3", "status@broadcast", "hi", 1_700_000_001)
+            .message
+            .into_option()
+            .unwrap();
+        let mut status_key = status_wmi.key.into_option().unwrap();
+        status_key.participant = Some("5511999990001@s.whatsapp.net".to_string());
+        status_wmi.key = Some(status_key).into();
+        status_wmi.push_name = Some("Alice".to_string());
+        hs.status_v3_messages = vec![status_wmi];
+
+        let mut status_bc_wmi = make_text_wmi(
+            "st_bc",
+            "status@broadcast",
+            "status bc",
+            1_700_000_002,
+        )
+        .message
+        .into_option()
+        .unwrap();
+        let mut status_bc_key = status_bc_wmi.key.into_option().unwrap();
+        status_bc_key.participant = Some("5511999990002@s.whatsapp.net".to_string());
+        status_bc_wmi.key = Some(status_bc_key).into();
+        let mut status_bc = wa::HistorySyncMsg::default();
+        status_bc.message = Some(status_bc_wmi).into();
+        let mut status_conv = wa::Conversation::default();
+        status_conv.id = "status@broadcast".to_string();
+        status_conv.messages = vec![status_bc];
+
+        let mut c1 = wa::Conversation::default();
+        c1.id = "5511999990001@s.whatsapp.net".to_string();
+        c1.display_name = Some("Alice".to_string());
+        c1.messages = vec![
+            make_text_wmi("m1", &c1.id, "first", 1_700_000_010),
+            make_text_wmi("m2", &c1.id, "second", 1_700_000_020),
+        ];
+
+        let mut c2 = wa::Conversation::default();
+        c2.id = "5511999990002@s.whatsapp.net".to_string();
+        c2.messages = vec![make_text_wmi("m3", &c2.id, "third", 1_700_000_030)];
+
+        hs.conversations = vec![c1, status_conv, c2];
+
+        let raw = hs.encode_to_vec();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let expected = parse_history_sync(hs);
+        let streamed =
+            parse_history_sync_stream(HistorySyncStream::new(&compressed, MAX_DECOMPRESSED))
+                .expect("stream decode should succeed");
+
+        assert_eq!(streamed.sync_type, expected.sync_type);
+        assert_eq!(streamed.lid_pairs, expected.lid_pairs);
+        assert_eq!(streamed.pushnames, expected.pushnames);
+        assert_eq!(streamed.status_revokes, expected.status_revokes);
+        assert_eq!(streamed.status_updates.len(), expected.status_updates.len());
+        assert_eq!(streamed.status_updates[0].id, "st_v3");
+        assert_eq!(streamed.status_updates[1].id, "st_bc");
+        assert_eq!(streamed.conversations.len(), 2);
+        assert_eq!(streamed.conversations[0].raw_jid, "5511999990001@s.whatsapp.net");
+        assert_eq!(streamed.conversations[0].messages.len(), 2);
+        assert_eq!(streamed.conversations[1].raw_jid, "5511999990002@s.whatsapp.net");
+        assert_eq!(streamed.conversations[1].messages.len(), 1);
+        assert_eq!(streamed.conversations[1].messages[0].id, "m3");
     }
 }

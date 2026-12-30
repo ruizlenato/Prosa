@@ -35,7 +35,7 @@ use super::history::{
     ParsedHistoryMessage, ParsedStatusMessage, extract_mentioned_jids, extract_message_content,
     extract_message_mutation, extract_paired_media_upgrade, extract_quoted_message,
     extract_status_bg_argb, extract_status_is_reshared, is_initial_messages_sync,
-    is_on_demand_sync, parse_history_sync,
+    is_on_demand_sync, parse_history_sync_lazy,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -603,6 +603,7 @@ struct PendingConversation {
     last_msg_time_ms: i64,
     unread_count: Option<u32>,
     read_through_hint_ms: i64,
+    chat_known: Option<bool>,
     metadata_applied: bool,
     newest_ms: i64,
     conv_saved: usize,
@@ -622,6 +623,7 @@ impl PendingConversation {
             last_msg_time_ms: conv.last_msg_time_ms,
             unread_count: conv.unread_count,
             read_through_hint_ms: conv.read_through_hint_ms,
+            chat_known: None,
             metadata_applied: false,
             newest_ms: 0,
             conv_saved: 0,
@@ -2150,7 +2152,10 @@ impl Worker {
                         if is_from_me {
                             let _ = store.mark_read_through(&chat_jid, ts_ms);
                         } else if is_open_chat {
-                            if let Ok((targets, max_ts)) = store.mark_chat_read_all(&chat_jid) {
+                            if let Ok((targets, max_ts, changed)) =
+                                store.mark_chat_read_all(&chat_jid)
+                                && changed
+                            {
                                 open_reads.push((chat_jid, targets, max_ts));
                             }
                         } else {
@@ -2522,13 +2527,8 @@ impl Worker {
         let session = self.session_gen;
         let cmd_tx = self.cmd_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let raw = lazy.decompress().ok();
+            let chunk = parse_history_sync_lazy(&lazy);
             drop(lazy);
-            let history = raw
-                .as_deref()
-                .and_then(|bytes| whatsapp_rust::waproto::codec::history_sync_decode(bytes).ok());
-            drop(raw);
-            let chunk = history.map(parse_history_sync);
             let _ = cmd_tx.send(Command::HistoryChunkDecoded { session, chunk });
         });
     }
@@ -2671,7 +2671,9 @@ impl Worker {
                 };
 
                 let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
-                let chat_known = store.chat_exists(&chat_jid);
+                let chat_known = *conv
+                    .chat_known
+                    .get_or_insert_with(|| store.chat_exists(&chat_jid));
                 let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
 
                 if !conv.metadata_applied {
@@ -3380,7 +3382,9 @@ impl Worker {
         let read_update = store
             .mark_chat_read_all(&jid)
             .ok()
-            .map(|(targets, max_ts)| (targets, max_ts, store.get_chat_list()));
+            .and_then(|(targets, max_ts, changed)| {
+                changed.then(|| (targets, max_ts, store.get_chat_list()))
+            });
         self.enqueue_auto_images(&messages);
         self.enqueue_missing_video_hq_thumbs(&jid, &messages);
         self.stamp_media_downloading(&mut messages);
@@ -4633,5 +4637,79 @@ mod tests {
             .as_option()
             .expect("reply embeds quoted_message");
         assert_eq!(quoted_proto.conversation.as_deref(), Some("original text"));
+    }
+
+    #[test]
+    fn on_demand_unknown_conv_preserves_chat_known_across_sub_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x55u8; 32]).unwrap();
+        let (cmd_tx, _cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::channel();
+        let mut worker = Worker::new(cmd_tx, event_tx, Arc::new(|| {}));
+        worker.store = Some(store);
+
+        let chat_jid = "551188887777@s.whatsapp.net";
+        let total_msgs = HISTORY_BATCH_MESSAGE_LIMIT + 5;
+        let messages: Vec<ParsedHistoryMessage> = (0..total_msgs)
+            .map(|i| ParsedHistoryMessage {
+                id: format!("od_{i}"),
+                is_from_me: false,
+                raw_sender: chat_jid.to_string(),
+                text_content: Some(format!("msg {i}")),
+                kind: MessageKind::Text,
+                raw_proto: None,
+                timestamp_ms: 1_700_000_000_000 + i as i64 * 1000,
+                push_name: "Bob".to_string(),
+                verified_biz_name: None,
+                is_delivered: true,
+                is_read: false,
+                is_played: false,
+                user_receipts: Vec::new(),
+                reactions: Vec::new(),
+                quoted: None,
+                mentioned_jids: Vec::new(),
+            })
+            .collect();
+
+        let chunk = ParsedHistoryChunk {
+            sync_type: wa::history_sync::HistorySyncType::ON_DEMAND as i32,
+            lid_pairs: Vec::new(),
+            pushnames: Vec::new(),
+            status_updates: Vec::new(),
+            status_revokes: Vec::new(),
+            conversations: vec![ParsedHistoryConversation {
+                raw_jid: chat_jid.to_string(),
+                name: "Bob".to_string(),
+                pinned: false,
+                archived: false,
+                muted: false,
+                last_msg_time_ms: 1_700_000_000_000 + (total_msgs as i64 - 1) * 1000,
+                unread_count: Some(3),
+                read_through_hint_ms: 0,
+                messages,
+                mutations: Vec::new(),
+                hd_upgrades: Vec::new(),
+            }],
+        };
+
+        worker
+            .pending_history_chunks
+            .push_back(PendingHistoryChunk::from_chunk(chunk));
+
+        worker.process_next_history_batch();
+        assert_eq!(worker.pending_history_chunks.len(), 1);
+        assert_eq!(
+            worker.pending_history_chunks[0].conversations[0].chat_known,
+            Some(false)
+        );
+        assert!(worker.store.as_ref().unwrap().chat_exists(chat_jid));
+
+        worker.process_next_history_batch();
+        assert!(worker.pending_history_chunks.is_empty());
+
+        let chats = worker.store.as_ref().unwrap().get_chat_list();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].jid, chat_jid);
+        assert_eq!(chats[0].unread_count, 3);
     }
 }
