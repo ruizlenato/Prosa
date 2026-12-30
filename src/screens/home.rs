@@ -28,8 +28,8 @@ const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
 
 #[derive(Clone)]
 pub struct HomeProps {
-    pub chat_list: Arc<[ChatListItem]>,
-    pub channel_list: Arc<[ChatListItem]>,
+    pub chat_list: Arc<[Arc<ChatListItem>]>,
+    pub channel_list: Arc<[Arc<ChatListItem>]>,
     pub status_groups: Arc<[StatusGroup]>,
     pub typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     pub profile_picture_url: Option<String>,
@@ -686,7 +686,7 @@ impl Component for HomeScreen {
         let messages_loading = self.selected_chat.is_some() && !messages_loaded_for_selected;
 
         let content: View = if self.selected_nav == "channels" {
-            let active: &[ChatListItem] = &input.channel_list;
+            let active: &[Arc<ChatListItem>] = &input.channel_list;
 
             let selected_chat_name = self.selected_chat.as_ref().and_then(|jid| {
                 active

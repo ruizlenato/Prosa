@@ -10,7 +10,7 @@ use windows_reactor::*;
 #[derive(Clone)]
 pub struct ChatListPanelProps {
     pub title: String,
-    pub chats: Arc<[ChatListItem]>,
+    pub chats: Arc<[Arc<ChatListItem>]>,
     pub typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     pub search_text: String,
     pub selected_chat: Option<String>,
@@ -33,8 +33,7 @@ impl PartialEq for ChatListPanelProps {
 
 #[derive(Clone)]
 struct ChatRowProps {
-    chats: Arc<[ChatListItem]>,
-    index: usize,
+    item: Arc<ChatListItem>,
     typing: Vec<TypingParticipant>,
     is_selected: bool,
     today: chrono::NaiveDate,
@@ -44,9 +43,7 @@ struct ChatRowProps {
 
 impl PartialEq for ChatRowProps {
     fn eq(&self, other: &Self) -> bool {
-        let same_item = (self.index == other.index && Arc::ptr_eq(&self.chats, &other.chats))
-            || self.chats.get(self.index) == other.chats.get(other.index);
-        same_item
+        (Arc::ptr_eq(&self.item, &other.item) || self.item == other.item)
             && self.typing == other.typing
             && self.is_selected == other.is_selected
             && self.today == other.today
@@ -67,11 +64,8 @@ impl Component for ChatRow {
     fn update(&mut self, _message: Self::Message, _context: &ComponentContext<Self>) {}
 
     fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
-        let Some(item) = input.chats.get(input.index) else {
-            return Border::new().into();
-        };
         chat_row::chat_row(
-            item,
+            input.item.as_ref(),
             &input.typing,
             default_avatar_uri(),
             input.is_selected,
@@ -82,7 +76,7 @@ impl Component for ChatRow {
     }
 }
 
-fn build_lower_names(chats: &[ChatListItem]) -> Vec<String> {
+fn build_lower_names(chats: &[Arc<ChatListItem>]) -> Vec<String> {
     chats
         .iter()
         .map(|item| item.display_name.to_lowercase())
@@ -90,7 +84,7 @@ fn build_lower_names(chats: &[ChatListItem]) -> Vec<String> {
 }
 
 pub struct ChatListPanel {
-    cached_chats: Arc<[ChatListItem]>,
+    cached_chats: Arc<[Arc<ChatListItem>]>,
     cached_lower: Vec<String>,
 }
 
@@ -163,7 +157,7 @@ impl Component for ChatListPanel {
                         .get(*index)
                         .is_some_and(|name| name.contains(&search_lower))
             })
-            .map(|(index, item)| {
+            .map(|(_, item)| {
                 let jid = item.jid.as_str();
                 let is_selected = selected_chat == Some(jid);
                 let typing = input
@@ -172,8 +166,7 @@ impl Component for ChatListPanel {
                     .cloned()
                     .unwrap_or_default();
                 let cell = View::component::<ChatRow>(ChatRowProps {
-                    chats: Arc::clone(&self.cached_chats),
-                    index,
+                    item: Arc::clone(item),
                     typing,
                     is_selected,
                     today,

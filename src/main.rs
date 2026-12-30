@@ -73,8 +73,8 @@ struct ProsaApp {
     error: Option<String>,
     sync_total: i32,
     sync_completed_count: i32,
-    chat_list: Arc<[ChatListItem]>,
-    channel_list: Arc<[ChatListItem]>,
+    chat_list: Arc<[Arc<ChatListItem>]>,
+    channel_list: Arc<[Arc<ChatListItem>]>,
     status_groups: Arc<[StatusGroup]>,
     typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
     profile_picture_url: Option<String>,
@@ -106,6 +106,27 @@ fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<Pros
 
 fn wrap_messages(messages: Vec<MessageItem>) -> Arc<[Arc<MessageItem>]> {
     messages.into_iter().map(Arc::new).collect()
+}
+
+fn update_chat_list(
+    prev: &[Arc<ChatListItem>],
+    next: Vec<ChatListItem>,
+) -> Arc<[Arc<ChatListItem>]> {
+    let existing_by_jid: HashMap<&str, &Arc<ChatListItem>> = prev
+        .iter()
+        .map(|item| (item.jid.as_str(), item))
+        .collect();
+    next.into_iter()
+        .map(|item| {
+            if let Some(existing) = existing_by_jid.get(item.jid.as_str())
+                && existing.as_ref() == &item
+            {
+                Arc::clone(existing)
+            } else {
+                Arc::new(item)
+            }
+        })
+        .collect()
 }
 
 impl ProsaApp {
@@ -177,7 +198,7 @@ impl ProsaApp {
                     }
                 },
                 BackendEvent::ChatsUpdated(chats) => {
-                    self.chat_list = Arc::from(chats);
+                    self.chat_list = update_chat_list(&self.chat_list, chats);
                 }
                 BackendEvent::StatusesUpdated(groups) => {
                     self.status_groups = Arc::from(groups);
