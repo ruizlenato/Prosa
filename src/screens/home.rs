@@ -20,11 +20,10 @@ use windows::Media::Playback::MediaPlayer;
 use windows::core::HSTRING;
 use windows_reactor::*;
 
-pub const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
-const MIN_LEFT_PANEL_RATIO: f64 = 0.18;
-const MAX_LEFT_PANEL_RATIO: f64 = 0.55;
-const MIN_LEFT_PANEL_WIDTH: f64 = 280.0;
-const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
+pub const DEFAULT_LEFT_PANEL_WIDTH: f64 = 366.0;
+pub const MIN_LEFT_PANEL_WIDTH: f64 = 260.0;
+pub const MAX_LEFT_PANEL_WIDTH: f64 = 640.0;
+const MIN_CONVERSATION_WIDTH: f64 = 380.0;
 
 #[derive(Clone)]
 pub struct HomeProps {
@@ -41,7 +40,7 @@ pub struct HomeProps {
     pub messages_open_generation: u64,
     pub has_older: bool,
     pub jump_request: Option<(u64, String)>,
-    pub left_panel_ratio: f64,
+    pub left_panel_width: f64,
     pub pane_open: bool,
     pub scheme: ColorScheme,
     pub on_chat_selected: Callback<String>,
@@ -54,7 +53,7 @@ pub struct HomeProps {
     pub on_delete_messages: Callback<(String, Vec<MessageDeleteTarget>, bool)>,
     pub on_dismiss_error: Callback<()>,
     pub error: Option<String>,
-    pub on_left_panel_ratio_changed: Callback<f64>,
+    pub on_left_panel_width_changed: Callback<f64>,
     pub on_open_media: Callback<String>,
     pub on_close_media: Callback<()>,
     pub on_open_status: Callback<(String, usize)>,
@@ -79,7 +78,7 @@ impl PartialEq for HomeProps {
             && self.messages_open_generation == other.messages_open_generation
             && self.has_older == other.has_older
             && self.jump_request == other.jump_request
-            && (self.left_panel_ratio - other.left_panel_ratio).abs() < 0.0001
+            && (self.left_panel_width - other.left_panel_width).abs() < 0.1
             && self.pane_open == other.pane_open
             && self.scheme == other.scheme
             && self.error == other.error
@@ -142,7 +141,7 @@ pub struct HomeScreen {
     composer_focus_gen: u64,
     typed_char_event: Option<(u64, char)>,
     composer_focused: Arc<AtomicBool>,
-    left_panel_ratio: f64,
+    left_panel_width: f64,
     panel_width: f64,
     panel_probe: ElementRef<ScrollView>,
     _panel_observation: ElementObservation,
@@ -154,7 +153,7 @@ pub struct HomeScreen {
     on_chat_selected: Callback<String>,
     on_download_media: Callback<String>,
     on_mark_audio_played: Callback<(String, String, String)>,
-    on_left_panel_ratio_changed: Callback<f64>,
+    on_left_panel_width_changed: Callback<f64>,
     on_open_media: Callback<String>,
     on_close_media: Callback<()>,
     on_open_status: Callback<(String, usize)>,
@@ -278,7 +277,7 @@ impl Component for HomeScreen {
             composer_focus_gen: 0,
             typed_char_event: None,
             composer_focused: Arc::new(AtomicBool::new(false)),
-            left_panel_ratio: input.left_panel_ratio,
+            left_panel_width: input.left_panel_width,
             panel_width: 852.0,
             panel_probe,
             _panel_observation: panel_observation,
@@ -290,7 +289,7 @@ impl Component for HomeScreen {
             on_chat_selected: input.on_chat_selected.clone(),
             on_download_media: input.on_download_media.clone(),
             on_mark_audio_played: input.on_mark_audio_played.clone(),
-            on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
+            on_left_panel_width_changed: input.on_left_panel_width_changed.clone(),
             on_open_media: input.on_open_media.clone(),
             on_close_media: input.on_close_media.clone(),
             on_open_status: input.on_open_status.clone(),
@@ -306,12 +305,12 @@ impl Component for HomeScreen {
         self.on_chat_selected = input.on_chat_selected.clone();
         self.on_download_media = input.on_download_media.clone();
         self.on_mark_audio_played = input.on_mark_audio_played.clone();
-        self.on_left_panel_ratio_changed = input.on_left_panel_ratio_changed.clone();
+        self.on_left_panel_width_changed = input.on_left_panel_width_changed.clone();
         self.on_open_media = input.on_open_media.clone();
         self.on_close_media = input.on_close_media.clone();
         self.on_open_status = input.on_open_status.clone();
         if !self.is_dragging {
-            self.left_panel_ratio = input.left_panel_ratio;
+            self.left_panel_width = input.left_panel_width;
         }
         if input.selected_chat_jid != self.last_prop_selected_chat {
             if self.selected_chat == self.last_prop_selected_chat {
@@ -401,16 +400,16 @@ impl Component for HomeScreen {
             HomeMessage::DragEnd => {
                 if self.is_dragging {
                     self.is_dragging = false;
-                    (self.on_left_panel_ratio_changed).call(self.left_panel_ratio);
+                    (self.on_left_panel_width_changed).call(self.left_panel_width);
                 }
             }
             HomeMessage::DragMove { x, pressed } => {
                 if self.is_dragging {
                     if !pressed {
                         self.is_dragging = false;
-                        (self.on_left_panel_ratio_changed).call(self.left_panel_ratio);
+                        (self.on_left_panel_width_changed).call(self.left_panel_width);
                     } else {
-                        self.left_panel_ratio = ratio_from_drag_x(self.panel_width, x);
+                        self.left_panel_width = clamp_left_panel_width(self.panel_width, x);
                     }
                 }
             }
@@ -645,7 +644,7 @@ impl Component for HomeScreen {
 
         let set_search_text = context.callback(HomeMessage::SearchChanged);
         let set_selected_chat = context.callback(HomeMessage::SelectChat);
-        let left_width = compute_left_panel_width(self.panel_width, self.left_panel_ratio);
+        let left_width = clamp_left_panel_width(self.panel_width, self.left_panel_width);
         let active_reply = self
             .selected_chat
             .as_ref()
@@ -1236,20 +1235,18 @@ fn profile_footer(scheme: ColorScheme, profile_uri: &str, pane_open: bool) -> Vi
     footer.into()
 }
 
-fn compute_left_panel_width(panel_width: f64, ratio: f64) -> f64 {
-    let max_px =
-        (panel_width * MAX_LEFT_PANEL_RATIO).clamp(MIN_LEFT_PANEL_WIDTH, MAX_LEFT_PANEL_WIDTH);
-    (panel_width * ratio).clamp(MIN_LEFT_PANEL_WIDTH, max_px)
-}
-
-fn ratio_from_drag_x(panel_width: f64, x: f64) -> f64 {
+fn clamp_left_panel_width(panel_width: f64, width: f64) -> f64 {
+    let requested = if width.is_finite() {
+        width
+    } else {
+        DEFAULT_LEFT_PANEL_WIDTH
+    };
     if panel_width <= 0.0 {
-        return DEFAULT_LEFT_PANEL_RATIO;
+        return requested.clamp(MIN_LEFT_PANEL_WIDTH, MAX_LEFT_PANEL_WIDTH);
     }
-    let max_px =
-        (panel_width * MAX_LEFT_PANEL_RATIO).clamp(MIN_LEFT_PANEL_WIDTH, MAX_LEFT_PANEL_WIDTH);
-    let clamped_px = x.clamp(MIN_LEFT_PANEL_WIDTH, max_px);
-    (clamped_px / panel_width).clamp(MIN_LEFT_PANEL_RATIO, MAX_LEFT_PANEL_RATIO)
+    let max_px = (panel_width - MIN_CONVERSATION_WIDTH)
+        .clamp(MIN_LEFT_PANEL_WIDTH, MAX_LEFT_PANEL_WIDTH);
+    requested.clamp(MIN_LEFT_PANEL_WIDTH, max_px)
 }
 
 fn splitter_line_style(scheme: ColorScheme, hovered: bool, dragging: bool) -> (f64, Color) {
@@ -1393,19 +1390,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn left_panel_width_scales_proportionally_and_clamps() {
-        assert!((compute_left_panel_width(900.0, 0.36) - 324.0).abs() < 0.01);
-        assert!((compute_left_panel_width(1280.0, 0.36) - 460.8).abs() < 0.01);
-        assert!((compute_left_panel_width(1920.0, 0.36) - 540.0).abs() < 0.01);
-        assert!((compute_left_panel_width(600.0, 0.36) - 280.0).abs() < 0.01);
+    fn left_panel_width_stays_fixed_and_clamps_to_available_space() {
+        assert!((clamp_left_panel_width(900.0, DEFAULT_LEFT_PANEL_WIDTH) - 366.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(1280.0, DEFAULT_LEFT_PANEL_WIDTH) - 366.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(1920.0, DEFAULT_LEFT_PANEL_WIDTH) - 366.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(700.0, DEFAULT_LEFT_PANEL_WIDTH) - 320.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(600.0, DEFAULT_LEFT_PANEL_WIDTH) - 260.0).abs() < 0.01);
     }
 
     #[test]
-    fn drag_x_updates_and_clamps_left_panel_ratio() {
-        let ratio = ratio_from_drag_x(1000.0, 400.0);
-        assert!((ratio - 0.40).abs() < 0.001);
-        assert!((ratio_from_drag_x(1000.0, 100.0) - 0.28).abs() < 0.001);
-        assert!((ratio_from_drag_x(1000.0, 900.0) - 0.54).abs() < 0.001);
-        assert!((ratio_from_drag_x(0.0, 400.0) - DEFAULT_LEFT_PANEL_RATIO).abs() < 0.001);
+    fn drag_x_clamps_left_panel_width() {
+        assert!((clamp_left_panel_width(1000.0, 400.0) - 400.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(1000.0, 100.0) - 260.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(1000.0, 900.0) - 620.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(1920.0, 900.0) - 640.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(0.0, 400.0) - 400.0).abs() < 0.01);
+        assert!((clamp_left_panel_width(1280.0, f64::NAN) - 366.0).abs() < 0.01);
     }
 }

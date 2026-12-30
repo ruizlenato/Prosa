@@ -52,7 +52,7 @@ enum Message {
     EditMessage(String, String, String),
     DeleteMessages(String, Vec<MessageDeleteTarget>, bool),
     DismissError,
-    LeftPanelRatioChanged(f64),
+    LeftPanelWidthChanged(f64),
     OpenMedia(String),
     CloseMedia,
     SelectMedia(String),
@@ -89,7 +89,7 @@ struct ProsaApp {
     older_available: bool,
     jump_seq: u64,
     jump_request: Option<(u64, String)>,
-    left_panel_ratio: f64,
+    left_panel_width: f64,
     render_gen: u64,
     lightbox_message_id: Option<String>,
     lightbox_items: Arc<[screens::lightbox::LightboxItem]>,
@@ -391,8 +391,8 @@ impl ProsaApp {
                 BackendEvent::ChatPresenceChanged(typing) => {
                     self.typing_by_chat = Arc::new(typing);
                 }
-                BackendEvent::LeftPanelRatioLoaded(ratio) => {
-                    self.left_panel_ratio = ratio;
+                BackendEvent::LeftPanelWidthLoaded(width) => {
+                    self.left_panel_width = width;
                 }
                 BackendEvent::NotificationOpenChat(jid) => {
                     if self.screen == AppScreen::Main {
@@ -466,7 +466,7 @@ impl Component for ProsaApp {
             older_available: false,
             jump_seq: 0,
             jump_request: None,
-            left_panel_ratio: screens::home::DEFAULT_LEFT_PANEL_RATIO,
+            left_panel_width: screens::home::DEFAULT_LEFT_PANEL_WIDTH,
             render_gen: 0,
             lightbox_message_id: None,
             lightbox_items: Arc::from([]),
@@ -570,9 +570,9 @@ impl Component for ProsaApp {
                 });
             }
             Message::DismissError => self.error = None,
-            Message::LeftPanelRatioChanged(ratio) => {
-                self.left_panel_ratio = ratio;
-                self.backend.send(Command::SetLeftPanelRatio(ratio));
+            Message::LeftPanelWidthChanged(width) => {
+                self.left_panel_width = width;
+                self.backend.send(Command::SetLeftPanelWidth(width));
             }
             Message::OpenMedia(message_id) => {
                 self.lightbox_message_id = Some(message_id);
@@ -697,7 +697,7 @@ impl Component for ProsaApp {
                     .callback(|(jid, text, reply_to)| Message::SendText(jid, text, reply_to));
                 let edit_message_cb = context
                     .callback(|(jid, message_id, text)| Message::EditMessage(jid, message_id, text));
-                let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
+                let width_cb = context.callback(Message::LeftPanelWidthChanged);
                 let delete_cb = context.callback(|(jid, targets, for_everyone)| {
                     Message::DeleteMessages(jid, targets, for_everyone)
                 });
@@ -720,7 +720,7 @@ impl Component for ProsaApp {
                     messages_open_generation: self.messages_open_generation,
                     has_older: self.older_available,
                     jump_request: self.jump_request.clone(),
-                    left_panel_ratio: self.left_panel_ratio,
+                    left_panel_width: self.left_panel_width,
                     pane_open: self.pane_open,
                     scheme: self.scheme,
                     on_chat_selected: select_cb,
@@ -733,7 +733,7 @@ impl Component for ProsaApp {
                     on_delete_messages: delete_cb,
                     on_dismiss_error: dismiss_error_cb,
                     error: self.error.clone(),
-                    on_left_panel_ratio_changed: ratio_cb,
+                    on_left_panel_width_changed: width_cb,
                     on_open_media: open_media_cb,
                     on_close_media: close_media_cb,
                     on_open_status: open_status_cb,

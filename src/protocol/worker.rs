@@ -55,7 +55,7 @@ const OLDER_MESSAGE_PAGE: i64 = 40;
 const HISTORY_BATCH_CONV_LIMIT: usize = 50;
 const HISTORY_BATCH_MESSAGE_LIMIT: usize = 400;
 const MAX_CONCURRENT_VIDEO_THUMBS: usize = 2;
-const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
+const META_LEFT_PANEL_WIDTH: &str = "ui.left_panel_width";
 const TYPING_TTL: Duration = Duration::from_secs(25);
 const MAX_OUTGOING_TEXT_BYTES: usize = 65_536;
 
@@ -289,10 +289,10 @@ fn prune_typing_map(
     removed
 }
 
-fn parse_panel_ratio(raw: &str) -> Option<f64> {
+fn parse_panel_width(raw: &str) -> Option<f64> {
     let parsed = raw.trim().parse::<f64>().ok()?;
-    if parsed.is_finite() {
-        Some(parsed.clamp(0.18, 0.55))
+    if parsed.is_finite() && parsed >= 100.0 {
+        Some(parsed.clamp(260.0, 640.0))
     } else {
         None
     }
@@ -402,7 +402,7 @@ pub enum Command {
         sender_jid: String,
         text: String,
     },
-    SetLeftPanelRatio(f64),
+    SetLeftPanelWidth(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
     HistoryChunkDecoded { session: u64, chunk: Option<ParsedHistoryChunk> },
     ReadSyncFinished {
@@ -492,7 +492,7 @@ pub enum BackendEvent {
         completed: i32,
     },
     ChatPresenceChanged(HashMap<String, Vec<TypingParticipant>>),
-    LeftPanelRatioLoaded(f64),
+    LeftPanelWidthLoaded(f64),
     NotificationOpenChat(String),
     Error(String),
 }
@@ -1126,12 +1126,12 @@ impl Worker {
                         } => {
                             self.handle_reply_to_status(status_id, sender_jid, text);
                         }
-                        Command::SetLeftPanelRatio(ratio) => {
-                            if ratio.is_finite()
+                        Command::SetLeftPanelWidth(width) => {
+                            if width.is_finite()
                                 && let Some(ref store) = self.store
                             {
-                                let clamped = ratio.clamp(0.18, 0.55);
-                                let _ = store.set_meta(META_LEFT_PANEL_RATIO, &format!("{clamped:.4}"));
+                                let clamped = width.clamp(260.0, 640.0);
+                                let _ = store.set_meta(META_LEFT_PANEL_WIDTH, &format!("{clamped:.1}"));
                             }
                         }
                         Command::ContactsSyncCompleted { session, ok } => {
@@ -1441,13 +1441,13 @@ impl Worker {
                 self.bot_handle = Some(handle);
                 self.lid_dir = LidDirectory::load(&store);
                 self.contacts_syncing = false;
-                let saved_ratio = store
-                    .get_meta(META_LEFT_PANEL_RATIO)
+                let saved_width = store
+                    .get_meta(META_LEFT_PANEL_WIDTH)
                     .as_deref()
-                    .and_then(parse_panel_ratio);
+                    .and_then(parse_panel_width);
                 self.store = Some(store);
-                if let Some(ratio) = saved_ratio {
-                    self.emit(BackendEvent::LeftPanelRatioLoaded(ratio));
+                if let Some(width) = saved_width {
+                    self.emit(BackendEvent::LeftPanelWidthLoaded(width));
                 }
                 self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connecting));
             }
@@ -4755,27 +4755,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_panel_ratio_clamps_and_persists_in_store() {
-        assert_eq!(parse_panel_ratio("0.4250"), Some(0.425));
-        assert_eq!(parse_panel_ratio("0.05"), Some(0.18));
-        assert_eq!(parse_panel_ratio("0.99"), Some(0.55));
-        assert_eq!(parse_panel_ratio("NaN"), None);
-        assert_eq!(parse_panel_ratio("invalid"), None);
+    fn parse_panel_width_clamps_and_persists_in_store() {
+        assert_eq!(parse_panel_width("366.0"), Some(366.0));
+        assert_eq!(parse_panel_width("150.0"), Some(260.0));
+        assert_eq!(parse_panel_width("900.0"), Some(640.0));
+        assert_eq!(parse_panel_width("0.36"), None);
+        assert_eq!(parse_panel_width("NaN"), None);
+        assert_eq!(parse_panel_width("invalid"), None);
 
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("messages.db");
         let key = [0x31u8; 32];
         {
             let store = Store::open(&db_path, &key).unwrap();
-            store.set_meta(META_LEFT_PANEL_RATIO, "0.4321").unwrap();
+            store.set_meta(META_LEFT_PANEL_WIDTH, "412.5").unwrap();
             store.close().unwrap();
         }
         let reopened = Store::open(&db_path, &key).unwrap();
         let restored = reopened
-            .get_meta(META_LEFT_PANEL_RATIO)
+            .get_meta(META_LEFT_PANEL_WIDTH)
             .as_deref()
-            .and_then(parse_panel_ratio);
-        assert_eq!(restored, Some(0.4321));
+            .and_then(parse_panel_width);
+        assert_eq!(restored, Some(412.5));
     }
 
     #[test]
