@@ -33,7 +33,8 @@ impl PartialEq for ChatListPanelProps {
 
 #[derive(Clone)]
 struct ChatRowProps {
-    item: Arc<ChatListItem>,
+    chats: Arc<[ChatListItem]>,
+    index: usize,
     typing: Vec<TypingParticipant>,
     is_selected: bool,
     today: chrono::NaiveDate,
@@ -43,7 +44,9 @@ struct ChatRowProps {
 
 impl PartialEq for ChatRowProps {
     fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.item, &other.item) || self.item == other.item)
+        let same_item = (self.index == other.index && Arc::ptr_eq(&self.chats, &other.chats))
+            || self.chats.get(self.index) == other.chats.get(other.index);
+        same_item
             && self.typing == other.typing
             && self.is_selected == other.is_selected
             && self.today == other.today
@@ -64,8 +67,11 @@ impl Component for ChatRow {
     fn update(&mut self, _message: Self::Message, _context: &ComponentContext<Self>) {}
 
     fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
+        let Some(item) = input.chats.get(input.index) else {
+            return Border::new().into();
+        };
         chat_row::chat_row(
-            &input.item,
+            item,
             &input.typing,
             default_avatar_uri(),
             input.is_selected,
@@ -76,24 +82,16 @@ impl Component for ChatRow {
     }
 }
 
-struct CachedChatEntry {
-    item: Arc<ChatListItem>,
-    display_name_lower: String,
-}
-
-fn build_cached_items(chats: &[ChatListItem]) -> Vec<CachedChatEntry> {
+fn build_lower_names(chats: &[ChatListItem]) -> Vec<String> {
     chats
         .iter()
-        .map(|item| CachedChatEntry {
-            display_name_lower: item.display_name.to_lowercase(),
-            item: Arc::new(item.clone()),
-        })
+        .map(|item| item.display_name.to_lowercase())
         .collect()
 }
 
 pub struct ChatListPanel {
     cached_chats: Arc<[ChatListItem]>,
-    cached_items: Vec<CachedChatEntry>,
+    cached_lower: Vec<String>,
 }
 
 impl Component for ChatListPanel {
@@ -103,14 +101,14 @@ impl Component for ChatListPanel {
     fn create(input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
         Self {
             cached_chats: Arc::clone(&input.chats),
-            cached_items: build_cached_items(&input.chats),
+            cached_lower: build_lower_names(&input.chats),
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
         if !Arc::ptr_eq(&self.cached_chats, &input.chats) {
             self.cached_chats = Arc::clone(&input.chats);
-            self.cached_items = build_cached_items(&input.chats);
+            self.cached_lower = build_lower_names(&input.chats);
         }
     }
 
@@ -155,11 +153,18 @@ impl Component for ChatListPanel {
             .margin(Thickness::new(20.0, 12.0, 20.0, 12.0));
 
         let items: Vec<DataItem> = self
-            .cached_items
+            .cached_chats
             .iter()
-            .filter(|entry| search_empty || entry.display_name_lower.contains(&search_lower))
-            .map(|entry| {
-                let jid = entry.item.jid.as_str();
+            .enumerate()
+            .filter(|(index, _)| {
+                search_empty
+                    || self
+                        .cached_lower
+                        .get(*index)
+                        .is_some_and(|name| name.contains(&search_lower))
+            })
+            .map(|(index, item)| {
+                let jid = item.jid.as_str();
                 let is_selected = selected_chat == Some(jid);
                 let typing = input
                     .typing_by_chat
@@ -167,7 +172,8 @@ impl Component for ChatListPanel {
                     .cloned()
                     .unwrap_or_default();
                 let cell = View::component::<ChatRow>(ChatRowProps {
-                    item: Arc::clone(&entry.item),
+                    chats: Arc::clone(&self.cached_chats),
+                    index,
                     typing,
                     is_selected,
                     today,
