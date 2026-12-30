@@ -1117,6 +1117,7 @@ struct AudioWaveform {
     progress: f64,
     active_color: Color,
     inactive_color: Color,
+    compositor: Option<Compositor>,
     root_visual: Option<ContainerVisual>,
     active_brush: Option<CompositionColorBrush>,
     inactive_brush: Option<CompositionColorBrush>,
@@ -1124,6 +1125,21 @@ struct AudioWaveform {
 }
 
 impl AudioWaveform {
+    fn rebuild_bar_visuals(&mut self) {
+        let (Some(comp), Some(root)) = (&self.compositor, &self.root_visual) else {
+            return;
+        };
+        let children = root.children();
+        children.remove_all();
+        self.bar_visuals.clear();
+        for _ in 0..self.bars.len() {
+            let sprite = comp.create_sprite_visual();
+            children.insert_at_top(&sprite);
+            self.bar_visuals.push(sprite);
+        }
+        self.layout_bars();
+        self.apply_brushes(None);
+    }
     fn apply_brushes(&self, previous: Option<f64>) {
         let (Some(active), Some(inactive)) = (&self.active_brush, &self.inactive_brush) else {
             return;
@@ -1184,6 +1200,7 @@ impl Component for AudioWaveform {
             progress: input.progress,
             active_color: input.active_color,
             inactive_color: input.inactive_color,
+            compositor: None,
             root_visual: None,
             active_brush: None,
             inactive_brush: None,
@@ -1212,11 +1229,15 @@ impl Component for AudioWaveform {
         if bars_changed {
             self.bars = input.bars.clone();
         }
-        if width_changed || bars_changed {
-            self.layout_bars();
-        }
         let previous = std::mem::replace(&mut self.progress, input.progress);
-        self.apply_brushes(Some(previous));
+        if self.root_visual.is_some() && self.bars.len() != self.bar_visuals.len() {
+            self.rebuild_bar_visuals();
+        } else {
+            if width_changed || bars_changed {
+                self.layout_bars();
+            }
+            self.apply_brushes(Some(previous));
+        }
     }
 
     fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
@@ -1240,6 +1261,7 @@ impl Component for AudioWaveform {
             self.bar_visuals.push(sprite);
         }
         let host_visual = root.host_visual();
+        self.compositor = Some(comp);
         self.root_visual = Some(root);
         self.active_brush = Some(active_brush);
         self.inactive_brush = Some(inactive_brush);
@@ -2468,10 +2490,8 @@ impl Component for OutOfChatAudioBar {
                         Border::new()
                             .grid_column(0)
                             .background(Color::transparent())
-                            .on_pointer_pressed(move |info: PointerEventInfo| {
-                                if is_primary_press(&info) {
-                                    on_open_chat.call(());
-                                }
+                            .on_pointer_released(move |_| {
+                                on_open_chat.call(());
                             })
                             .content(
                                 TextBlock::new()
@@ -2493,10 +2513,8 @@ impl Component for OutOfChatAudioBar {
                             .background(Color::transparent())
                             .horizontal_alignment(HorizontalAlignment::Center)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .on_pointer_pressed(move |info: PointerEventInfo| {
-                                if is_primary_press(&info) {
-                                    on_close.call(());
-                                }
+                            .on_pointer_released(move |_| {
+                                on_close.call(());
                             })
                             .content(
                                 FontIcon::new()
@@ -2617,8 +2635,9 @@ impl Component for OutOfChatAudioBar {
             ColorScheme::Light => Color::argb(0x4D, 0x00, 0x00, 0x00),
             ColorScheme::Dark => Color::argb(0x4D, 0xFF, 0xFF, 0xFF),
         };
-        let wave_width = (input.panel_width - 126.0).clamp(100.0, 240.0);
-        let bars = resample_waveform(input.waveform.as_deref(), AUDIO_WAVE_BARS);
+        let wave_width = (input.panel_width - 134.0).max(100.0);
+        let bar_count = ((wave_width / 6.0).round() as usize).clamp(18, 72);
+        let bars = resample_waveform(input.waveform.as_deref(), bar_count);
         let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
             msg_id,
             width: wave_width,
