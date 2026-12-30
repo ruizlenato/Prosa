@@ -8,7 +8,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::http::{HttpClient, UreqHttpClient};
 use whatsapp_rust::store::SqliteStore;
-use whatsapp_rust::types::events::{Event, EventHandler};
+use whatsapp_rust::types::events::{Event, EventHandler, LazyHistorySync};
 use whatsapp_rust::proto_helpers::MessageBuilderExt;
 use whatsapp_rust::wacore::libsignal::protocol::SignalProtocolError;
 use whatsapp_rust::wacore::request::IqError as CoreIqError;
@@ -32,9 +32,10 @@ use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_dig
 use super::early_events::EarlyEvents;
 use super::history::{
     MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, ParsedHistoryConversation,
-    ParsedStatusMessage, extract_mentioned_jids, extract_message_content, extract_message_mutation,
-    extract_paired_media_upgrade, extract_quoted_message, extract_status_bg_argb,
-    extract_status_is_reshared, is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
+    ParsedHistoryMessage, ParsedStatusMessage, extract_mentioned_jids, extract_message_content,
+    extract_message_mutation, extract_paired_media_upgrade, extract_quoted_message,
+    extract_status_bg_argb, extract_status_is_reshared, is_initial_messages_sync,
+    is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -381,7 +382,7 @@ pub enum Command {
     },
     SetLeftPanelRatio(f64),
     ContactsSyncCompleted { session: u64, ok: bool },
-    HistoryChunkDecoded { session: u64, chunk: ParsedHistoryChunk },
+    HistoryChunkDecoded { session: u64, chunk: Option<ParsedHistoryChunk> },
     ReadSyncFinished {
         session: u64,
         chat: String,
@@ -583,7 +584,47 @@ struct Worker {
     open_chat_dirty: bool,
     statuses_dirty: bool,
     open_chat: Option<OpenChatState>,
+    pending_raw_history_syncs: VecDeque<LazyHistorySync>,
+    history_decode_in_flight: bool,
     pending_history_chunks: VecDeque<PendingHistoryChunk>,
+}
+
+struct PendingConversation {
+    raw_jid: String,
+    name: String,
+    pinned: bool,
+    archived: bool,
+    muted: bool,
+    last_msg_time_ms: i64,
+    unread_count: Option<u32>,
+    read_through_hint_ms: i64,
+    metadata_applied: bool,
+    newest_ms: i64,
+    conv_saved: usize,
+    messages: VecDeque<ParsedHistoryMessage>,
+    mutations: Vec<(String, MessageMutation)>,
+    hd_upgrades: Vec<PairedMediaUpgrade>,
+}
+
+impl PendingConversation {
+    fn from_conv(conv: ParsedHistoryConversation) -> Self {
+        Self {
+            raw_jid: conv.raw_jid,
+            name: conv.name,
+            pinned: conv.pinned,
+            archived: conv.archived,
+            muted: conv.muted,
+            last_msg_time_ms: conv.last_msg_time_ms,
+            unread_count: conv.unread_count,
+            read_through_hint_ms: conv.read_through_hint_ms,
+            metadata_applied: false,
+            newest_ms: 0,
+            conv_saved: 0,
+            messages: VecDeque::from(conv.messages),
+            mutations: conv.mutations,
+            hd_upgrades: conv.hd_upgrades,
+        }
+    }
 }
 
 struct PendingHistoryChunk {
@@ -594,7 +635,7 @@ struct PendingHistoryChunk {
     pushnames: Vec<(String, String)>,
     status_updates: Vec<ParsedStatusMessage>,
     status_revokes: Vec<String>,
-    conversations: VecDeque<ParsedHistoryConversation>,
+    conversations: VecDeque<PendingConversation>,
     learned: usize,
     saved_pushnames: usize,
     saved_messages: usize,
@@ -616,7 +657,11 @@ impl PendingHistoryChunk {
             pushnames: chunk.pushnames,
             status_updates: chunk.status_updates,
             status_revokes: chunk.status_revokes,
-            conversations: VecDeque::from(chunk.conversations),
+            conversations: chunk
+                .conversations
+                .into_iter()
+                .map(PendingConversation::from_conv)
+                .collect(),
             learned: 0,
             saved_pushnames: 0,
             saved_messages: 0,
@@ -710,6 +755,8 @@ impl Worker {
             open_chat_dirty: false,
             statuses_dirty: false,
             open_chat: None,
+            pending_raw_history_syncs: VecDeque::new(),
+            history_decode_in_flight: false,
             pending_history_chunks: VecDeque::new(),
         }
     }
@@ -958,8 +1005,12 @@ impl Worker {
                         }
                         Command::HistoryChunkDecoded { session, chunk } => {
                             if session == self.session_gen {
-                                self.pending_history_chunks
-                                    .push_back(PendingHistoryChunk::from_chunk(chunk));
+                                self.history_decode_in_flight = false;
+                                if let Some(chunk) = chunk {
+                                    self.pending_history_chunks
+                                        .push_back(PendingHistoryChunk::from_chunk(chunk));
+                                }
+                                self.pump_history_decode();
                             }
                         }
                         Command::ReadSyncFinished {
@@ -1176,6 +1227,8 @@ impl Worker {
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
+        self.pending_raw_history_syncs.clear();
+        self.history_decode_in_flight = false;
         self.pending_history_chunks.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
@@ -1537,20 +1590,9 @@ impl Worker {
                 self.handle_chat_presence(update).await;
             }
             Event::HistorySync(lazy_sync) => {
-                let lazy = (**lazy_sync).clone();
-                let session = self.session_gen;
-                let cmd_tx = self.cmd_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let Ok(raw) = lazy.decompress() else {
-                        return;
-                    };
-                    let Ok(history) = whatsapp_rust::waproto::codec::history_sync_decode(&raw[..])
-                    else {
-                        return;
-                    };
-                    let chunk = parse_history_sync(&history);
-                    let _ = cmd_tx.send(Command::HistoryChunkDecoded { session, chunk });
-                });
+                self.pending_raw_history_syncs
+                    .push_back((**lazy_sync).clone());
+                self.pump_history_decode();
             }
             _ => {}
         }
@@ -2397,6 +2439,28 @@ impl Worker {
         }
     }
 
+    fn pump_history_decode(&mut self) {
+        if self.history_decode_in_flight || !self.pending_history_chunks.is_empty() {
+            return;
+        }
+        let Some(lazy) = self.pending_raw_history_syncs.pop_front() else {
+            return;
+        };
+        self.history_decode_in_flight = true;
+        let session = self.session_gen;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let raw = lazy.decompress().ok();
+            drop(lazy);
+            let history = raw
+                .as_deref()
+                .and_then(|bytes| whatsapp_rust::waproto::codec::history_sync_decode(bytes).ok());
+            drop(raw);
+            let chunk = history.map(parse_history_sync);
+            let _ = cmd_tx.send(Command::HistoryChunkDecoded { session, chunk });
+        });
+    }
+
     fn process_next_history_batch(&mut self) {
         let own_pn = self.own_jid_str();
         let own_lid = self.own_lid_str();
@@ -2529,45 +2593,47 @@ impl Worker {
             let mut batch_convs = 0usize;
             let mut batch_msgs = 0usize;
 
-            while batch_convs < HISTORY_BATCH_CONV_LIMIT
-                && (batch_msgs < HISTORY_BATCH_MESSAGE_LIMIT || batch_convs == 0)
-            {
-                let Some(conv) = pending.conversations.pop_front() else {
+            while batch_convs < HISTORY_BATCH_CONV_LIMIT && batch_msgs < HISTORY_BATCH_MESSAGE_LIMIT {
+                let Some(conv) = pending.conversations.front_mut() else {
                     break;
                 };
-                batch_convs += 1;
-                batch_msgs += conv.messages.len();
 
                 let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
                 let chat_known = store.chat_exists(&chat_jid);
                 let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
 
-                if !conv.name.is_empty()
-                    || conv.pinned
-                    || conv.archived
-                    || conv.muted
-                    || conv.last_msg_time_ms > 0
-                {
-                    let _ = store.upsert_chat(
-                        &NewChat {
-                            jid: chat_jid.clone(),
-                            name: conv.name.clone(),
-                            muted: conv.muted,
-                            pinned: conv.pinned,
-                            last_message_time: conv.last_msg_time_ms,
-                            archived: conv.archived,
-                        },
-                        false,
-                    );
-                }
-                if conv.archived {
-                    let _ = store.set_chat_archived(&chat_jid, true);
+                if !conv.metadata_applied {
+                    conv.metadata_applied = true;
+                    if !conv.name.is_empty()
+                        || conv.pinned
+                        || conv.archived
+                        || conv.muted
+                        || conv.last_msg_time_ms > 0
+                    {
+                        let _ = store.upsert_chat(
+                            &NewChat {
+                                jid: chat_jid.clone(),
+                                name: conv.name.clone(),
+                                muted: conv.muted,
+                                pinned: conv.pinned,
+                                last_message_time: conv.last_msg_time_ms,
+                                archived: conv.archived,
+                            },
+                            false,
+                        );
+                    }
+                    if conv.archived {
+                        let _ = store.set_chat_archived(&chat_jid, true);
+                    }
                 }
 
-                let mut newest = 0i64;
-                let mut conv_saved = 0usize;
-                for msg in conv.messages {
-                    newest = newest.max(msg.timestamp_ms);
+                let remaining_msgs = HISTORY_BATCH_MESSAGE_LIMIT.saturating_sub(batch_msgs);
+                for _ in 0..remaining_msgs {
+                    let Some(msg) = conv.messages.pop_front() else {
+                        break;
+                    };
+                    batch_msgs += 1;
+                    conv.newest_ms = conv.newest_ms.max(msg.timestamp_ms);
                     let sender_jid = lid_dir.canonical_str(&msg.raw_sender);
                     if let Some(ref biz_name) = msg.verified_biz_name {
                         let _ = store.set_chat_name(&chat_jid, biz_name, false);
@@ -2633,7 +2699,7 @@ impl Worker {
                     };
                     if store.save_message(&new_msg, early).unwrap_or(false) {
                         saved_messages += 1;
-                        conv_saved += 1;
+                        conv.conv_saved += 1;
                         if let Some((hd_raw_proto, hd_caption)) =
                             early_events.take_hd_upgrade(&chat_jid, &msg_id)
                             && store
@@ -2696,6 +2762,15 @@ impl Worker {
                     }
                 }
 
+                if !conv.messages.is_empty() {
+                    break;
+                }
+
+                let Some(conv) = pending.conversations.pop_front() else {
+                    break;
+                };
+                batch_convs += 1;
+
                 for upgrade in conv.hd_upgrades {
                     let old_media = store.get_message_media_proto(&upgrade.parent_id);
                     match store.upgrade_message_media_proto(
@@ -2734,16 +2809,16 @@ impl Worker {
                 }
 
                 if on_demand {
-                    on_demand_outcomes.push((chat_jid.clone(), conv_saved));
-                    if is_open_conv && conv_saved > 0 {
-                        open_conv_saved = open_conv_saved.saturating_add(conv_saved as i64);
+                    on_demand_outcomes.push((chat_jid.clone(), conv.conv_saved));
+                    if is_open_conv && conv.conv_saved > 0 {
+                        open_conv_saved = open_conv_saved.saturating_add(conv.conv_saved as i64);
                     }
                 }
 
                 if !on_demand || !chat_known {
                     match conv.unread_count {
                         Some(0) => {
-                            let through = conv.read_through_hint_ms.max(newest);
+                            let through = conv.read_through_hint_ms.max(conv.newest_ms);
                             let _ = store.mark_read_through(&chat_jid, through);
                         }
                         Some(unread) => {
@@ -2769,6 +2844,7 @@ impl Worker {
             )
         }) else {
             self.pending_history_chunks.pop_front();
+            self.pump_history_decode();
             return;
         };
 
@@ -2874,6 +2950,7 @@ impl Worker {
             self.avatars.enqueue_stale(chat_jids);
             self.pump_avatars();
         }
+        self.pump_history_decode();
     }
 
     fn own_jid_str(&self) -> Option<String> {
@@ -4002,6 +4079,8 @@ impl Worker {
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
+        self.pending_raw_history_syncs.clear();
+        self.history_decode_in_flight = false;
         self.pending_history_chunks.clear();
         self.clear_qr_file();
 
@@ -4041,6 +4120,8 @@ impl Worker {
         self.video_hq_thumbs_pending_keys.clear();
         self.video_hq_thumbs_in_flight.clear();
         self.video_hq_thumbs_done.clear();
+        self.pending_raw_history_syncs.clear();
+        self.history_decode_in_flight = false;
         self.pending_history_chunks.clear();
         self.clear_qr_file();
         self.client.take();

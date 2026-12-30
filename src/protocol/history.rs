@@ -675,17 +675,17 @@ fn parse_status_wmi(
     });
 }
 
-pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
+pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
     let sync_type = history.sync_type as i32;
     let lid_pairs: Vec<(String, String)> = history
         .phone_number_to_lid_mappings
-        .iter()
-        .filter_map(|m| Some((m.lid_jid.clone()?, m.pn_jid.clone()?)))
+        .into_iter()
+        .filter_map(|m| Some((m.lid_jid?, m.pn_jid?)))
         .collect();
     let pushnames: Vec<(String, String)> = history
         .pushnames
-        .iter()
-        .filter_map(|p| Some((p.id.clone()?, p.pushname.clone()?)))
+        .into_iter()
+        .filter_map(|p| Some((p.id?, p.pushname?)))
         .collect();
 
     let mut status_updates = Vec::with_capacity(history.status_v3_messages.len());
@@ -695,8 +695,8 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
     }
 
     let mut conversations = Vec::with_capacity(history.conversations.len());
-    for conv in &history.conversations {
-        let raw_jid = conv.id.clone();
+    for conv in history.conversations {
+        let raw_jid = conv.id;
         if raw_jid == "status@broadcast" {
             for hs_msg in &conv.messages {
                 if let Some(wmi) = hs_msg.message.as_option() {
@@ -718,11 +718,9 @@ pub fn parse_history_sync(history: &HistorySync) -> ParsedHistoryChunk {
             || conv.terminated.unwrap_or(false);
         let name = conv
             .display_name
-            .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| conv.name.as_deref().filter(|s| !s.is_empty()))
-            .unwrap_or("")
-            .to_string();
+            .or_else(|| conv.name.filter(|s| !s.is_empty()))
+            .unwrap_or_default();
         let pinned = conv.pinned.unwrap_or(0) > 0;
         let muted = conv.mute_end_time.unwrap_or(0) > 0;
         let last_msg_time_ms = conv.last_msg_timestamp.unwrap_or(0) as i64 * 1000;
@@ -999,7 +997,7 @@ mod tests {
         let mut hs = HistorySync::default();
         hs.conversations = vec![conv];
 
-        let parsed = parse_history_sync(&hs);
+        let parsed = parse_history_sync(hs);
         assert_eq!(parsed.conversations.len(), 1);
         assert_eq!(parsed.conversations[0].messages.len(), 1);
         assert_eq!(parsed.conversations[0].messages[0].push_name, "");
@@ -1359,7 +1357,7 @@ mod tests {
         hs.status_v3_messages = vec![wmi1, wmi_r];
         hs.conversations = vec![conv];
 
-        let parsed = parse_history_sync(&hs);
+        let parsed = parse_history_sync(hs);
         assert!(parsed.conversations.is_empty());
         assert_eq!(parsed.status_updates.len(), 2);
         assert_eq!(parsed.status_updates[0].id, "st_1");
