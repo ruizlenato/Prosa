@@ -46,7 +46,7 @@ use super::models::{
 };
 use super::read_sync::ReadSync;
 use super::stickers::{self, MAX_CONCURRENT_STICKERS, StickerOutcome, StickerQueue};
-use super::store::Store;
+use super::store::{ReceiptUpdate, Store};
 use crate::diagnostics::protocol_summary;
 
 const INITIAL_MESSAGE_PAGE: i64 = 40;
@@ -652,6 +652,7 @@ struct PendingHistoryChunk {
     open_chat_affected: bool,
     open_conv_saved: i64,
     on_demand_outcomes: Vec<(String, usize)>,
+    skipped_conversations: usize,
 }
 
 impl PendingHistoryChunk {
@@ -678,6 +679,7 @@ impl PendingHistoryChunk {
             open_chat_affected: false,
             open_conv_saved: 0,
             on_demand_outcomes: Vec::new(),
+            skipped_conversations: chunk.skipped_conversations,
         }
     }
 }
@@ -2055,6 +2057,8 @@ impl Worker {
             let mut open_chat_mutated = false;
             let mut upgraded_media: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
             let mut open_reads: Vec<(String, Vec<(String, String)>, i64)> = Vec::new();
+            let mut read_through_by_chat: HashMap<String, i64> = HashMap::new();
+            let mut open_read_chats: HashSet<String> = HashSet::new();
             let mut typing_clears: Vec<(String, String)> = Vec::new();
             let mut new_status_images: Vec<String> = Vec::new();
             let mut new_status_senders: Vec<String> = Vec::new();
@@ -2150,14 +2154,12 @@ impl Worker {
                             typing_clears.push((chat_jid.clone(), sender_jid));
                         }
                         if is_from_me {
-                            let _ = store.mark_read_through(&chat_jid, ts_ms);
+                            read_through_by_chat
+                                .entry(chat_jid)
+                                .and_modify(|prev| *prev = (*prev).max(ts_ms))
+                                .or_insert(ts_ms);
                         } else if is_open_chat {
-                            if let Ok((targets, max_ts, changed)) =
-                                store.mark_chat_read_all(&chat_jid)
-                                && changed
-                            {
-                                open_reads.push((chat_jid, targets, max_ts));
-                            }
+                            open_read_chats.insert(chat_jid);
                         } else {
                             let _ = store.bump_chat_unread(&chat_jid, ts_ms);
                         }
@@ -2203,6 +2205,18 @@ impl Worker {
                             }
                         }
                     }
+                }
+            }
+            for chat_jid in &open_read_chats {
+                if let Ok((targets, max_ts, changed)) = store.mark_chat_read_all(chat_jid)
+                    && changed
+                {
+                    open_reads.push((chat_jid.clone(), targets, max_ts));
+                }
+            }
+            for (chat_jid, through_ts) in read_through_by_chat {
+                if !open_read_chats.contains(&chat_jid) {
+                    let _ = store.mark_read_through(&chat_jid, through_ts);
                 }
             }
             (
@@ -2464,13 +2478,14 @@ impl Worker {
                         for msg_id in &receipt.message_ids {
                             let id = msg_id.to_string();
                             match store.mark_message_receipt(&id, is_delivered, is_read) {
-                                Ok(true) => any_updated = true,
-                                _ => early_events.wait_receipt(
+                                Ok(ReceiptUpdate::Updated) => any_updated = true,
+                                Ok(ReceiptUpdate::NotFound) => early_events.wait_receipt(
                                     &chat_jid,
                                     &id,
                                     is_delivered,
                                     is_read,
                                 ),
+                                Ok(ReceiptUpdate::Unchanged) | Err(_) => {}
                             }
                             if is_played && store.mark_message_played(&id).unwrap_or(false) {
                                 any_updated = true;
@@ -2977,6 +2992,14 @@ impl Worker {
         let mut chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
         chat_jids.extend(done.status_senders);
 
+        if done.skipped_conversations > 0 {
+            tracing::warn!(
+                sync_type = done.sync_type,
+                on_demand = done.on_demand,
+                skipped_conversations = done.skipped_conversations,
+                "Skipped undecodable conversations in history sync chunk"
+            );
+        }
         tracing::info!(
             sync_type = done.sync_type,
             lid_mappings = done.learned,
@@ -3006,6 +3029,13 @@ impl Worker {
                 open.loaded_limit = open.loaded_limit.saturating_add(done.open_conv_saved);
             }
             if done.on_demand_outcomes.is_empty() {
+                if done.skipped_conversations > 0 {
+                    tracing::warn!(
+                        sync_type = done.sync_type,
+                        skipped_conversations = done.skipped_conversations,
+                        "On-demand history sync finished with skipped conversations; keeping chats unexhausted"
+                    );
+                }
                 self.on_demand_in_flight.clear();
                 open_chat_affected = true;
             } else {
@@ -4677,6 +4707,7 @@ mod tests {
             pushnames: Vec::new(),
             status_updates: Vec::new(),
             status_revokes: Vec::new(),
+            skipped_conversations: 0,
             conversations: vec![ParsedHistoryConversation {
                 raw_jid: chat_jid.to_string(),
                 name: "Bob".to_string(),

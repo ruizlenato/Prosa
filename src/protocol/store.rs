@@ -53,6 +53,13 @@ impl From<std::io::Error> for StoreError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptUpdate {
+    Updated,
+    Unchanged,
+    NotFound,
+}
+
 struct CachedMediaMeta {
     meta: Option<super::media::MediaMeta>,
     thumb_uri: Option<String>,
@@ -315,6 +322,8 @@ impl Store {
                 ON messages (chat_jid, timestamp DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_sender_ts
                 ON messages (sender_jid, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_unread
+                ON messages (chat_jid, timestamp) WHERE is_from_me = 0 AND is_read = 0;
             CREATE INDEX IF NOT EXISTS idx_chats_list
                 ON chats (archived, pinned DESC, last_message_time DESC, jid ASC);
             CREATE TABLE IF NOT EXISTS reactions (
@@ -2141,7 +2150,7 @@ impl Store {
         )?;
         self.conn.execute(
             "UPDATE messages SET is_read = 1
-             WHERE chat_jid = ?1 AND is_from_me = 0 AND timestamp <= ?2",
+             WHERE chat_jid = ?1 AND is_from_me = 0 AND is_read = 0 AND timestamp <= ?2",
             params![chat_jid, through_ts],
         )?;
         self.conn.execute(
@@ -2399,16 +2408,29 @@ impl Store {
         id: &str,
         delivered: bool,
         read: bool,
-    ) -> Result<bool, StoreError> {
-        let updated = self
+    ) -> Result<ReceiptUpdate, StoreError> {
+        let changed = self
             .conn
             .prepare_cached(
                 "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
-                 is_read = MAX(is_read, ?3) WHERE id = ?1",
+                 is_read = MAX(is_read, ?3)
+                 WHERE id = ?1 AND (is_delivered < ?2 OR is_read < ?3)",
             )?
-            .execute(params![id, i32::from(delivered), i32::from(read)])?
-            > 0;
-        Ok(updated)
+            .execute(params![id, i32::from(delivered), i32::from(read)])?;
+        if changed > 0 {
+            return Ok(ReceiptUpdate::Updated);
+        }
+        let exists = self
+            .conn
+            .prepare_cached("SELECT 1 FROM messages WHERE id = ?1 LIMIT 1")?
+            .query_row(params![id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        Ok(if exists {
+            ReceiptUpdate::Unchanged
+        } else {
+            ReceiptUpdate::NotFound
+        })
     }
 
     pub fn get_chat_participant_count(&self, chat_jid: &str) -> Option<i64> {
@@ -3378,12 +3400,34 @@ mod tests {
             .unwrap();
         assert_eq!(stored_blob, Some(raw));
 
-        assert!(store.mark_message_receipt("out_media_1", true, false).unwrap());
+        assert_eq!(
+            store.mark_message_receipt("missing_msg", true, false).unwrap(),
+            ReceiptUpdate::NotFound
+        );
+        assert_eq!(
+            store.mark_message_receipt("out_media_1", true, false).unwrap(),
+            ReceiptUpdate::Updated
+        );
+        assert_eq!(
+            store.mark_message_receipt("out_media_1", true, false).unwrap(),
+            ReceiptUpdate::Unchanged
+        );
         let after_delivered = store.get_recent_messages(chat, 10);
         assert!(after_delivered[0].is_delivered);
         assert!(!after_delivered[0].is_read);
 
-        assert!(store.mark_message_receipt("out_media_1", true, true).unwrap());
+        assert_eq!(
+            store.mark_message_receipt("out_media_1", true, true).unwrap(),
+            ReceiptUpdate::Updated
+        );
+        assert_eq!(
+            store.mark_message_receipt("out_media_1", true, true).unwrap(),
+            ReceiptUpdate::Unchanged
+        );
+        assert_eq!(
+            store.mark_message_receipt("out_media_1", true, false).unwrap(),
+            ReceiptUpdate::Unchanged
+        );
         let after_read = store.get_recent_messages(chat, 10);
         assert!(after_read[0].is_delivered);
         assert!(after_read[0].is_read);
@@ -5070,5 +5114,95 @@ mod tests {
         assert!(store.mark_message_played("aud_1").unwrap());
         assert!(!store.mark_message_played("aud_1").unwrap());
         assert!(store.get_recent_messages(chat, 10)[0].is_played);
+    }
+
+    #[test]
+    fn partial_unread_index_exists_and_mark_read_through_updates_only_unread_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("messages.db");
+        let key = [0x42u8; 32];
+        let store = Store::open(&db_path, &key).unwrap();
+        let chat = "551100000100@s.whatsapp.net";
+
+        let index_sql: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_unread'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        let index_sql = index_sql.expect("idx_messages_unread should exist");
+        assert!(index_sql.contains("is_from_me = 0 AND is_read = 0"));
+
+        for (id, is_from_me, is_read, timestamp) in [
+            ("already_read", false, true, 1000i64),
+            ("unread_old", false, false, 1500),
+            ("from_me_unread", true, false, 1600),
+            ("unread_future", false, false, 3000),
+        ] {
+            store
+                .save_message(
+                    &NewMessage {
+                        id: id.to_string(),
+                        chat_jid: chat.to_string(),
+                        sender_jid: chat.to_string(),
+                        is_from_me,
+                        is_delivered: true,
+                        is_read,
+                        is_played: false,
+                        text_content: Some(id.to_string()),
+                        message_type: "text".to_string(),
+                        media_type: "text".to_string(),
+                        timestamp,
+                        push_name: "Ana".to_string(),
+                        edited_at: None,
+                        raw_proto: None,
+                        quoted_message_id: None,
+                        quoted_sender_jid: None,
+                        quoted_text: None,
+                        quoted_media_type: None,
+                        mentioned_jids: Vec::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE updated_ids (id TEXT NOT NULL);
+                 CREATE TEMP TRIGGER log_msg_update AFTER UPDATE ON messages
+                 BEGIN
+                     INSERT INTO updated_ids (id) VALUES (NEW.id);
+                 END;",
+            )
+            .unwrap();
+
+        store.mark_read_through(chat, 2000).unwrap();
+        let mut stmt = store.conn.prepare("SELECT id FROM updated_ids ORDER BY id").unwrap();
+        let updated: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        drop(stmt);
+        assert_eq!(updated, vec!["unread_old".to_string()]);
+
+        store.mark_read_through(chat, 2000).unwrap();
+        let count_after_repeat: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM updated_ids", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count_after_repeat, 1);
+
+        let messages = store.get_recent_messages(chat, 10);
+        let state = |id: &str| messages.iter().find(|m| m.id == id).unwrap().is_read;
+        assert!(state("already_read"));
+        assert!(state("unread_old"));
+        assert!(!state("from_me_unread"));
+        assert!(!state("unread_future"));
     }
 }

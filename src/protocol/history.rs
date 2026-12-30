@@ -15,6 +15,7 @@ pub struct ParsedHistoryChunk {
     pub conversations: Vec<ParsedHistoryConversation>,
     pub status_updates: Vec<ParsedStatusMessage>,
     pub status_revokes: Vec<String>,
+    pub skipped_conversations: usize,
 }
 
 #[derive(Debug)]
@@ -855,6 +856,7 @@ fn fill_history_remainder(
     mut conversations: Vec<ParsedHistoryConversation>,
     mut conv_status_updates: Vec<ParsedStatusMessage>,
     mut conv_status_revokes: Vec<String>,
+    skipped_conversations: usize,
 ) -> ParsedHistoryChunk {
     let sync_type = history.sync_type as i32;
     let lid_pairs: Vec<(String, String)> = history
@@ -895,12 +897,13 @@ fn fill_history_remainder(
         conversations,
         status_updates,
         status_revokes,
+        skipped_conversations,
     }
 }
 
 #[cfg(test)]
 pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
-    fill_history_remainder(history, Vec::new(), Vec::new(), Vec::new())
+    fill_history_remainder(history, Vec::new(), Vec::new(), Vec::new(), 0)
 }
 
 pub fn parse_history_sync_stream(mut stream: HistorySyncStream<'_>) -> Option<ParsedHistoryChunk> {
@@ -921,12 +924,14 @@ pub fn parse_history_sync_stream(mut stream: HistorySyncStream<'_>) -> Option<Pa
         }
     }
 
+    let skipped_conversations = stream.skipped_conversations();
     let remainder = stream.remainder().ok()?;
     Some(fill_history_remainder(
         remainder,
         conversations,
         status_updates,
         status_revokes,
+        skipped_conversations,
     ))
 }
 
