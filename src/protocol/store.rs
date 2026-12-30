@@ -652,10 +652,11 @@ impl Store {
             .unwrap_or(0)
     }
 
-    pub fn get_chat_notification_info(&self, chat_jid: &str) -> (bool, String, bool) {
+    pub fn get_chat_notification_info(&self, chat_jid: &str) -> (bool, bool, String, bool) {
         let sql = r"
             SELECT
                 c.muted,
+                c.archived,
                 COALESCE(
                     NULLIF(ct.full_name, ''),
                     NULLIF(ct.verified_name, ''),
@@ -675,14 +676,15 @@ impl Store {
         self.conn
             .query_row(sql, params![chat_jid], |row| {
                 let muted = row.get::<_, i64>(0)? != 0;
-                let name: String = row.get(1)?;
-                let saved = row.get::<_, i64>(2)? != 0;
-                Ok((muted, sanitize_display_name(&name), saved))
+                let archived = row.get::<_, i64>(1)? != 0;
+                let name: String = row.get(2)?;
+                let saved = row.get::<_, i64>(3)? != 0;
+                Ok((muted, archived, sanitize_display_name(&name), saved))
             })
             .optional()
             .ok()
             .flatten()
-            .unwrap_or((false, String::new(), false))
+            .unwrap_or((false, false, String::new(), false))
     }
 
     pub fn get_sender_display_name(&self, sender_jid: &str) -> Option<String> {
@@ -5265,5 +5267,67 @@ mod tests {
         assert!(state("unread_old"));
         assert!(!state("from_me_unread"));
         assert!(!state("unread_future"));
+    }
+
+    #[test]
+    fn get_chat_notification_info_reports_muted_and_archived_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x49u8; 32]).unwrap();
+
+        let active = "120363000000000001@g.us";
+        let muted = "120363000000000002@g.us";
+        let archived = "120363000000000003@g.us";
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: active.to_string(),
+                    name: "Active Group".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: muted.to_string(),
+                    name: "Muted Group".to_string(),
+                    muted: true,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: archived.to_string(),
+                    name: "Archived Group".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: true,
+                },
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.get_chat_notification_info(active),
+            (false, false, "Active Group".to_string(), false)
+        );
+        assert_eq!(
+            store.get_chat_notification_info(muted),
+            (true, false, "Muted Group".to_string(), false)
+        );
+        assert_eq!(
+            store.get_chat_notification_info(archived),
+            (false, true, "Archived Group".to_string(), false)
+        );
     }
 }

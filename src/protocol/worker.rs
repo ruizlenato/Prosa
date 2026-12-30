@@ -2284,8 +2284,9 @@ impl Worker {
             }
             let mut notifications = Vec::new();
             for (chat_jid, (msg_id, sender_jid, push_name, raw_body)) in notify_by_chat {
-                let (muted, display_name, contact_saved) = store.get_chat_notification_info(&chat_jid);
-                if muted {
+                let (muted, archived, display_name, contact_saved) =
+                    store.get_chat_notification_info(&chat_jid);
+                if muted || archived {
                     continue;
                 }
                 let title =
