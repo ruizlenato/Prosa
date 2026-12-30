@@ -52,6 +52,7 @@ const INITIAL_MESSAGE_PAGE: i64 = 40;
 const OLDER_MESSAGE_PAGE: i64 = 40;
 const HISTORY_BATCH_CONV_LIMIT: usize = 50;
 const HISTORY_BATCH_MESSAGE_LIMIT: usize = 400;
+const MAX_CONCURRENT_VIDEO_THUMBS: usize = 2;
 const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
 const TYPING_TTL: Duration = Duration::from_secs(25);
 const MAX_OUTGOING_TEXT_BYTES: usize = 65_536;
@@ -572,6 +573,8 @@ struct Worker {
     group_meta_fetched: HashSet<String>,
     business_info_in_flight: HashSet<String>,
     business_info_fetched: HashSet<String>,
+    video_hq_thumbs_pending: VecDeque<(String, String, String)>,
+    video_hq_thumbs_pending_keys: HashSet<String>,
     video_hq_thumbs_in_flight: HashSet<String>,
     video_hq_thumbs_done: HashSet<String>,
     connected: bool,
@@ -697,6 +700,8 @@ impl Worker {
             group_meta_fetched: HashSet::new(),
             business_info_in_flight: HashSet::new(),
             business_info_fetched: HashSet::new(),
+            video_hq_thumbs_pending: VecDeque::new(),
+            video_hq_thumbs_pending_keys: HashSet::new(),
             video_hq_thumbs_in_flight: HashSet::new(),
             video_hq_thumbs_done: HashSet::new(),
             connected: false,
@@ -1062,6 +1067,7 @@ impl Worker {
                                 {
                                     self.open_chat_dirty = true;
                                 }
+                                self.pump_video_hq_thumbs();
                             }
                         }
                         Command::OnDemandHistoryRequested { session, jid, ok } => {
@@ -1163,6 +1169,8 @@ impl Worker {
         self.group_meta_fetched.clear();
         self.business_info_in_flight.clear();
         self.business_info_fetched.clear();
+        self.video_hq_thumbs_pending.clear();
+        self.video_hq_thumbs_pending_keys.clear();
         self.video_hq_thumbs_in_flight.clear();
         self.video_hq_thumbs_done.clear();
         self.avatars.clear();
@@ -2647,6 +2655,7 @@ impl Worker {
                         }
                     }
                     if new_msg.is_from_me && chat_jid.ends_with("@g.us") {
+                        let mut any_receipt_changed = false;
                         for (r_user, delivered, read) in &msg.user_receipts {
                             let canon = lid_dir.canonical_str(r_user);
                             if canon.is_empty()
@@ -2656,12 +2665,19 @@ impl Worker {
                                 continue;
                             }
                             if store
-                                .record_group_receipt(&chat_jid, &msg_id, &canon, *delivered, *read)
+                                .record_group_receipt_raw(&msg_id, &canon, *delivered, *read)
                                 .unwrap_or(false)
-                                && is_open_conv
                             {
-                                open_chat_affected = true;
+                                any_receipt_changed = true;
                             }
+                        }
+                        if any_receipt_changed
+                            && store
+                                .recompute_group_receipt_for_message(&chat_jid, &msg_id)
+                                .unwrap_or(false)
+                            && is_open_conv
+                        {
+                            open_chat_affected = true;
                         }
                     }
                     for (r_sender, r_emoji, r_ts) in msg.reactions {
@@ -3210,10 +3226,7 @@ impl Worker {
             && !jid.ends_with("@newsletter")
             && !self.business_info_in_flight.contains(&jid)
             && !self.business_info_fetched.contains(&jid)
-            && store
-                .unsaved_dm_jids_missing_verified_name()
-                .iter()
-                .any(|candidate| candidate == &jid);
+            && store.dm_missing_verified_name(&jid);
         let read_update = store
             .mark_chat_read_all(&jid)
             .ok()
@@ -3286,6 +3299,7 @@ impl Worker {
     }
 
     fn enqueue_missing_video_hq_thumbs(&mut self, chat_jid: &str, messages: &[MessageItem]) {
+        let mut added = false;
         for msg in messages {
             if msg.is_deleted {
                 continue;
@@ -3315,15 +3329,41 @@ impl Worker {
             };
             if self.video_hq_thumbs_in_flight.contains(&cache_key)
                 || self.video_hq_thumbs_done.contains(&cache_key)
+                || self.video_hq_thumbs_pending_keys.contains(&cache_key)
+            {
+                continue;
+            }
+            self.video_hq_thumbs_pending_keys.insert(cache_key.clone());
+            self.video_hq_thumbs_pending.push_back((
+                chat_jid.to_string(),
+                cache_key,
+                video_path.to_string_lossy().into_owned(),
+            ));
+            added = true;
+        }
+        if added {
+            self.pump_video_hq_thumbs();
+        }
+    }
+
+    fn pump_video_hq_thumbs(&mut self) {
+        while self.video_hq_thumbs_in_flight.len() < MAX_CONCURRENT_VIDEO_THUMBS {
+            let Some((chat, cache_key, video_path)) = self.video_hq_thumbs_pending.pop_front()
+            else {
+                break;
+            };
+            self.video_hq_thumbs_pending_keys.remove(&cache_key);
+            if self.video_hq_thumbs_in_flight.contains(&cache_key)
+                || self.video_hq_thumbs_done.contains(&cache_key)
             {
                 continue;
             }
             self.video_hq_thumbs_in_flight.insert(cache_key.clone());
             let session = self.session_gen;
-            let chat = chat_jid.to_string();
             let cmd_tx = self.cmd_tx.clone();
+            let path = PathBuf::from(video_path);
             tokio::task::spawn_blocking(move || {
-                let ok = media::extract_video_hq_thumbnail(&cache_key, &video_path).is_some();
+                let ok = media::extract_video_hq_thumbnail(&cache_key, &path).is_some();
                 let _ = cmd_tx.send(Command::VideoThumbReady {
                     session,
                     chat_jid: chat,
@@ -3955,6 +3995,8 @@ impl Worker {
         self.group_meta_fetched.clear();
         self.business_info_in_flight.clear();
         self.business_info_fetched.clear();
+        self.video_hq_thumbs_pending.clear();
+        self.video_hq_thumbs_pending_keys.clear();
         self.video_hq_thumbs_in_flight.clear();
         self.video_hq_thumbs_done.clear();
         self.avatars.clear();
@@ -3995,6 +4037,10 @@ impl Worker {
     async fn shutdown_session(&mut self) {
         self.connected = false;
         self.typing_states.clear();
+        self.video_hq_thumbs_pending.clear();
+        self.video_hq_thumbs_pending_keys.clear();
+        self.video_hq_thumbs_in_flight.clear();
+        self.video_hq_thumbs_done.clear();
         self.pending_history_chunks.clear();
         self.clear_qr_file();
         self.client.take();
