@@ -503,8 +503,22 @@ fn unpremultiply_rgba(data: &[u8]) -> Vec<u8> {
 pub(crate) fn transcode_lottie_sticker(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
     let json = extract_lottie_json(bytes)?;
     let animation = Animation::from_json_str(&json).ok()?;
-    let max_dim = animation.width.max(animation.height).max(1) as f32;
-    let scale = (MAX_ANIMATED_DIM as f32 / max_dim).clamp(0.01, 1.0);
+    let src_w = u32::try_from(animation.width).ok()?;
+    let src_h = u32::try_from(animation.height).ok()?;
+    if !sticker_dimensions_allowed(src_w, src_h) {
+        return None;
+    }
+    let max_dim = src_w.max(src_h) as f32;
+    let scale = (MAX_ANIMATED_DIM as f32 / max_dim).min(1.0);
+    let scaled_w = (src_w as f32 * scale).round() as u32;
+    let scaled_h = (src_h as f32 * scale).round() as u32;
+    if scaled_w == 0
+        || scaled_h == 0
+        || scaled_w > MAX_ANIMATED_DIM
+        || scaled_h > MAX_ANIMATED_DIM
+    {
+        return None;
+    }
 
     let mut profile = SupportProfile::default();
     profile.allow_effects = true;
@@ -514,6 +528,9 @@ pub(crate) fn transcode_lottie_sticker(bytes: &[u8]) -> Option<(&'static str, Ve
     let mut pixmap = prepared.new_scratch_pixmap_for_config(config).ok()?;
     let width = pixmap.width();
     let height = pixmap.height();
+    if width == 0 || height == 0 || width > MAX_ANIMATED_DIM || height > MAX_ANIMATED_DIM {
+        return None;
+    }
 
     let total_frames = animation.duration_frames().max(0.0);
     let fps = if animation.frame_rate.is_finite() && animation.frame_rate > 0.0 {
@@ -589,6 +606,28 @@ fn audio_extension(mimetype: Option<&str>) -> &'static str {
     }
 }
 
+fn transcode_lottie_thumbnail(thumb: &[u8]) -> Option<Vec<u8>> {
+    let (src_w, src_h) = image::ImageReader::new(Cursor::new(thumb))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !sticker_dimensions_allowed(src_w, src_h) {
+        return None;
+    }
+    let img = image::load_from_memory(thumb).ok()?;
+    let img = if img.width() > MAX_STATIC_DIM || img.height() > MAX_STATIC_DIM {
+        let (nw, nh) = fit_dimensions(img.width(), img.height(), MAX_STATIC_DIM);
+        img.resize_exact(nw, nh, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
 pub async fn fetch_sticker_to_cache(
     client: &Arc<Client>,
     message_id: &str,
@@ -640,16 +679,7 @@ pub async fn fetch_sticker_to_cache(
                 let thumb = thumb.to_vec();
                 let key = cache_key.clone();
                 saved = tokio::task::spawn_blocking(move || {
-                    let img = image::load_from_memory(&thumb).ok()?;
-                    let img = if img.width() > MAX_STATIC_DIM || img.height() > MAX_STATIC_DIM {
-                        let (nw, nh) = fit_dimensions(img.width(), img.height(), MAX_STATIC_DIM);
-                        img.resize_exact(nw, nh, FilterType::Lanczos3)
-                    } else {
-                        img
-                    };
-                    let mut out = Vec::new();
-                    img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
-                        .ok()?;
+                    let out = transcode_lottie_thumbnail(&thumb)?;
                     write_file_atomic(&sticker_dir().join(format!("{key}.png")), &out).ok()
                 })
                 .await
@@ -1069,5 +1099,11 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
         assert_eq!(transcode_webp_sticker(&png), None);
+        assert_eq!(transcode_lottie_thumbnail(&png), None);
+
+        let oversized_lottie = minimal_lottie_json()
+            .replacen(r#""w":256"#, r#""w":100000"#, 1)
+            .replacen(r#""h":256"#, r#""h":100000"#, 1);
+        assert_eq!(transcode_lottie_sticker(oversized_lottie.as_bytes()), None);
     }
 }

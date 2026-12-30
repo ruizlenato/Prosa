@@ -1170,15 +1170,15 @@ impl Store {
             let msg_id: String = row.get(0)?;
             let media_type: String = row.get(8)?;
             let is_deleted = row.get::<_, i64>(12)? != 0;
-            let sticker_proto: Option<Vec<u8>> = row.get(20)?;
-            let quoted_proto: Option<Vec<u8>> = row.get(21)?;
+            let sticker_proto: Option<&[u8]> = row.get_ref(20)?.as_blob_or_null()?;
+            let quoted_proto: Option<&[u8]> = row.get_ref(21)?.as_blob_or_null()?;
             let mentioned_jids: Option<String> = row.get(22)?;
             let quoted_mentioned_jids: Option<String> = row.get(23)?;
             let mut decoded_reply: Option<wa::Message> = None;
             let mut text_content: Option<String> = row.get(5)?;
             let (sticker_uri, sticker_audio_uri, sticker_has_audio) =
                 if !is_deleted && media_type == "sticker" {
-                    if let Some(raw) = sticker_proto.as_deref()
+                    if let Some(raw) = sticker_proto
                         && let Some(meta) = super::stickers::inspect_sticker_proto(&msg_id, raw)
                     {
                         let (uri, audio_uri) = super::stickers::cached_sticker_uris(&meta.cache_key);
@@ -1192,7 +1192,7 @@ impl Store {
             let media = if !is_deleted
                 && matches!(media_type.as_str(), "image" | "video" | "audio")
             {
-                if let Some(raw) = sticker_proto.as_deref()
+                if let Some(raw) = sticker_proto
                     && let Some((attachment, caption)) =
                         self.build_media_attachment(&msg_id, &media_type, raw, &mut decoded_reply)
                 {
@@ -1218,9 +1218,9 @@ impl Store {
                 let thumb_uri = self.extract_quoted_preview_uri_cached(
                     &qid,
                     &quoted_media_type,
-                    sticker_proto.as_deref(),
+                    sticker_proto,
                     &mut decoded_reply,
-                    quoted_proto.as_deref(),
+                    quoted_proto,
                 );
                 QuotedMessage {
                     message_id: qid,
@@ -1276,36 +1276,36 @@ impl Store {
     }
 
     fn load_reactions_map(&self, items: &[MessageItem]) -> HashMap<String, Vec<(String, usize)>> {
+        const REACTIONS_QUERY_CHUNK: usize = 500;
         let mut out: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-        if items.is_empty() {
-            return out;
-        }
-        let placeholders: String = (1..=items.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT message_id, emoji, COUNT(*) AS cnt
-             FROM reactions
-             WHERE message_id IN ({placeholders})
-             GROUP BY message_id, emoji
-             ORDER BY cnt DESC, emoji ASC"
-        );
-        let Ok(mut stmt) = self.conn.prepare(&sql) else {
-            return out;
-        };
-        let params = rusqlite::params_from_iter(items.iter().map(|m| m.id.as_str()));
-        let Ok(rows) = stmt.query_map(params, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?.max(0) as usize,
-            ))
-        }) else {
-            return out;
-        };
-        for (msg_id, emoji, count) in rows.flatten() {
-            out.entry(msg_id).or_default().push((emoji, count));
+        for chunk in items.chunks(REACTIONS_QUERY_CHUNK) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT message_id, emoji, COUNT(*) AS cnt
+                 FROM reactions
+                 WHERE message_id IN ({placeholders})
+                 GROUP BY message_id, emoji
+                 ORDER BY cnt DESC, emoji ASC"
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                continue;
+            };
+            let params = rusqlite::params_from_iter(chunk.iter().map(|m| m.id.as_str()));
+            let Ok(rows) = stmt.query_map(params, |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            }) else {
+                continue;
+            };
+            for (msg_id, emoji, count) in rows.flatten() {
+                out.entry(msg_id).or_default().push((emoji, count));
+            }
         }
         out
     }
@@ -2156,7 +2156,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn mark_chat_read_all(&self, chat_jid: &str) -> Result<(Vec<(String, String)>, i64), StoreError> {
+    pub fn mark_chat_read_all(
+        &self,
+        chat_jid: &str,
+    ) -> Result<(Vec<(String, String)>, i64, bool), StoreError> {
         let mut targets = Vec::new();
         {
             let mut stmt = self.conn.prepare(
@@ -2179,20 +2182,33 @@ impl Store {
             )
             .unwrap_or(0);
 
-        self.conn.execute(
-            "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND is_from_me = 0 AND is_read = 0",
-            params![chat_jid],
-        )?;
-        self.conn.execute(
+        if !targets.is_empty() {
+            self.conn.execute(
+                "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND is_from_me = 0 AND is_read = 0",
+                params![chat_jid],
+            )?;
+        }
+        let unread_cleared = self.conn.execute(
             "UPDATE chats SET unread_count = 0,
                  read_through = CASE
                      WHEN read_through IS NULL THEN ?2
                      ELSE MAX(read_through, ?2)
                  END
-             WHERE jid = ?1",
+             WHERE jid = ?1 AND unread_count != 0",
             params![chat_jid, max_ts],
-        )?;
-        Ok((targets, max_ts))
+        )? > 0;
+        if !unread_cleared {
+            self.conn.execute(
+                "UPDATE chats SET read_through = CASE
+                     WHEN read_through IS NULL THEN ?2
+                     ELSE MAX(read_through, ?2)
+                 END
+                 WHERE jid = ?1 AND (read_through IS NULL OR read_through < ?2)",
+                params![chat_jid, max_ts],
+            )?;
+        }
+        let changed = unread_cleared || !targets.is_empty();
+        Ok((targets, max_ts, changed))
     }
 
     pub fn set_chat_unread_max(&self, chat_jid: &str, count: i64) -> Result<(), StoreError> {
@@ -3228,10 +3244,16 @@ mod tests {
         assert_eq!(list[1].jid, b);
         assert_eq!(list[1].unread_count, 1);
 
-        let (targets, max_ts) = store.mark_chat_read_all(b).unwrap();
+        let (targets, max_ts, changed) = store.mark_chat_read_all(b).unwrap();
         assert_eq!(targets, vec![("b1".to_string(), b.to_string())]);
         assert_eq!(max_ts, 2000);
+        assert!(changed);
         assert_eq!(store.get_chat_list()[1].unread_count, 0);
+
+        let (targets_again, max_ts_again, changed_again) = store.mark_chat_read_all(b).unwrap();
+        assert!(targets_again.is_empty());
+        assert_eq!(max_ts_again, 2000);
+        assert!(!changed_again);
 
         store.bump_chat_unread(b, 1500).unwrap();
         assert_eq!(store.get_chat_list()[1].unread_count, 0);
