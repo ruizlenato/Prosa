@@ -4624,6 +4624,25 @@ pub(crate) fn hide_directory(path: &Path) {
     }
 }
 
+pub(crate) fn mark_directory_not_indexed(path: &Path) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_FLAGS_AND_ATTRIBUTES,
+        GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::core::HSTRING;
+
+    let wide = HSTRING::from(path.as_os_str());
+    let current = unsafe { GetFileAttributesW(&wide) };
+    let next = if current == INVALID_FILE_ATTRIBUTES {
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+    } else {
+        (current & !FILE_ATTRIBUTE_HIDDEN.0) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+    };
+    if current != next {
+        let _ = unsafe { SetFileAttributesW(&wide, FILE_FLAGS_AND_ATTRIBUTES(next)) };
+    }
+}
+
 pub fn device_db_path() -> PathBuf {
     base_dir().join("device.db")
 }
@@ -4769,6 +4788,29 @@ mod tests {
         let attrs = unsafe { GetFileAttributesW(&wide) };
         assert_ne!(attrs, INVALID_FILE_ATTRIBUTES);
         assert_ne!(attrs & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert_ne!(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0, 0);
+    }
+
+    #[test]
+    fn mark_directory_not_indexed_sets_flag_and_clears_hidden() {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_FLAGS_AND_ATTRIBUTES,
+            GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+        };
+        use windows::core::HSTRING;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wide = HSTRING::from(dir.path().as_os_str());
+        let initial = unsafe { GetFileAttributesW(&wide) };
+        assert_ne!(initial, INVALID_FILE_ATTRIBUTES);
+        let _ = unsafe {
+            SetFileAttributesW(&wide, FILE_FLAGS_AND_ATTRIBUTES(initial | FILE_ATTRIBUTE_HIDDEN.0))
+        };
+
+        mark_directory_not_indexed(dir.path());
+        let attrs = unsafe { GetFileAttributesW(&wide) };
+        assert_ne!(attrs, INVALID_FILE_ATTRIBUTES);
+        assert_eq!(attrs & FILE_ATTRIBUTE_HIDDEN.0, 0);
         assert_ne!(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0, 0);
     }
 

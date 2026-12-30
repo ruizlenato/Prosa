@@ -245,15 +245,22 @@ fn ensure_hidden_media_subdir(name: &str) -> PathBuf {
     dir
 }
 
+fn ensure_visible_media_subdir(name: &str) -> PathBuf {
+    let dir = super::worker::base_dir().join("media").join(name);
+    let _ = std::fs::create_dir_all(&dir);
+    super::worker::mark_directory_not_indexed(&dir);
+    dir
+}
+
 pub fn images_dir() -> PathBuf {
     IMAGES_DIR
-        .get_or_init(|| ensure_hidden_media_subdir("images"))
+        .get_or_init(|| ensure_visible_media_subdir("images"))
         .clone()
 }
 
 pub fn videos_dir() -> PathBuf {
     VIDEOS_DIR
-        .get_or_init(|| ensure_hidden_media_subdir("videos"))
+        .get_or_init(|| ensure_visible_media_subdir("videos"))
         .clone()
 }
 
@@ -690,7 +697,15 @@ pub fn clear_media_cache() {
     if let Ok(mut cache) = image_preview_uri_cache().write() {
         cache.clear();
     }
-    for dir in [images_dir(), videos_dir(), audios_dir(), thumbs_dir()] {
+    for dir in [images_dir(), videos_dir()] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        super::worker::mark_directory_not_indexed(&dir);
+    }
+    for dir in [audios_dir(), thumbs_dir()] {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let _ = std::fs::remove_file(entry.path());
