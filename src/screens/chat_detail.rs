@@ -99,10 +99,12 @@ impl MessageDates {
 fn is_inline_meta_candidate(
     raw: &str,
     is_deleted: bool,
+    is_edited: bool,
     segment_count: usize,
     bubble_max_width: f64,
 ) -> bool {
-    let max_chars = ((bubble_max_width - 104.0) / 7.8).clamp(24.0, 56.0) as usize;
+    let reserved = if is_edited { 146.0 } else { 104.0 };
+    let max_chars = ((bubble_max_width - reserved) / 7.8).clamp(20.0, 56.0) as usize;
     !is_deleted
         && segment_count == 1
         && !raw.contains('\n')
@@ -590,7 +592,13 @@ fn estimate_message_scroll_offset_details<T: std::borrow::Borrow<MessageItem>>(
                 .sum::<f64>()
                 .min(120.0);
             h += lines * 21.5 + 16.0;
-            if !is_inline_meta_candidate(raw, msg.is_deleted, 1, bubble_max_width) {
+            if !is_inline_meta_candidate(
+                raw,
+                msg.is_deleted,
+                msg.edited_at.is_some() && !msg.is_deleted,
+                1,
+                bubble_max_width,
+            ) {
                 h += 16.0;
             }
         }
@@ -2910,6 +2918,7 @@ impl Component for MessageRow {
         let inline_meta = is_inline_meta_candidate(
             row_content(msg),
             msg.is_deleted,
+            msg.edited_at.is_some() && !msg.is_deleted,
             self.text.segments.len(),
             bubble_max_width,
         );
@@ -4771,12 +4780,14 @@ mod tests {
 
     #[test]
     fn inline_meta_only_matches_short_single_line_text() {
-        assert!(is_inline_meta_candidate("Oi, tudo bem?", false, 1, 390.0));
-        assert!(is_inline_meta_candidate("123456789012345678901234567890123456", false, 1, 390.0));
-        assert!(!is_inline_meta_candidate("1234567890123456789012345678901234567", false, 1, 390.0));
-        assert!(!is_inline_meta_candidate("linha 1\nlinha 2", false, 1, 390.0));
-        assert!(!is_inline_meta_candidate("oi", true, 1, 390.0));
-        assert!(!is_inline_meta_candidate("veja https://example.com", false, 2, 390.0));
+        assert!(is_inline_meta_candidate("Oi, tudo bem?", false, false, 1, 390.0));
+        assert!(is_inline_meta_candidate("123456789012345678901234567890123456", false, false, 1, 390.0));
+        assert!(!is_inline_meta_candidate("1234567890123456789012345678901234567", false, false, 1, 390.0));
+        assert!(is_inline_meta_candidate("1234567890123456789012345678901", false, true, 1, 390.0));
+        assert!(!is_inline_meta_candidate("12345678901234567890123456789012", false, true, 1, 390.0));
+        assert!(!is_inline_meta_candidate("linha 1\nlinha 2", false, false, 1, 390.0));
+        assert!(!is_inline_meta_candidate("oi", true, false, 1, 390.0));
+        assert!(!is_inline_meta_candidate("veja https://example.com", false, false, 2, 390.0));
     }
 
     #[test]

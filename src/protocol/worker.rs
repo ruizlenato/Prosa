@@ -32,7 +32,8 @@ use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_dig
 use super::early_events::EarlyEvents;
 use super::history::{
     MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, ParsedHistoryConversation,
-    ParsedHistoryMessage, ParsedStatusMessage, extract_mentioned_jids, extract_message_content,
+    ParsedHistoryMessage, ParsedStatusMessage, extract_inline_edited_message,
+    extract_mentioned_jids, extract_message_content,
     extract_message_mutation, extract_paired_media_upgrade, extract_quoted_message,
     extract_status_bg_argb, extract_status_is_reshared, is_initial_messages_sync,
     is_on_demand_sync, parse_history_sync_lazy,
@@ -1971,8 +1972,17 @@ impl Worker {
                 .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid);
             let ts_ms = info.timestamp.as_millis();
 
+            let msg_id = info.id.to_string();
+            let (content_source, edited_at) = if let Some((edited_inner, edited_ts)) =
+                extract_inline_edited_message(Some(&inbound.message), &msg_id, ts_ms)
+            {
+                (edited_inner, Some(edited_ts))
+            } else {
+                (inbound.message.as_ref(), None)
+            };
+
             let Some((text_content, kind, raw_proto)) =
-                extract_message_content(Some(&inbound.message))
+                extract_message_content(Some(content_source))
             else {
                 // Future enhancement: once a Settings flyout option exists (blocked on
                 // microsoft/windows-rs#5688 for FlyoutPresenter styling), allow users to
@@ -2002,9 +2012,8 @@ impl Worker {
                 continue;
             };
 
-            let msg_id = info.id.to_string();
             let kind_str = kind.as_str().to_string();
-            let mentioned_jids = extract_mentioned_jids(Some(&inbound.message));
+            let mentioned_jids = extract_mentioned_jids(Some(content_source));
             for raw_jid in &mentioned_jids {
                 if raw_jid.ends_with("@lid")
                     && let Ok(parsed) = raw_jid.parse::<Jid>()
@@ -2012,7 +2021,7 @@ impl Worker {
                     let _ = self.resolve_jid_async(&parsed, None).await;
                 }
             }
-            let parsed_quote = extract_quoted_message(Some(&inbound.message));
+            let parsed_quote = extract_quoted_message(Some(content_source));
             let (quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type) =
                 if let Some(q) = parsed_quote {
                     let resolved_q_sender = if q.raw_sender.is_empty() {
@@ -2051,7 +2060,7 @@ impl Worker {
                 media_type: kind_str,
                 timestamp: ts_ms,
                 push_name: push_name.clone(),
-                edited_at: None,
+                edited_at,
                 raw_proto,
                 quoted_message_id,
                 quoted_sender_jid,
@@ -2865,7 +2874,7 @@ impl Worker {
                         media_type: kind_str,
                         timestamp: msg.timestamp_ms,
                         push_name: msg.push_name,
-                        edited_at: None,
+                        edited_at: msg.edited_at,
                         raw_proto: msg.raw_proto,
                         quoted_message_id,
                         quoted_sender_jid,
@@ -4772,6 +4781,7 @@ mod tests {
                 timestamp_ms: 1_700_000_000_000 + i as i64 * 1000,
                 push_name: "Bob".to_string(),
                 verified_biz_name: None,
+                edited_at: None,
                 is_delivered: true,
                 is_read: false,
                 is_played: false,

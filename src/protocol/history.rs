@@ -78,6 +78,7 @@ pub struct ParsedHistoryMessage {
     pub timestamp_ms: i64,
     pub push_name: String,
     pub verified_biz_name: Option<String>,
+    pub edited_at: Option<i64>,
     pub is_delivered: bool,
     pub is_read: bool,
     pub is_played: bool,
@@ -394,6 +395,53 @@ fn extract_plain_text(msg: &Message) -> Option<String> {
         .map(str::to_string)
 }
 
+fn extract_edited_text(msg: &Message) -> Option<String> {
+    let msg = unwrap_container(msg);
+    extract_plain_text(msg)
+        .or_else(|| {
+            msg.image_message
+                .as_option()
+                .and_then(|img| img.caption.as_deref())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            msg.video_message
+                .as_option()
+                .or_else(|| msg.ptv_message.as_option())
+                .and_then(|vid| vid.caption.as_deref())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            msg.document_message
+                .as_option()
+                .and_then(|doc| doc.caption.as_deref())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        })
+}
+
+pub fn extract_inline_edited_message<'a>(
+    msg: Option<&'a Message>,
+    message_id: &str,
+    fallback_ts_ms: i64,
+) -> Option<(&'a Message, i64)> {
+    use wa::message::protocol_message::Type;
+
+    let base = unwrap_container(msg?);
+    let proto = base.protocol_message.as_option()?;
+    if proto.r#type != Some(Type::MESSAGE_EDIT) {
+        return None;
+    }
+    if proto.key.id.as_deref() != Some(message_id) {
+        return None;
+    }
+    let inner = proto.edited_message.as_option()?;
+    let edited_at = proto.timestamp_ms.unwrap_or(fallback_ts_ms);
+    Some((inner, edited_at))
+}
+
 pub fn extract_message_content(
     msg: Option<&Message>,
 ) -> Option<(Option<String>, MessageKind, Option<Vec<u8>>)> {
@@ -529,7 +577,7 @@ pub fn extract_message_mutation(
         match proto.r#type {
             Some(Type::REVOKE) => return Some(MessageMutation::Revoke { target_id }),
             Some(Type::MESSAGE_EDIT) => {
-                let new_text = proto.edited_message.as_option().and_then(extract_plain_text)?;
+                let new_text = proto.edited_message.as_option().and_then(extract_edited_text)?;
                 let edited_at = proto.timestamp_ms.unwrap_or(fallback_ts_ms);
                 return Some(MessageMutation::Edit {
                     target_id,
@@ -779,8 +827,16 @@ fn parse_history_conversation(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
+            let (content_source, edited_at) = if let Some((edited_inner, edited_ts)) =
+                extract_inline_edited_message(wmi.message.as_option(), &id, timestamp_ms)
+            {
+                (Some(edited_inner), Some(edited_ts))
+            } else {
+                (wmi.message.as_option(), None)
+            };
+
             let Some((text_content, kind, raw_proto)) =
-                extract_message_content(wmi.message.as_option())
+                extract_message_content(content_source)
             else {
                 if let Some(upgrade) = extract_paired_media_upgrade(wmi.message.as_option()) {
                     hd_upgrades.push(upgrade);
@@ -814,8 +870,8 @@ fn parse_history_conversation(
                 })
                 .collect();
 
-            let quoted = extract_quoted_message(wmi.message.as_option());
-            let mentioned_jids = extract_mentioned_jids(wmi.message.as_option());
+            let quoted = extract_quoted_message(content_source);
+            let mentioned_jids = extract_mentioned_jids(content_source);
             messages.push(ParsedHistoryMessage {
                 id,
                 is_from_me,
@@ -826,6 +882,7 @@ fn parse_history_conversation(
                 timestamp_ms,
                 push_name,
                 verified_biz_name,
+                edited_at,
                 is_delivered,
                 is_read,
                 is_played,
@@ -1578,5 +1635,84 @@ mod tests {
         assert_eq!(streamed.conversations[1].raw_jid, "5511999990002@s.whatsapp.net");
         assert_eq!(streamed.conversations[1].messages.len(), 1);
         assert_eq!(streamed.conversations[1].messages[0].id, "m3");
+    }
+
+    #[test]
+    fn parses_inline_edited_message_in_history_sync_with_edited_at() {
+        let mut inner = wa::Message::default();
+        inner.conversation = Some("edited body".to_string());
+
+        let mut target_key = wa::MessageKey::default();
+        target_key.id = Some("m_edit_1".to_string());
+        target_key.remote_jid = Some("5511999990001@s.whatsapp.net".to_string());
+        target_key.from_me = Some(true);
+
+        let mut proto = wa::message::ProtocolMessage::default();
+        proto.key = Some(target_key.clone()).into();
+        proto.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        proto.edited_message = Some(inner).into();
+        proto.timestamp_ms = Some(1_700_000_099_000);
+
+        let mut proto_container = wa::Message::default();
+        proto_container.protocol_message = Some(proto).into();
+
+        let mut future_proof = wa::message::FutureProofMessage::default();
+        future_proof.message = Some(proto_container).into();
+
+        let mut outer = wa::Message::default();
+        outer.edited_message = Some(future_proof).into();
+
+        let mut wmi = wa::WebMessageInfo::default();
+        wmi.key = Some(target_key).into();
+        wmi.message = Some(outer).into();
+        wmi.message_timestamp = Some(1_700_000_010);
+
+        let mut hs_msg = wa::HistorySyncMsg::default();
+        hs_msg.message = Some(wmi).into();
+
+        let mut conv = wa::Conversation::default();
+        conv.id = "5511999990001@s.whatsapp.net".to_string();
+        conv.messages = vec![hs_msg];
+
+        let mut hs = HistorySync::default();
+        hs.conversations = vec![conv];
+
+        let parsed = parse_history_sync(hs);
+        assert_eq!(parsed.conversations.len(), 1);
+        assert!(parsed.conversations[0].mutations.is_empty());
+        assert_eq!(parsed.conversations[0].messages.len(), 1);
+        let msg = &parsed.conversations[0].messages[0];
+        assert_eq!(msg.id, "m_edit_1");
+        assert_eq!(msg.text_content.as_deref(), Some("edited body"));
+        assert_eq!(msg.edited_at, Some(1_700_000_099_000));
+    }
+
+    #[test]
+    fn extracts_edited_caption_mutation_for_media_messages() {
+        let mut img = wa::message::ImageMessage::default();
+        img.caption = Some("updated caption".to_string());
+        let mut edited = wa::Message::default();
+        edited.image_message = Some(img).into();
+
+        let mut key = wa::MessageKey::default();
+        key.id = Some("img_1".to_string());
+
+        let mut proto = wa::message::ProtocolMessage::default();
+        proto.key = Some(key).into();
+        proto.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        proto.edited_message = Some(edited).into();
+        proto.timestamp_ms = Some(123_456);
+
+        let mut msg = wa::Message::default();
+        msg.protocol_message = Some(proto).into();
+
+        assert_eq!(
+            extract_message_mutation(Some(&msg), 1000),
+            Some(MessageMutation::Edit {
+                target_id: "img_1".to_string(),
+                new_text: "updated caption".to_string(),
+                edited_at: 123_456,
+            })
+        );
     }
 }
