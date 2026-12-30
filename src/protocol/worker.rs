@@ -289,6 +289,19 @@ fn prune_typing_map(
     removed
 }
 
+fn should_notify_message(
+    is_from_me: bool,
+    awaiting_initial_history: bool,
+    offline_sync_done: bool,
+    is_open_chat: bool,
+    app_foreground: bool,
+) -> bool {
+    !is_from_me
+        && !awaiting_initial_history
+        && offline_sync_done
+        && !(is_open_chat && app_foreground)
+}
+
 fn parse_panel_width(raw: &str) -> Option<f64> {
     let parsed = raw.trim().parse::<f64>().ok()?;
     if parsed.is_finite() && parsed >= 100.0 {
@@ -631,6 +644,7 @@ struct Worker {
     video_hq_thumbs_done: HashSet<String>,
     connected: bool,
     awaiting_initial_history: bool,
+    offline_sync_done: bool,
     chats_dirty: bool,
     open_chat_dirty: bool,
     statuses_dirty: bool,
@@ -806,6 +820,7 @@ impl Worker {
             video_hq_thumbs_done: HashSet::new(),
             connected: false,
             awaiting_initial_history: false,
+            offline_sync_done: false,
             chats_dirty: false,
             open_chat_dirty: false,
             statuses_dirty: false,
@@ -1351,6 +1366,7 @@ impl Worker {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
         self.awaiting_initial_history = false;
+        self.offline_sync_done = false;
         self.chats_dirty = false;
         self.open_chat_dirty = false;
         self.statuses_dirty = false;
@@ -1563,6 +1579,7 @@ impl Worker {
             }
             Event::Disconnected(_) => {
                 self.connected = false;
+                self.offline_sync_done = false;
                 if !self.typing_states.is_empty() {
                     self.typing_states.clear();
                     self.emit(BackendEvent::ChatPresenceChanged(HashMap::new()));
@@ -1591,6 +1608,7 @@ impl Worker {
                 self.reset_session("Account temporarily restricted.").await;
             }
             Event::OfflineSyncPreview(preview) => {
+                self.offline_sync_done = false;
                 tracing::info!(
                     total = preview.total,
                     messages = preview.messages,
@@ -1602,6 +1620,7 @@ impl Worker {
                 });
             }
             Event::OfflineSyncCompleted(done) => {
+                self.offline_sync_done = true;
                 tracing::info!(count = done.count, "Offline sync completed");
                 if let Some(ref store) = self.store {
                     let chats = store.get_chat_list();
@@ -2134,6 +2153,7 @@ impl Worker {
             return;
         };
         let awaiting_initial_history = self.awaiting_initial_history;
+        let offline_sync_done = self.offline_sync_done;
         let app_foreground = crate::notifications::is_app_foreground();
         let early_events = &mut self.early_events;
         let Ok((
@@ -2218,9 +2238,13 @@ impl Worker {
                         new_msg,
                     } => {
                         let msg_id = new_msg.id.clone();
-                        let should_notify = !is_from_me
-                            && !awaiting_initial_history
-                            && !(is_open_chat && app_foreground);
+                        let should_notify = should_notify_message(
+                            is_from_me,
+                            awaiting_initial_history,
+                            offline_sync_done,
+                            is_open_chat,
+                            app_foreground,
+                        );
                         let notify_payload = should_notify.then(|| {
                             let body = new_msg
                                 .text_content
@@ -4412,6 +4436,7 @@ impl Worker {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.connected = false;
         self.awaiting_initial_history = false;
+        self.offline_sync_done = false;
         self.chats_dirty = false;
         self.open_chat_dirty = false;
         self.statuses_dirty = false;
@@ -4777,6 +4802,16 @@ mod tests {
             .as_deref()
             .and_then(parse_panel_width);
         assert_eq!(restored, Some(412.5));
+    }
+
+    #[test]
+    fn should_notify_message_blocks_offline_sync_and_open_foreground_chat() {
+        assert!(!should_notify_message(false, false, false, false, false));
+        assert!(!should_notify_message(false, true, true, false, false));
+        assert!(!should_notify_message(true, false, true, false, false));
+        assert!(!should_notify_message(false, false, true, true, true));
+        assert!(should_notify_message(false, false, true, true, false));
+        assert!(should_notify_message(false, false, true, false, true));
     }
 
     #[test]
