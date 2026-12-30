@@ -143,6 +143,7 @@ pub struct MediaAttachment {
     pub is_audio: bool,
     pub is_ptt: bool,
     pub uri: Option<String>,
+    pub preview_uri: Option<String>,
     pub thumb_uri: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,

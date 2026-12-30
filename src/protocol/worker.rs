@@ -1441,13 +1441,6 @@ impl Worker {
                     if !group.is_from_me && !group.sender_jid.is_empty() {
                         avatar_jids.push(group.sender_jid.clone());
                     }
-                    for item in &group.items {
-                        if item.media_type == "image"
-                            && item.media.as_ref().is_some_and(|m| m.uri.is_none())
-                        {
-                            self.media.enqueue(&item.id);
-                        }
-                    }
                 }
                 if self.awaiting_initial_history || chats.is_empty() {
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Syncing));
@@ -1837,7 +1830,6 @@ impl Worker {
                 is_from_me: bool,
                 push_name: String,
                 verified_biz_name: Option<String>,
-                is_image: bool,
                 new_status: NewStatus,
             },
             StatusRevoke {
@@ -1876,13 +1868,11 @@ impl Worker {
                         .and_then(|v| v.name.as_deref())
                         .filter(|n| !n.is_empty())
                         .map(str::to_string);
-                    let is_image = kind == MessageKind::Image;
                     prepared.push(PreparedBatchItem::Status {
                         sender_jid: sender_jid.clone(),
                         is_from_me: info.source.is_from_me,
                         push_name: push_name.clone(),
                         verified_biz_name,
-                        is_image,
                         new_status: NewStatus {
                             id: info.id.to_string(),
                             sender_jid,
@@ -2047,7 +2037,6 @@ impl Worker {
             upgraded_media,
             open_reads,
             typing_clears,
-            new_status_images,
             new_status_senders,
             revoked_status_media,
         )) = store.in_transaction(|store| {
@@ -2060,7 +2049,6 @@ impl Worker {
             let mut read_through_by_chat: HashMap<String, i64> = HashMap::new();
             let mut open_read_chats: HashSet<String> = HashSet::new();
             let mut typing_clears: Vec<(String, String)> = Vec::new();
-            let mut new_status_images: Vec<String> = Vec::new();
             let mut new_status_senders: Vec<String> = Vec::new();
             let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
 
@@ -2169,7 +2157,6 @@ impl Worker {
                         is_from_me,
                         push_name,
                         verified_biz_name,
-                        is_image,
                         mut new_status,
                     } => {
                         let status_id = new_status.id.clone();
@@ -2191,9 +2178,6 @@ impl Worker {
                                 let _ = store.upsert_verified_name(&sender_jid, biz_name);
                             }
                             new_status_senders.push(sender_jid);
-                        }
-                        if is_image {
-                            new_status_images.push(status_id);
                         }
                     }
                     PreparedBatchItem::StatusRevoke { target_id } => {
@@ -2227,7 +2211,6 @@ impl Worker {
                 upgraded_media,
                 open_reads,
                 typing_clears,
-                new_status_images,
                 new_status_senders,
                 revoked_status_media,
             )
@@ -2244,12 +2227,6 @@ impl Worker {
         for (status_id, media_type, raw_proto) in revoked_status_media {
             media::remove_cached_media_for_proto(&status_id, &media_type, &raw_proto);
             self.media.invalidate(&status_id);
-        }
-        if !new_status_images.is_empty() {
-            for id in new_status_images {
-                self.media.enqueue(&id);
-            }
-            self.pump_media();
         }
         if !new_status_senders.is_empty() {
             self.avatars.enqueue_stale(new_status_senders);
@@ -2568,7 +2545,6 @@ impl Worker {
             batch_saved_messages,
             batch_saved_statuses,
             revoked_status_media,
-            status_images,
             batch_status_senders,
             batch_open_chat_affected,
             batch_open_conv_saved,
@@ -2579,7 +2555,6 @@ impl Worker {
             let mut saved_pushnames = 0usize;
             let mut saved_statuses = 0usize;
             let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
-            let mut status_images: Vec<String> = Vec::new();
             let mut status_senders: Vec<String> = Vec::new();
 
             if !pending.header_applied {
@@ -2609,7 +2584,6 @@ impl Worker {
                         continue;
                     }
                     let status_id = status.id.clone();
-                    let is_image = status.kind == MessageKind::Image;
                     let early_viewed = matches!(
                         early_events.take_receipt("status@broadcast", &status_id),
                         Some((_, true))
@@ -2652,9 +2626,6 @@ impl Worker {
                                 let _ = store.upsert_verified_name(&sender_jid, biz_name);
                             }
                             status_senders.push(sender_jid);
-                        }
-                        if is_image {
-                            status_images.push(status_id);
                         }
                     }
                 }
@@ -2925,7 +2896,6 @@ impl Worker {
                 saved_messages,
                 saved_statuses,
                 revoked_status_media,
-                status_images,
                 status_senders,
                 open_chat_affected,
                 open_conv_saved,
@@ -2959,12 +2929,6 @@ impl Worker {
         for (status_id, media_type, raw_proto) in revoked_status_media {
             media::remove_cached_media_for_proto(&status_id, &media_type, &raw_proto);
             self.media.invalidate(&status_id);
-        }
-        if !status_images.is_empty() {
-            for id in status_images {
-                self.media.enqueue(&id);
-            }
-            self.pump_media();
         }
         if batch_saved_statuses > 0
             || batch_revoked_statuses

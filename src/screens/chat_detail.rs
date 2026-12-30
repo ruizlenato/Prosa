@@ -1735,13 +1735,15 @@ fn build_media_bubble(
     let preview_uri = if att.is_video {
         att.thumb_uri.as_deref()
     } else {
-        att.uri.as_deref().or(att.thumb_uri.as_deref())
+        att.preview_uri
+            .as_deref()
+            .or(att.uri.as_deref())
+            .or(att.thumb_uri.as_deref())
     };
 
     let mut overlay_children: Vec<KeyedView> = Vec::new();
     if let Some(uri) = preview_uri {
-        let display_uri = crate::protocol::media::cached_image_preview_uri_for_uri(uri);
-        let preview = image(display_uri.as_deref().unwrap_or(uri));
+        let preview = image(uri);
         overlay_children.push(KeyedView::new(
             "preview",
             preview
@@ -4957,6 +4959,7 @@ mod tests {
             is_audio: false,
             is_ptt: false,
             uri: Some("file:///img.jpg".to_string()),
+            preview_uri: None,
             thumb_uri: None,
             width: Some(800),
             height: Some(800),
@@ -5018,6 +5021,7 @@ mod tests {
                         is_audio: false,
                         is_ptt: false,
                         uri: Some("file:///img.jpg".to_string()),
+                        preview_uri: None,
                         thumb_uri: None,
                         width: Some(800),
                         height: Some(800),
@@ -5194,6 +5198,7 @@ mod tests {
             is_audio: false,
             is_ptt: false,
             uri: Some("file:///img.jpg".to_string()),
+            preview_uri: None,
             thumb_uri: Some("file:///thumb.jpg".to_string()),
             width: Some(100),
             height: Some(100),

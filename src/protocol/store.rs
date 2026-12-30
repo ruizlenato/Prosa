@@ -843,6 +843,12 @@ impl Store {
         } else {
             super::media::cached_media_uri(meta.kind, &meta.cache_key)
         };
+        let preview_uri = if meta.kind == super::media::MediaKind::Image {
+            uri.as_deref()
+                .and_then(super::media::cached_image_preview_uri_for_uri)
+        } else {
+            None
+        };
         let thumb_uri = if meta.is_view_once {
             None
         } else if meta.kind == super::media::MediaKind::Video {
@@ -857,6 +863,7 @@ impl Store {
                 is_audio: meta.kind == super::media::MediaKind::Audio,
                 is_ptt: meta.is_ptt,
                 uri,
+                preview_uri,
                 thumb_uri,
                 width: meta.width,
                 height: meta.height,
@@ -2867,7 +2874,7 @@ impl Store {
             let bg_argb: Option<u32> = row.get::<_, Option<i64>>(5)?.map(|v| v as u32);
             let timestamp: i64 = row.get(6)?;
             let push_name: String = row.get(7)?;
-            let raw_proto: Option<Vec<u8>> = row.get(8)?;
+            let raw_proto: Option<&[u8]> = row.get_ref(8)?.as_blob_or_null()?;
             let is_viewed = is_from_me || row.get::<_, i64>(9)? != 0;
             let is_liked = row.get::<_, i64>(10)? != 0;
             let mut is_reshared = row.get::<_, i64>(11)? != 0;
@@ -2883,7 +2890,7 @@ impl Store {
             };
 
             let media = if matches!(media_type.as_str(), "image" | "video" | "audio")
-                && let Some(raw) = raw_proto.as_deref()
+                && let Some(raw) = raw_proto
             {
                 let mut decoded_slot = None;
                 let attachment = self
