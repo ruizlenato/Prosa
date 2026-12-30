@@ -172,16 +172,62 @@ fn status_ring_avatar(avatar_uri: &str, size: f64, seen: &[bool], scheme: ColorS
         .into()
 }
 
-fn status_row(
-    key: String,
+#[derive(Clone)]
+struct StatusRowProps {
     title: String,
     subtitle: String,
+    avatar_uri: String,
+    seen: Vec<bool>,
+    is_selected: bool,
+    scheme: ColorScheme,
+    on_click: Callback<()>,
+}
+
+impl PartialEq for StatusRowProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.subtitle == other.subtitle
+            && self.avatar_uri == other.avatar_uri
+            && self.seen == other.seen
+            && self.is_selected == other.is_selected
+            && self.scheme == other.scheme
+    }
+}
+
+struct StatusRow;
+
+impl Component for StatusRow {
+    type Input = StatusRowProps;
+    type Message = ();
+
+    fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+        Self
+    }
+
+    fn update(&mut self, _message: Self::Message, _context: &ComponentContext<Self>) {}
+
+    fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
+        status_row_view(
+            &input.title,
+            &input.subtitle,
+            &input.avatar_uri,
+            &input.seen,
+            input.is_selected,
+            input.scheme,
+            input.on_click.clone(),
+        )
+    }
+}
+
+fn status_row_view(
+    title: &str,
+    subtitle: &str,
     avatar_uri: &str,
     seen: &[bool],
     selected: bool,
     scheme: ColorScheme,
     on_click: Callback<()>,
-) -> KeyedView {
+) -> View {
     let bg = if selected {
         subtle_fill(scheme)
     } else {
@@ -213,7 +259,7 @@ fn status_row(
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .max_lines(1),
         ));
-    let row = Border::new()
+    Border::new()
         .background(bg)
         .corner_radius(6.0)
         .margin(Thickness::new(8.0, 2.0, 8.0, 2.0))
@@ -224,8 +270,30 @@ fn status_row(
                 .columns([GridLength::Auto, GridLength::STAR])
                 .rows([GridLength::Auto])
                 .children((avatar, text)),
-        );
-    KeyedView::new(key, row)
+        )
+        .into()
+}
+
+fn status_row(
+    key: String,
+    title: String,
+    subtitle: String,
+    avatar_uri: &str,
+    seen: Vec<bool>,
+    is_selected: bool,
+    scheme: ColorScheme,
+    on_click: Callback<()>,
+) -> DataItem {
+    let cell = View::component::<StatusRow>(StatusRowProps {
+        title,
+        subtitle,
+        avatar_uri: avatar_uri.to_string(),
+        seen,
+        is_selected,
+        scheme,
+        on_click,
+    });
+    DataItem::new(key, "").content(cell)
 }
 
 fn section_label(text: &str, scheme: ColorScheme) -> View {
@@ -286,12 +354,12 @@ pub fn status_list_panel(
         }
     });
 
-    let mut children = vec![status_row(
+    let mut items = vec![status_row(
         "me".to_string(),
         "My status".to_string(),
         my_subtitle,
         my_avatar,
-        &my_seen,
+        my_seen,
         false,
         scheme,
         my_click,
@@ -307,10 +375,9 @@ pub fn status_list_panel(
         .collect();
 
     if !recent.is_empty() {
-        children.push(KeyedView::new(
-            "recent-header",
-            section_label("Recent updates", scheme),
-        ));
+        items.push(
+            DataItem::new("recent-header", "").content(section_label("Recent updates", scheme)),
+        );
         for group in recent {
             let sender = group.sender_jid.clone();
             let open = on_open_viewer.clone();
@@ -331,12 +398,12 @@ pub fn status_list_panel(
                 time
             };
             let seen: Vec<bool> = group.items.iter().map(|item| item.is_viewed).collect();
-            children.push(status_row(
+            items.push(status_row(
                 format!("r:{sender}"),
                 status_group_title(group),
                 subtitle,
                 status_avatar_uri(group, profile_picture_url),
-                &seen,
+                seen,
                 false,
                 scheme,
                 click,
@@ -345,10 +412,9 @@ pub fn status_list_panel(
     }
 
     if !viewed.is_empty() {
-        children.push(KeyedView::new(
-            "viewed-header",
-            section_label("Viewed updates", scheme),
-        ));
+        items.push(
+            DataItem::new("viewed-header", "").content(section_label("Viewed updates", scheme)),
+        );
         for group in viewed {
             let sender = group.sender_jid.clone();
             let open = on_open_viewer.clone();
@@ -364,12 +430,12 @@ pub fn status_list_panel(
                 time
             };
             let seen: Vec<bool> = group.items.iter().map(|item| item.is_viewed).collect();
-            children.push(status_row(
+            items.push(status_row(
                 format!("v:{sender}"),
                 status_group_title(group),
                 subtitle,
                 status_avatar_uri(group, profile_picture_url),
-                &seen,
+                seen,
                 false,
                 scheme,
                 click,
@@ -378,26 +444,24 @@ pub fn status_list_panel(
     }
 
     if groups.iter().all(|g| g.is_from_me) {
-        children.push(KeyedView::new(
-            "empty-list",
-            TextBlock::new()
-                .text("No recent status updates from your contacts.")
-                .font_size(13.0)
-                .foreground(secondary_text(scheme))
-                .margin(Thickness::new(18.0, 20.0, 18.0, 0.0))
-                .text_wrapping(TextWrapping::Wrap),
-        ));
+        items.push(
+            DataItem::new("empty-list", "").content(
+                TextBlock::new()
+                    .text("No recent status updates from your contacts.")
+                    .font_size(13.0)
+                    .foreground(secondary_text(scheme))
+                    .margin(Thickness::new(18.0, 20.0, 18.0, 0.0))
+                    .text_wrapping(TextWrapping::Wrap),
+            ),
+        );
     }
 
-    let scroll = ScrollViewer::new()
+    let list = ListView::new()
+        .selection_mode(ListViewSelectionMode::None)
         .grid_row(1)
         .grid_column(0)
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-        .content(
-            StackPanel::new()
-                .margin(Thickness::new(0.0, 4.0, 0.0, 16.0))
-                .keyed_children(children),
-        );
+        .margin(Thickness::new(0.0, 4.0, 0.0, 16.0))
+        .items(items);
 
     Border::new()
         .grid_column(0)
@@ -407,7 +471,7 @@ pub fn status_list_panel(
             Grid::new()
                 .rows([GridLength::Auto, GridLength::STAR])
                 .columns([GridLength::STAR])
-                .children((header, scroll)),
+                .children((header, list)),
         )
         .into()
 }

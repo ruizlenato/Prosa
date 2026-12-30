@@ -104,8 +104,25 @@ fn arm_wake(rx: &Arc<Mutex<mpsc::Receiver<()>>>, context: &ComponentContext<Pros
     });
 }
 
-fn wrap_messages(messages: Vec<MessageItem>) -> Arc<[Arc<MessageItem>]> {
-    messages.into_iter().map(Arc::new).collect()
+fn update_messages(
+    prev: &[Arc<MessageItem>],
+    next: Vec<MessageItem>,
+) -> Arc<[Arc<MessageItem>]> {
+    let existing_by_id: HashMap<&str, &Arc<MessageItem>> = prev
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+    next.into_iter()
+        .map(|item| {
+            if let Some(existing) = existing_by_id.get(item.id.as_str())
+                && existing.as_ref() == &item
+            {
+                Arc::clone(existing)
+            } else {
+                Arc::new(item)
+            }
+        })
+        .collect()
 }
 
 fn update_chat_list(
@@ -215,7 +232,7 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = wrap_messages(messages);
+                        self.messages = update_messages(&self.messages, messages);
                         self.messages_chat_jid = Some(jid);
                         self.messages_open_generation = generation;
                         self.older_available = older_available;
@@ -231,7 +248,7 @@ impl ProsaApp {
                     if self.selected_chat_jid.as_deref() == Some(jid.as_str())
                         && self.chat_open_generation == generation
                     {
-                        self.messages = wrap_messages(messages);
+                        self.messages = update_messages(&self.messages, messages);
                         self.messages_chat_jid = Some(jid);
                         self.older_available = older_available;
                         messages_changed = true;
@@ -272,7 +289,7 @@ impl ProsaApp {
                         && self.chat_open_generation == generation
                     {
                         let messages_len = messages.len();
-                        self.messages = wrap_messages(messages);
+                        self.messages = update_messages(&self.messages, messages);
                         self.messages_chat_jid = Some(jid.clone());
                         self.older_available = older_available;
                         self.jump_seq = self.jump_seq.wrapping_add(1);
@@ -726,4 +743,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     App::run_component::<ProsaApp>(())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_message(id: &str, text: &str) -> MessageItem {
+        MessageItem {
+            id: id.to_string(),
+            is_from_me: false,
+            is_delivered: true,
+            is_read: false,
+            is_played: false,
+            sender_jid: "123@s.whatsapp.net".to_string(),
+            sender_avatar_uri: None,
+            text_content: Some(text.to_string()),
+            timestamp: 1000,
+            push_name: String::new(),
+            media_type: String::new(),
+            sender_name: "Alice".to_string(),
+            sender_saved: true,
+            edited_at: None,
+            is_deleted: false,
+            reactions: Vec::new(),
+            quoted: None,
+            sticker_uri: None,
+            sticker_audio_uri: None,
+            sticker_has_audio: false,
+            media: None,
+        }
+    }
+
+    #[test]
+    fn update_messages_reuses_unchanged_arcs_and_replaces_changed_ones() {
+        let prev = vec![
+            Arc::new(sample_message("m1", "hello")),
+            Arc::new(sample_message("m2", "world")),
+        ];
+        let next = vec![
+            sample_message("m1", "hello"),
+            sample_message("m2", "updated"),
+            sample_message("m3", "new"),
+        ];
+
+        let updated = update_messages(&prev, next);
+
+        assert_eq!(updated.len(), 3);
+        assert!(Arc::ptr_eq(&prev[0], &updated[0]));
+        assert!(!Arc::ptr_eq(&prev[1], &updated[1]));
+        assert_eq!(updated[1].text_content.as_deref(), Some("updated"));
+        assert_eq!(updated[2].id, "m3");
+    }
 }
