@@ -8,7 +8,7 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, Delay, Frame, ImageFormat, RgbaImage};
+use image::{AnimationDecoder, Delay, Frame, ImageDecoder, ImageFormat, RgbaImage};
 use rasterlottie::{Animation, RenderConfig, Renderer, Rgba8, SupportProfile};
 use whatsapp_rust::Client;
 use whatsapp_rust::download::DownloadLimits;
@@ -16,6 +16,20 @@ use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp::message::sticker_message::Audio as StickerAudio;
 
 const MAX_STICKER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STICKER_SOURCE_DIM: u32 = 2048;
+const MAX_STICKER_SOURCE_PIXELS: u64 = 2048 * 2048;
+
+const fn sticker_download_limits() -> DownloadLimits {
+    DownloadLimits::new((MAX_STICKER_BYTES as u64) + 1024, MAX_STICKER_BYTES as u64)
+}
+
+fn sticker_dimensions_allowed(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_STICKER_SOURCE_DIM
+        && height <= MAX_STICKER_SOURCE_DIM
+        && u64::from(width) * u64::from(height) <= MAX_STICKER_SOURCE_PIXELS
+}
 const MAX_STICKER_FRAMES: usize = 180;
 const MAX_LOTTIE_FRAMES: usize = 90;
 const MAX_ANIMATED_DIM: u32 = 200;
@@ -245,7 +259,8 @@ fn fit_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
 
 fn encode_animated_webp_sticker(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
     let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
-    if !decoder.has_animation() {
+    let (w, h) = decoder.dimensions();
+    if !sticker_dimensions_allowed(w, h) || !decoder.has_animation() {
         return None;
     }
     let mut frames = decoder.into_frames().take(MAX_STICKER_FRAMES);
@@ -277,6 +292,15 @@ pub(crate) fn transcode_webp_sticker(bytes: &[u8]) -> Option<(&'static str, Vec<
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_animated_webp_sticker(bytes)))
     {
         return Some(gif);
+    }
+
+    let (src_w, src_h) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !sticker_dimensions_allowed(src_w, src_h) {
+        return None;
     }
 
     let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -596,7 +620,7 @@ pub async fn fetch_sticker_to_cache(
     if existing_visual.is_none() {
         if sticker.is_lottie.unwrap_or(false) {
             let mut saved = false;
-            if let Ok(bytes) = client.download(&sticker, DownloadLimits::default()).await
+            if let Ok(bytes) = client.download(&sticker, sticker_download_limits()).await
                 && !bytes.is_empty()
                 && bytes.len() <= MAX_STICKER_BYTES
             {
@@ -637,7 +661,7 @@ pub async fn fetch_sticker_to_cache(
                 return StickerOutcome::Failed;
             }
         } else {
-            let Ok(bytes) = client.download(&sticker, DownloadLimits::default()).await else {
+            let Ok(bytes) = client.download(&sticker, sticker_download_limits()).await else {
                 return StickerOutcome::Failed;
             };
             if bytes.is_empty() || bytes.len() > MAX_STICKER_BYTES {
@@ -661,7 +685,7 @@ pub async fn fetch_sticker_to_cache(
     if let Some(StickerAudio::AudioMessage(ref audio_msg)) = sticker.audio
         && existing_audio.is_none()
         && let Ok(audio_bytes) = client
-            .download(audio_msg.as_ref(), DownloadLimits::default())
+            .download(audio_msg.as_ref(), sticker_download_limits())
             .await
         && !audio_bytes.is_empty()
         && audio_bytes.len() <= MAX_STICKER_BYTES
@@ -1030,5 +1054,20 @@ mod tests {
         assert_eq!(transcode_webp_sticker(b""), None);
         assert_eq!(transcode_webp_sticker(b"RIFF\x10\x00\x00\x00WEBPVP8 "), None);
         assert_eq!(transcode_webp_sticker(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn rejects_oversized_sticker_dimensions_before_decoding() {
+        assert!(sticker_dimensions_allowed(512, 512));
+        assert!(sticker_dimensions_allowed(2048, 2048));
+        assert!(!sticker_dimensions_allowed(0, 512));
+        assert!(!sticker_dimensions_allowed(2049, 512));
+        assert!(!sticker_dimensions_allowed(512, 2049));
+
+        let mut png = Vec::new();
+        let img = image::RgbaImage::new(2049, 1);
+        img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        assert_eq!(transcode_webp_sticker(&png), None);
     }
 }

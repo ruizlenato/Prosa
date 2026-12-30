@@ -17,6 +17,10 @@ const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_THUMB_BYTES: usize = 512 * 1024;
 const MAX_VIDEO_HQ_THUMB_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_MEDIA: usize = 4;
+
+const fn download_limits_for(max_plaintext: usize) -> DownloadLimits {
+    DownloadLimits::new((max_plaintext as u64) + 1024, max_plaintext as u64)
+}
 const MEDIA_MAX_ATTEMPTS: u32 = 2;
 const MAX_MEDIA_URI_CACHE: usize = 4096;
 const IMAGE_PREVIEW_SIDE: u32 = 768;
@@ -943,7 +947,7 @@ pub async fn fetch_media_to_cache(
             if img.file_length.is_some_and(|n| n as usize > MAX_IMAGE_BYTES) {
                 return MediaOutcome::Unsupported;
             }
-            let Ok(bytes) = client.download(&img, DownloadLimits::default()).await else {
+            let Ok(bytes) = client.download(&img, download_limits_for(MAX_IMAGE_BYTES)).await else {
                 return MediaOutcome::Failed;
             };
             if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
@@ -1002,7 +1006,7 @@ pub async fn fetch_media_to_cache(
                 return MediaOutcome::Failed;
             };
             let result = client
-                .download_to_writer(&vid, tmp_file, DownloadLimits::default())
+                .download_to_writer(&vid, tmp_file, download_limits_for(MAX_VIDEO_BYTES))
                 .await;
             let Ok(file) = result else {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1042,7 +1046,7 @@ pub async fn fetch_media_to_cache(
             if aud.file_length.is_some_and(|n| n as usize > MAX_AUDIO_BYTES) {
                 return MediaOutcome::Unsupported;
             }
-            let Ok(bytes) = client.download(&aud, DownloadLimits::default()).await else {
+            let Ok(bytes) = client.download(&aud, download_limits_for(MAX_AUDIO_BYTES)).await else {
                 return MediaOutcome::Failed;
             };
             if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
