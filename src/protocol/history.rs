@@ -143,13 +143,19 @@ pub(crate) fn unwrap_container(msg: &Message) -> &Message {
             }
         };
     }
-    peel!(device_sent_message);
-    peel!(ephemeral_message);
-    peel!(view_once_message);
-    peel!(view_once_message_v2);
-    peel!(view_once_message_v2_extension);
-    peel!(document_with_caption_message);
-    peel!(edited_message);
+    for _ in 0..8 {
+        let before = current;
+        peel!(device_sent_message);
+        peel!(ephemeral_message);
+        peel!(view_once_message);
+        peel!(view_once_message_v2);
+        peel!(view_once_message_v2_extension);
+        peel!(document_with_caption_message);
+        peel!(edited_message);
+        if std::ptr::eq(current, before) {
+            break;
+        }
+    }
     current
 }
 
@@ -440,6 +446,29 @@ pub fn extract_inline_edited_message<'a>(
     let inner = proto.edited_message.as_option()?;
     let edited_at = proto.timestamp_ms.unwrap_or(fallback_ts_ms);
     Some((inner, edited_at))
+}
+
+pub fn extract_history_edited_snapshot<'a>(
+    msg: Option<&'a Message>,
+    fallback_id: &'a str,
+    fallback_ts_ms: i64,
+) -> Option<(&'a str, &'a Message, i64)> {
+    use wa::message::protocol_message::Type;
+
+    let base = unwrap_container(msg?);
+    let proto = base.protocol_message.as_option()?;
+    if proto.r#type != Some(Type::MESSAGE_EDIT) {
+        return None;
+    }
+    let target_id = proto
+        .key
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(fallback_id);
+    let inner = proto.edited_message.as_option()?;
+    let edited_at = proto.timestamp_ms.unwrap_or(fallback_ts_ms);
+    Some((target_id, inner, edited_at))
 }
 
 pub fn extract_message_content(
@@ -827,12 +856,16 @@ fn parse_history_conversation(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let (content_source, edited_at) = if let Some((edited_inner, edited_ts)) =
-                extract_inline_edited_message(wmi.message.as_option(), &id, timestamp_ms)
+            let (id, content_source, edited_at) = if let Some((target_id, edited_inner, edited_ts)) =
+                extract_history_edited_snapshot(wmi.message.as_option(), &id, timestamp_ms)
             {
-                (Some(edited_inner), Some(edited_ts))
+                (target_id.to_string(), Some(edited_inner), Some(edited_ts))
             } else {
-                (wmi.message.as_option(), None)
+                let wrapped_edit = wmi
+                    .message
+                    .as_option()
+                    .is_some_and(|m| m.edited_message.is_set());
+                (id, wmi.message.as_option(), wrapped_edit.then_some(timestamp_ms))
             };
 
             let Some((text_content, kind, raw_proto)) =
@@ -1714,5 +1747,115 @@ mod tests {
                 edited_at: 123_456,
             })
         );
+    }
+
+    #[test]
+    fn parses_rekeyed_edited_message_snapshot_in_history_sync() {
+        let mut inner = wa::Message::default();
+        inner.conversation = Some("rekeyed edited body".to_string());
+
+        let mut target_key = wa::MessageKey::default();
+        target_key.id = Some("orig_msg_1".to_string());
+        target_key.remote_jid = Some("5511999990001@s.whatsapp.net".to_string());
+        target_key.from_me = Some(true);
+
+        let mut proto = wa::message::ProtocolMessage::default();
+        proto.key = Some(target_key).into();
+        proto.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        proto.edited_message = Some(inner).into();
+        proto.timestamp_ms = Some(1_700_000_200_000);
+
+        let mut outer = wa::Message::default();
+        outer.protocol_message = Some(proto).into();
+
+        let mut envelope_key = wa::MessageKey::default();
+        envelope_key.id = Some("edit_envelope_1".to_string());
+        envelope_key.remote_jid = Some("5511999990001@s.whatsapp.net".to_string());
+        envelope_key.from_me = Some(true);
+
+        let mut wmi = wa::WebMessageInfo::default();
+        wmi.key = Some(envelope_key).into();
+        wmi.message = Some(outer).into();
+        wmi.message_timestamp = Some(1_700_000_010);
+
+        let mut hs_msg = wa::HistorySyncMsg::default();
+        hs_msg.message = Some(wmi).into();
+
+        let mut conv = wa::Conversation::default();
+        conv.id = "5511999990001@s.whatsapp.net".to_string();
+        conv.messages = vec![hs_msg];
+
+        let mut hs = HistorySync::default();
+        hs.conversations = vec![conv];
+
+        let parsed = parse_history_sync(hs);
+        assert_eq!(parsed.conversations.len(), 1);
+        assert!(parsed.conversations[0].mutations.is_empty());
+        assert_eq!(parsed.conversations[0].messages.len(), 1);
+        let msg = &parsed.conversations[0].messages[0];
+        assert_eq!(msg.id, "orig_msg_1");
+        assert_eq!(msg.text_content.as_deref(), Some("rekeyed edited body"));
+        assert_eq!(msg.edited_at, Some(1_700_000_200_000));
+    }
+
+    #[test]
+    fn unwraps_nested_edited_and_ephemeral_containers() {
+        let mut inner = wa::Message::default();
+        inner.conversation = Some("nested edited body".to_string());
+
+        let mut target_key = wa::MessageKey::default();
+        target_key.id = Some("nested_orig_1".to_string());
+        target_key.remote_jid = Some("5511999990001@s.whatsapp.net".to_string());
+        target_key.from_me = Some(false);
+
+        let mut proto = wa::message::ProtocolMessage::default();
+        proto.key = Some(target_key).into();
+        proto.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        proto.edited_message = Some(inner).into();
+        proto.timestamp_ms = Some(1_700_000_300_000);
+
+        let mut proto_msg = wa::Message::default();
+        proto_msg.protocol_message = Some(proto).into();
+
+        let mut ephemeral = wa::message::FutureProofMessage::default();
+        ephemeral.message = Some(proto_msg).into();
+
+        let mut ephemeral_msg = wa::Message::default();
+        ephemeral_msg.ephemeral_message = Some(ephemeral).into();
+
+        let mut edited_wrap = wa::message::FutureProofMessage::default();
+        edited_wrap.message = Some(ephemeral_msg).into();
+
+        let mut outer = wa::Message::default();
+        outer.edited_message = Some(edited_wrap).into();
+
+        let mut envelope_key = wa::MessageKey::default();
+        envelope_key.id = Some("nested_env_1".to_string());
+        envelope_key.remote_jid = Some("5511999990001@s.whatsapp.net".to_string());
+        envelope_key.from_me = Some(false);
+
+        let mut wmi = wa::WebMessageInfo::default();
+        wmi.key = Some(envelope_key).into();
+        wmi.message = Some(outer).into();
+        wmi.message_timestamp = Some(1_700_000_020);
+
+        let mut hs_msg = wa::HistorySyncMsg::default();
+        hs_msg.message = Some(wmi).into();
+
+        let mut conv = wa::Conversation::default();
+        conv.id = "5511999990001@s.whatsapp.net".to_string();
+        conv.messages = vec![hs_msg];
+
+        let mut hs = HistorySync::default();
+        hs.conversations = vec![conv];
+
+        let parsed = parse_history_sync(hs);
+        assert_eq!(parsed.conversations.len(), 1);
+        assert!(parsed.conversations[0].mutations.is_empty());
+        assert_eq!(parsed.conversations[0].messages.len(), 1);
+        let msg = &parsed.conversations[0].messages[0];
+        assert_eq!(msg.id, "nested_orig_1");
+        assert_eq!(msg.text_content.as_deref(), Some("nested edited body"));
+        assert_eq!(msg.edited_at, Some(1_700_000_300_000));
     }
 }

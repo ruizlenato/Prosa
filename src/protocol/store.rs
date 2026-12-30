@@ -2138,6 +2138,15 @@ impl Store {
             > 0;
 
         if !inserted {
+            if let (Some(edited_at), Some(text)) = (msg.edited_at, msg.text_content.as_deref()) {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE messages SET text_content = ?3, edited_at = ?4
+                         WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0
+                           AND COALESCE(edited_at, 0) <= ?4",
+                    )?
+                    .execute(params![msg.id, msg.chat_jid, text, edited_at])?;
+            }
             if msg.quoted_message_id.is_some()
                 || msg.quoted_text.is_some()
                 || msg.quoted_media_type.is_some()
@@ -2373,7 +2382,8 @@ impl Store {
             .conn
             .prepare_cached(
                 "UPDATE messages SET text_content = ?3, edited_at = ?4
-                 WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0",
+                 WHERE id = ?1 AND chat_jid = ?2 AND is_deleted = 0
+                   AND COALESCE(edited_at, 0) <= ?4",
             )?
             .execute(params![target_id, chat_jid, new_text, edited_at])?
             > 0;
@@ -3652,6 +3662,46 @@ mod tests {
 
         let chats = store.get_chat_list();
         assert_eq!(chats[0].last_message.as_deref(), Some("This message was deleted"));
+    }
+
+    #[test]
+    fn save_message_merges_edited_snapshot_without_downgrading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x55u8; 32]).unwrap();
+        let chat = "5511999990001@s.whatsapp.net";
+        let make_msg = |text: &str, edited_at: Option<i64>| NewMessage {
+            id: "msg_edit_merge".to_string(),
+            chat_jid: chat.to_string(),
+            sender_jid: chat.to_string(),
+            is_from_me: false,
+            is_delivered: false,
+            is_read: false,
+            is_played: false,
+            text_content: Some(text.to_string()),
+            message_type: "text".to_string(),
+            media_type: "text".to_string(),
+            timestamp: 1000,
+            push_name: "Ana".to_string(),
+            edited_at,
+            raw_proto: None,
+            quoted_message_id: None,
+            quoted_sender_jid: None,
+            quoted_text: None,
+            quoted_media_type: None,
+            mentioned_jids: Vec::new(),
+        };
+
+        assert!(store.save_message(&make_msg("original", None), None).unwrap());
+        assert!(!store.save_message(&make_msg("edited v2", Some(2000)), None).unwrap());
+        let msgs = store.get_recent_messages(chat, 10);
+        assert_eq!(msgs[0].text_content.as_deref(), Some("edited v2"));
+        assert_eq!(msgs[0].edited_at, Some(2000));
+
+        assert!(!store.save_message(&make_msg("stale v1", Some(1500)), None).unwrap());
+        assert!(!store.save_message(&make_msg("original", None), None).unwrap());
+        let msgs = store.get_recent_messages(chat, 10);
+        assert_eq!(msgs[0].text_content.as_deref(), Some("edited v2"));
+        assert_eq!(msgs[0].edited_at, Some(2000));
     }
 
     #[test]
