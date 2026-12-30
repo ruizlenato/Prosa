@@ -255,9 +255,11 @@ pub fn chat_row(
     typing: &[TypingParticipant],
     fallback_uri: &str,
     is_selected: bool,
+    unviewed_status_index: Option<usize>,
     now: chrono::DateTime<chrono::Local>,
     scheme: ColorScheme,
     set_selected_chat: &Callback<String>,
+    on_open_status: Option<&Callback<(String, usize)>>,
 ) -> View {
     let display_name = contact_display_title(&item.jid, &item.display_name, item.contact_saved);
     let typing_text = typing_preview_text(&item.jid, typing);
@@ -410,17 +412,40 @@ pub fn chat_row(
         .margin(Thickness::new(0.0, 1.0, 0.0, 0.0))
         .children((preview_left, flags_strip));
 
+    let open_status_target = unviewed_status_index.zip(on_open_status);
+
     let text_stack = Grid::new()
         .rows([GridLength::Star(1.0), GridLength::Star(1.0)])
-        .grid_column(1)
         .children((title_row, preview_row));
 
     let avatar_uri = item.avatar_uri.as_deref().unwrap_or(fallback_uri);
-    let avatar = Border::new()
-        .grid_column(0)
+    let avatar_photo = Border::new()
+        .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
-        .margin(Thickness::new(24.0, 12.0, 14.0, 12.0))
         .content(avatar_placeholder(avatar_uri, 48.0, 24.0, scheme));
+
+    let mut avatar_children = vec![KeyedView::new("avatar", avatar_photo)];
+    if open_status_target.is_some() {
+        let ring = Border::new()
+            .width(56.0)
+            .height(56.0)
+            .corner_radius(28.0)
+            .border_thickness(Thickness::new(2.0, 2.0, 2.0, 2.0))
+            .border_brush(Color::rgb(0x1D, 0xAA, 0x61))
+            .background(Color::transparent())
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center);
+        avatar_children.push(KeyedView::new("status-ring", ring));
+    }
+
+    let avatar_container = Border::new()
+        .grid_column(0)
+        .width(56.0)
+        .height(56.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(20.0, 8.0, 10.0, 8.0))
+        .background(Color::transparent())
+        .content(Grid::new().keyed_children(avatar_children));
 
     let background = Border::new()
         .margin(Thickness::new(10.0, 2.0, 10.0, 2.0))
@@ -431,26 +456,63 @@ pub fn chat_row(
         background
     };
 
-    let content = Grid::new()
-        .columns([
-            GridLength::Auto,
-            GridLength::STAR,
-            GridLength::Pixel(24.0),
-        ])
-        .children((avatar, text_stack));
-
-    Border::new()
-        .margin(Thickness::new(-16.0, 0.0, -12.0, 0.0))
-        .background(Color::transparent())
-        .on_pointer_released({
-            let set_selected_chat = set_selected_chat.clone();
+    if let Some((status_index, on_open_status)) = open_status_target {
+        let avatar_cell = avatar_container.on_pointer_released({
+            let on_open_status = on_open_status.clone();
             let jid = item.jid.clone();
             move |_| {
-                let _ = set_selected_chat.call(jid.clone());
+                let _ = on_open_status.call((jid.clone(), status_index));
             }
-        })
-        .content(Grid::new().children((background, content)))
-        .into()
+        });
+        let text_area = Border::new()
+            .grid_column(1)
+            .grid_column_span(2)
+            .padding(Thickness::new(0.0, 0.0, 24.0, 0.0))
+            .background(Color::transparent())
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .on_pointer_released({
+                let set_selected_chat = set_selected_chat.clone();
+                let jid = item.jid.clone();
+                move |_| {
+                    let _ = set_selected_chat.call(jid.clone());
+                }
+            })
+            .content(text_stack);
+        let content = Grid::new()
+            .columns([
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Pixel(24.0),
+            ])
+            .children((avatar_cell, text_area));
+
+        Border::new()
+            .margin(Thickness::new(-16.0, 0.0, -12.0, 0.0))
+            .background(Color::transparent())
+            .content(Grid::new().children((background, content)))
+            .into()
+    } else {
+        let content = Grid::new()
+            .columns([
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Pixel(24.0),
+            ])
+            .children((avatar_container, text_stack.grid_column(1)));
+
+        Border::new()
+            .margin(Thickness::new(-16.0, 0.0, -12.0, 0.0))
+            .background(Color::transparent())
+            .on_pointer_released({
+                let set_selected_chat = set_selected_chat.clone();
+                let jid = item.jid.clone();
+                move |_| {
+                    let _ = set_selected_chat.call(jid.clone());
+                }
+            })
+            .content(Grid::new().children((background, content)))
+            .into()
+    }
 }
 
 #[cfg(test)]

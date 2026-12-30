@@ -3,7 +3,7 @@ use crate::protocol::models::{
     ChatListItem, MessageDeleteTarget, MessageItem, QuotedMessage, StatusGroup, TypingParticipant,
     selection_can_revoke_for_everyone,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use crate::screens::chat_detail;
@@ -311,8 +311,9 @@ impl Component for HomeScreen {
             self.last_prop_selected_chat = input.selected_chat_jid.clone();
         }
         if !self.selected_message_ids.is_empty() && self.selected_chat == input.messages_chat_jid {
+            let valid_ids: HashSet<&str> = input.messages.iter().map(|m| m.id.as_str()).collect();
             self.selected_message_ids
-                .retain(|id| input.messages.iter().any(|m| &m.id == id));
+                .retain(|id| valid_ids.contains(id.as_str()));
             if self.selected_message_ids.is_empty() {
                 self.selection_mode = false;
             }
@@ -714,12 +715,14 @@ impl Component for HomeScreen {
             let channel_list_panel = View::component::<chat_list::ChatListPanel>(chat_list::ChatListPanelProps {
                 title: "Canais".to_string(),
                 chats: Arc::clone(&input.channel_list),
+                status_groups: Arc::from([]),
                 typing_by_chat: Arc::clone(&input.typing_by_chat),
                 search_text: self.search_text.clone(),
                 selected_chat: self.selected_chat.clone(),
                 scheme,
                 set_search_text: set_search_text.clone(),
                 set_selected_chat: set_selected_chat.clone(),
+                on_open_status: None,
             });
 
             let selected_typing = self
@@ -807,15 +810,19 @@ impl Component for HomeScreen {
                 })
                 .unwrap_or(false);
 
+            let on_open_status =
+                context.callback(|(sender, index)| HomeMessage::OpenStatus(sender, index));
             let chat_list_panel = View::component::<chat_list::ChatListPanel>(chat_list::ChatListPanelProps {
                 title: "Chats".to_string(),
                 chats: Arc::clone(&input.chat_list),
+                status_groups: Arc::clone(&input.status_groups),
                 typing_by_chat: Arc::clone(&input.typing_by_chat),
                 search_text: self.search_text.clone(),
                 selected_chat: self.selected_chat.clone(),
                 scheme,
                 set_search_text,
                 set_selected_chat,
+                on_open_status: Some(on_open_status),
             });
 
             let selected_typing = self

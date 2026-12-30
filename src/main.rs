@@ -7,7 +7,7 @@ mod safety;
 mod screens;
 mod single_instance;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
@@ -146,6 +146,47 @@ fn update_chat_list(
         .collect()
 }
 
+fn coalesce_backend_events(events: Vec<BackendEvent>) -> Vec<BackendEvent> {
+    let mut keep = vec![true; events.len()];
+    let mut seen_chats = false;
+    let mut seen_statuses = false;
+    let mut seen_messages: HashSet<(&str, u64)> = HashSet::new();
+
+    for (index, event) in events.iter().enumerate().rev() {
+        match event {
+            BackendEvent::ChatsUpdated(_) => {
+                if seen_chats {
+                    keep[index] = false;
+                } else {
+                    seen_chats = true;
+                }
+            }
+            BackendEvent::StatusesUpdated(_) => {
+                if seen_statuses {
+                    keep[index] = false;
+                } else {
+                    seen_statuses = true;
+                }
+            }
+            BackendEvent::MessagesUpdated {
+                jid, generation, ..
+            } => {
+                if !seen_messages.insert((jid.as_str(), *generation)) {
+                    keep[index] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(seen_messages);
+
+    events
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(event, keep)| keep.then_some(event))
+        .collect()
+}
+
 impl ProsaApp {
     fn rebuild_lightbox_items(&mut self) {
         if self.lightbox_message_id.is_some() {
@@ -157,8 +198,12 @@ impl ProsaApp {
     }
 
     fn drain_backend_events(&mut self) {
-        let mut messages_changed = false;
+        let mut raw_events = Vec::new();
         while let Ok(event) = self.backend.try_recv() {
+            raw_events.push(event);
+        }
+        let mut messages_changed = false;
+        for event in coalesce_backend_events(raw_events) {
             self.render_gen = self.render_gen.wrapping_add(1);
             match event {
                 BackendEvent::LinkStatusChanged(status) => match status {
@@ -794,5 +839,111 @@ mod tests {
         assert!(!Arc::ptr_eq(&prev[1], &updated[1]));
         assert_eq!(updated[1].text_content.as_deref(), Some("updated"));
         assert_eq!(updated[2].id, "m3");
+    }
+
+    fn sample_chat(jid: &str) -> ChatListItem {
+        ChatListItem {
+            jid: jid.to_string(),
+            display_name: jid.to_string(),
+            contact_saved: false,
+            muted: false,
+            pinned: false,
+            admins_only: false,
+            last_message_timestamp: 0,
+            last_message: None,
+            last_media_type: String::new(),
+            last_sender_name: String::new(),
+            last_sender_jid: String::new(),
+            last_sender_saved: false,
+            last_is_from_me: false,
+            last_is_delivered: false,
+            last_is_read: false,
+            unread_count: 0,
+            avatar_uri: None,
+        }
+    }
+
+    fn sample_status_group(sender_jid: &str) -> StatusGroup {
+        StatusGroup {
+            sender_jid: sender_jid.to_string(),
+            is_from_me: false,
+            display_name: sender_jid.to_string(),
+            contact_saved: false,
+            avatar_uri: None,
+            latest_timestamp: 0,
+            unviewed_count: 0,
+            items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coalesce_backend_events_keeps_latest_snapshots_and_preserves_order() {
+        let events = vec![
+            BackendEvent::ChatsUpdated(vec![sample_chat("c1")]),
+            BackendEvent::StatusesUpdated(vec![sample_status_group("s1")]),
+            BackendEvent::MessagesUpdated {
+                jid: "a@s.whatsapp.net".to_string(),
+                generation: 1,
+                messages: vec![sample_message("a1", "old")],
+                older_available: false,
+            },
+            BackendEvent::LinkStatusChanged(LinkStatus::Connected),
+            BackendEvent::MessagesUpdated {
+                jid: "b@s.whatsapp.net".to_string(),
+                generation: 1,
+                messages: vec![sample_message("b1", "only")],
+                older_available: true,
+            },
+            BackendEvent::ChatsUpdated(vec![sample_chat("c2")]),
+            BackendEvent::MessagesUpdated {
+                jid: "a@s.whatsapp.net".to_string(),
+                generation: 1,
+                messages: vec![sample_message("a2", "new")],
+                older_available: true,
+            },
+            BackendEvent::MessagesUpdated {
+                jid: "a@s.whatsapp.net".to_string(),
+                generation: 2,
+                messages: vec![sample_message("a3", "gen2")],
+                older_available: false,
+            },
+            BackendEvent::ChatCanonicalized {
+                from: "old".to_string(),
+                to: "new".to_string(),
+            },
+            BackendEvent::StatusesUpdated(vec![sample_status_group("s2")]),
+        ];
+
+        let coalesced = coalesce_backend_events(events);
+        assert_eq!(coalesced.len(), 7);
+
+        assert!(matches!(coalesced[0], BackendEvent::LinkStatusChanged(LinkStatus::Connected)));
+        assert!(matches!(
+            &coalesced[1],
+            BackendEvent::MessagesUpdated { jid, generation: 1, messages, .. }
+                if jid == "b@s.whatsapp.net" && messages[0].id == "b1"
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            BackendEvent::ChatsUpdated(chats) if chats.len() == 1 && chats[0].jid == "c2"
+        ));
+        assert!(matches!(
+            &coalesced[3],
+            BackendEvent::MessagesUpdated { jid, generation: 1, messages, .. }
+                if jid == "a@s.whatsapp.net" && messages[0].id == "a2"
+        ));
+        assert!(matches!(
+            &coalesced[4],
+            BackendEvent::MessagesUpdated { jid, generation: 2, messages, .. }
+                if jid == "a@s.whatsapp.net" && messages[0].id == "a3"
+        ));
+        assert!(matches!(
+            &coalesced[5],
+            BackendEvent::ChatCanonicalized { from, to } if from == "old" && to == "new"
+        ));
+        assert!(matches!(
+            &coalesced[6],
+            BackendEvent::StatusesUpdated(groups) if groups.len() == 1 && groups[0].sender_jid == "s2"
+        ));
     }
 }
