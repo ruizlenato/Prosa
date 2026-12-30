@@ -17,8 +17,8 @@ use windows::Foundation::Uri;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
 use windows::core::HSTRING;
 use windows_composition::{
-    BorderMode, CompositionColor, CompositionColorBrush, Compositor, ContainerVisual, SpriteVisual,
-    Vector2, Vector3,
+    BorderMode, CompositionColor, CompositionColorBrush, CompositionRoundedRectangleGeometry,
+    CompositionSpriteShape, Compositor, ContainerVisual, ShapeVisual, Vector2, Vector3,
 };
 use windows_reactor::*;
 
@@ -1067,9 +1067,9 @@ fn build_sticker_bubble(
         .into()
 }
 
-const AUDIO_WAVE_BARS: usize = 28;
-const AUDIO_WAVE_WIDTH: f64 = 166.0;
-const AUDIO_WAVE_HEIGHT: f64 = 26.0;
+const AUDIO_WAVE_BARS: usize = 44;
+const AUDIO_WAVE_WIDTH: f64 = 180.0;
+const AUDIO_WAVE_HEIGHT: f64 = 20.0;
 const DEFAULT_AUDIO_WAVE: [f64; 14] = [
     0.26, 0.48, 0.72, 0.54, 0.88, 0.64, 0.38, 0.78, 0.92, 0.58, 0.44, 0.80, 0.50, 0.32,
 ];
@@ -1119,9 +1119,10 @@ struct AudioWaveform {
     inactive_color: Color,
     compositor: Option<Compositor>,
     root_visual: Option<ContainerVisual>,
+    shape_visual: Option<ShapeVisual>,
     active_brush: Option<CompositionColorBrush>,
     inactive_brush: Option<CompositionColorBrush>,
-    bar_visuals: Vec<SpriteVisual>,
+    bar_shapes: Vec<(CompositionRoundedRectangleGeometry, CompositionSpriteShape)>,
 }
 
 impl AudioWaveform {
@@ -1129,22 +1130,31 @@ impl AudioWaveform {
         let (Some(comp), Some(root)) = (&self.compositor, &self.root_visual) else {
             return;
         };
+        let shape_visual = comp.create_shape_visual();
+        shape_visual.set_size(self.width as f32, AUDIO_WAVE_HEIGHT as f32);
+        shape_visual.set_border_mode(BorderMode::Soft);
+        let shapes = shape_visual.shapes();
+        self.bar_shapes.clear();
+        for _ in 0..self.bars.len() {
+            let geom = comp.create_rounded_rectangle_geometry();
+            geom.set_corner_radius(Vector2::new(1.0, 1.0));
+            let shape = comp.create_sprite_shape(&geom);
+            shapes.append(&shape);
+            self.bar_shapes.push((geom, shape));
+        }
         let children = root.children();
         children.remove_all();
-        self.bar_visuals.clear();
-        for _ in 0..self.bars.len() {
-            let sprite = comp.create_sprite_visual();
-            children.insert_at_top(&sprite);
-            self.bar_visuals.push(sprite);
-        }
+        children.insert_at_top(&shape_visual);
+        self.shape_visual = Some(shape_visual);
         self.layout_bars();
         self.apply_brushes(None);
     }
+
     fn apply_brushes(&self, previous: Option<f64>) {
         let (Some(active), Some(inactive)) = (&self.active_brush, &self.inactive_brush) else {
             return;
         };
-        let count = self.bar_visuals.len();
+        let count = self.bar_shapes.len();
         let end = active_bars(self.progress, count);
         let range = match previous {
             Some(progress) => {
@@ -1154,7 +1164,9 @@ impl AudioWaveform {
             None => 0..count,
         };
         for idx in range {
-            self.bar_visuals[idx].set_brush(if idx < end { active } else { inactive });
+            self.bar_shapes[idx]
+                .1
+                .set_fill_brush(if idx < end { active } else { inactive });
         }
     }
 
@@ -1162,23 +1174,26 @@ impl AudioWaveform {
         if let Some(ref root) = self.root_visual {
             root.set_size(self.width as f32, AUDIO_WAVE_HEIGHT as f32);
         }
-        let count = self.bar_visuals.len();
+        if let Some(ref shape_visual) = self.shape_visual {
+            shape_visual.set_size(self.width as f32, AUDIO_WAVE_HEIGHT as f32);
+        }
+        let count = self.bar_shapes.len();
         if count == 0 {
             return;
         }
-        let bar_w = 3.0_f32;
+        let bar_w = 2.0_f32;
         let gap = if count > 1 {
             (((self.width as f32) - bar_w * (count as f32)) / ((count - 1) as f32)).max(0.0)
         } else {
             0.0
         };
-        for (idx, sprite) in self.bar_visuals.iter().enumerate() {
+        for (idx, (geom, shape)) in self.bar_shapes.iter().enumerate() {
             let level = self.bars.get(idx).copied().unwrap_or(0.3);
-            let bar_h = (level * 22.0).round().clamp(4.0, 22.0) as f32;
+            let bar_h = (level * 18.0).round().clamp(3.0, 18.0) as f32;
             let x = (idx as f32) * (bar_w + gap);
             let y = ((AUDIO_WAVE_HEIGHT as f32) - bar_h) * 0.5;
-            sprite.set_size(bar_w, bar_h);
-            sprite.set_offset(x, y, 0.0);
+            geom.set_size(Vector2::new(bar_w, bar_h));
+            shape.set_offset(Vector2::new(x, y));
         }
     }
 }
@@ -1202,9 +1217,10 @@ impl Component for AudioWaveform {
             inactive_color: input.inactive_color,
             compositor: None,
             root_visual: None,
+            shape_visual: None,
             active_brush: None,
             inactive_brush: None,
-            bar_visuals: Vec::new(),
+            bar_shapes: Vec::new(),
         }
     }
 
@@ -1230,7 +1246,7 @@ impl Component for AudioWaveform {
             self.bars = input.bars.clone();
         }
         let previous = std::mem::replace(&mut self.progress, input.progress);
-        if self.root_visual.is_some() && self.bars.len() != self.bar_visuals.len() {
+        if self.root_visual.is_some() && self.bars.len() != self.bar_shapes.len() {
             self.rebuild_bar_visuals();
         } else {
             if width_changed || bars_changed {
@@ -1253,20 +1269,12 @@ impl Component for AudioWaveform {
 
         let active_brush = comp.create_color_brush(to_comp_color(self.active_color));
         let inactive_brush = comp.create_color_brush(to_comp_color(self.inactive_color));
-        self.bar_visuals.clear();
-
-        for _ in 0..self.bars.len() {
-            let sprite = comp.create_sprite_visual();
-            root.children().insert_at_top(&sprite);
-            self.bar_visuals.push(sprite);
-        }
         let host_visual = root.host_visual();
         self.compositor = Some(comp);
         self.root_visual = Some(root);
         self.active_brush = Some(active_brush);
         self.inactive_brush = Some(inactive_brush);
-        self.layout_bars();
-        self.apply_brushes(None);
+        self.rebuild_bar_visuals();
 
         let _ = self
             .host_ref
@@ -1350,12 +1358,66 @@ fn resample_waveform(waveform: Option<&[u8]>, count: usize) -> Vec<f64> {
         .collect()
 }
 
-fn audio_accent_color(is_from_me: bool, scheme: ColorScheme) -> Color {
-    match (is_from_me, scheme) {
-        (_, ColorScheme::Dark) => Color::rgb(0x1D, 0xAA, 0x61),
-        (true, ColorScheme::Light) => Color::rgb(0x00, 0xA8, 0x84),
-        (false, ColorScheme::Light) => Color::rgb(0x1B, 0x87, 0x55),
+fn audio_accent_color(_is_from_me: bool, scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
+        ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
     }
+}
+
+fn audio_waveform_colors(scheme: ColorScheme) -> (Color, Color) {
+    match scheme {
+        ColorScheme::Light => (
+            Color::argb(0xC8, 0x1E, 0x1E, 0x1E),
+            Color::argb(0x44, 0x00, 0x00, 0x00),
+        ),
+        ColorScheme::Dark => (
+            Color::argb(0xC8, 0xF0, 0xF0, 0xF0),
+            Color::argb(0x44, 0xFF, 0xFF, 0xFF),
+        ),
+    }
+}
+
+fn audio_speed_pill_background(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => Color::argb(0x72, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x7F, 0x24, 0x35, 0x3F),
+    }
+}
+
+fn build_waveform_with_thumb(
+    msg_id: String,
+    width: f64,
+    bars: Vec<f64>,
+    progress: f64,
+    accent: Color,
+    scheme: ColorScheme,
+    on_seek: Callback<(String, f64)>,
+) -> View {
+    let (active_color, inactive_color) = audio_waveform_colors(scheme);
+    let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
+        msg_id,
+        width,
+        bars,
+        progress,
+        active_color,
+        inactive_color,
+        on_seek,
+    });
+    let thumb = Border::new()
+        .width(10.0)
+        .height(10.0)
+        .corner_radius(5.0)
+        .background(accent)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new((progress * (width - 10.0)).max(0.0), 0.0, 0.0, 0.0));
+    Grid::new()
+        .width(width)
+        .height(AUDIO_WAVE_HEIGHT)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .children((wave_view, thumb))
+        .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1417,12 +1479,9 @@ fn build_audio_bubble(
     let leading_slot: View = if playback.is_active && playback.is_playing {
         let on_speed = actions.on_audio_cycle_speed.clone();
         let msg_id = msg.id.clone();
-        let pill_bg = match scheme {
-            ColorScheme::Light => Color::argb(0xCC, 0x54, 0x65, 0x6F),
-            ColorScheme::Dark => Color::argb(0xCC, 0x24, 0x35, 0x3F),
-        };
+        let pill_bg = audio_speed_pill_background(scheme);
         Border::new()
-            .width(42.0)
+            .width(40.0)
             .height(28.0)
             .corner_radius(14.0)
             .background(pill_bg)
@@ -1491,8 +1550,8 @@ fn build_audio_bubble(
     };
 
     let leading_box = Border::new()
-        .width(46.0)
-        .height(44.0)
+        .width(50.0)
+        .height(48.0)
         .grid_column(0)
         .vertical_alignment(VerticalAlignment::Center)
         .content(leading_slot);
@@ -1524,10 +1583,10 @@ fn build_audio_bubble(
         let msg_id = msg.id.clone();
         let downloading = att.downloading;
         Border::new()
-            .width(34.0)
-            .height(34.0)
-            .corner_radius(17.0)
-            .margin(Thickness::new(2.0, 0.0, 6.0, 0.0))
+            .width(32.0)
+            .height(32.0)
+            .corner_radius(16.0)
+            .margin(Thickness::new(4.0, 0.0, 4.0, 0.0))
             .background(Color::transparent())
             .grid_column(1)
             .vertical_alignment(VerticalAlignment::Center)
@@ -1539,20 +1598,16 @@ fn build_audio_bubble(
             .content(play_content)
     };
 
-    let inactive_bar = match scheme {
-        ColorScheme::Light => Color::argb(0x4D, 0x00, 0x00, 0x00),
-        ColorScheme::Dark => Color::argb(0x4D, 0xFF, 0xFF, 0xFF),
-    };
     let bars = resample_waveform(att.waveform.as_deref(), AUDIO_WAVE_BARS);
-    let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
-        msg_id: msg.id.clone(),
-        width: AUDIO_WAVE_WIDTH,
+    let wave_view = build_waveform_with_thumb(
+        msg.id.clone(),
+        AUDIO_WAVE_WIDTH,
         bars,
         progress,
-        active_color: accent,
-        inactive_color: inactive_bar,
-        on_seek: actions.on_audio_seek.clone(),
-    });
+        accent,
+        scheme,
+        actions.on_audio_seek.clone(),
+    );
 
     let shown_secs = if playback.is_active && (playback.is_playing || playback.position_secs > 0.5) {
         playback.position_secs.round().max(0.0) as u32
@@ -1597,7 +1652,7 @@ fn build_audio_bubble(
     }
     children.push(KeyedView::new("audio", audio_row));
 
-    let bubble_w = bubble_max_width.clamp(240.0, 316.0);
+    let bubble_w = bubble_max_width.clamp(284.0, 324.0);
     Border::new()
         .background(bubble_bg)
         .border_brush(bubble_border_color(msg.is_from_me, scheme))
@@ -2530,10 +2585,7 @@ impl Component for OutOfChatAudioBar {
         let leading_slot: View = if playback.is_playing {
             let on_speed = input.on_cycle_speed.clone();
             let speed_msg_id = msg_id.clone();
-            let pill_bg = match scheme {
-                ColorScheme::Light => Color::argb(0xCC, 0x54, 0x65, 0x6F),
-                ColorScheme::Dark => Color::argb(0xCC, 0x24, 0x35, 0x3F),
-            };
+            let pill_bg = audio_speed_pill_background(scheme);
             Border::new()
                 .width(40.0)
                 .height(28.0)
@@ -2631,34 +2683,18 @@ impl Component for OutOfChatAudioBar {
                     .vertical_alignment(VerticalAlignment::Center),
             );
 
-        let inactive_bar = match scheme {
-            ColorScheme::Light => Color::argb(0x4D, 0x00, 0x00, 0x00),
-            ColorScheme::Dark => Color::argb(0x4D, 0xFF, 0xFF, 0xFF),
-        };
         let wave_width = (input.panel_width - 134.0).max(100.0);
-        let bar_count = ((wave_width / 6.0).round() as usize).clamp(18, 72);
+        let bar_count = ((wave_width / 4.2).round() as usize).clamp(24, 96);
         let bars = resample_waveform(input.waveform.as_deref(), bar_count);
-        let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
+        let wave_stack = build_waveform_with_thumb(
             msg_id,
-            width: wave_width,
+            wave_width,
             bars,
             progress,
-            active_color: accent,
-            inactive_color: inactive_bar,
-            on_seek: input.on_seek.clone(),
-        });
-        let thumb = Border::new()
-            .width(10.0)
-            .height(10.0)
-            .corner_radius(5.0)
-            .background(accent)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Center)
-            .margin(Thickness::new((progress * (wave_width - 10.0)).max(0.0), 0.0, 0.0, 0.0));
-        let wave_stack = Grid::new()
-            .width(wave_width)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .children((wave_view, thumb));
+            accent,
+            scheme,
+            input.on_seek.clone(),
+        );
 
         let shown_secs = if playback.is_playing || playback.position_secs > 0.5 {
             playback.position_secs.round().max(0.0) as u32
