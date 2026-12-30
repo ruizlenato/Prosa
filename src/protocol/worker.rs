@@ -4452,7 +4452,7 @@ fn generate_qr_png(data: &str, qr_gen: u64) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::models::MessageKind;
+    use crate::protocol::models::MessageKind;
     use super::*;
 
     #[test]
