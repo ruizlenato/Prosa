@@ -1005,19 +1005,17 @@ impl Component for HomeScreen {
                             ),
                         ),
                     ])
-                    .keyed_footer_menu_items([KeyedView::new(
-                        "archived",
-                        nav_item(
-                            "Archived chats",
-                            "archived",
-                            Icon::font("\u{E7B8}"),
-                            self.selected_nav == "archived",
-                            archived_badge.as_deref(),
-                            scheme,
-                        ),
-                    )])
                     .content(content)
-                    .pane_footer(profile_footer(scheme, profile_uri, input.pane_open)),
+                    .pane_footer(sidebar_footer(
+                        scheme,
+                        profile_uri,
+                        input.pane_open,
+                        self.selected_nav == "archived",
+                        archived_badge.as_deref(),
+                        context.callback(|_| {
+                            HomeMessage::NavSelected(Some("archived".to_string()))
+                        }),
+                    )),
             )
             .into();
 
@@ -1076,6 +1074,133 @@ impl Component for HomeScreen {
     }
 }
 
+fn archived_footer_item(
+    scheme: ColorScheme,
+    pane_open: bool,
+    selected: bool,
+    badge: Option<&str>,
+    on_select: Callback<()>,
+) -> View {
+    let selected_bg = match scheme {
+        ColorScheme::Light => Color::argb(0x0B, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x10, 0xFF, 0xFF, 0xFF),
+    };
+    let mut children: Vec<KeyedView> = Vec::with_capacity(4);
+    if selected {
+        children.push(KeyedView::new(
+            "indicator",
+            Border::new()
+                .width(3.0)
+                .height(16.0)
+                .corner_radius(1.5)
+                .background(badge_fill(scheme))
+                .grid_column(0)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Center),
+        ));
+    }
+    children.push(KeyedView::new(
+        "icon",
+        FontIcon::new()
+            .glyph("\u{E7B8}")
+            .font_size(16.0)
+            .foreground(ThemeBrush::PrimaryText)
+            .grid_column(0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center),
+    ));
+    if pane_open {
+        children.push(KeyedView::new(
+            "label",
+            TextBlock::new()
+                .text("Archived chats")
+                .foreground(ThemeBrush::PrimaryText)
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness::new(4.0, -2.0, 0.0, 0.0)),
+        ));
+        if let Some(text) = badge {
+            children.push(KeyedView::new(
+                "badge",
+                Border::new()
+                    .background(badge_fill(scheme))
+                    .corner_radius(8.0)
+                    .min_width(16.0)
+                    .height(16.0)
+                    .padding(Thickness::new(3.0, 0.0, 3.0, 0.0))
+                    .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                    .grid_column(2)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        TextBlock::new()
+                            .text(text)
+                            .font_size(11.0)
+                            .foreground(badge_text(scheme))
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    ),
+            ));
+        }
+    }
+    Border::new()
+        .height(40.0)
+        .margin(Thickness::new(4.0, 2.0, 4.0, 2.0))
+        .corner_radius(4.0)
+        .background(if selected {
+            selected_bg
+        } else {
+            Color::transparent()
+        })
+        .on_pointer_released(move |_| {
+            on_select.call(());
+        })
+        .content(
+            Grid::new()
+                .columns([GridLength::Pixel(40.0), GridLength::STAR, GridLength::Auto])
+                .keyed_children(children),
+        )
+        .into()
+}
+
+fn footer_separator(scheme: ColorScheme) -> View {
+    let color = match scheme {
+        ColorScheme::Light => Color::argb(0x18, 0x00, 0x00, 0x00),
+        ColorScheme::Dark => Color::argb(0x18, 0xFF, 0xFF, 0xFF),
+    };
+    Border::new()
+        .height(1.0)
+        .margin(Thickness::new(10.0, 4.0, 10.0, 4.0))
+        .background(color)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .into()
+}
+
+fn sidebar_footer(
+    scheme: ColorScheme,
+    profile_uri: &str,
+    pane_open: bool,
+    archived_selected: bool,
+    archived_badge: Option<&str>,
+    on_select_archived: Callback<()>,
+) -> View {
+    StackPanel::new()
+        .orientation(Orientation::Vertical)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            archived_footer_item(
+                scheme,
+                pane_open,
+                archived_selected,
+                archived_badge,
+                on_select_archived,
+            ),
+            footer_separator(scheme),
+            profile_footer(scheme, profile_uri, pane_open),
+        ))
+        .into()
+}
+
 fn profile_footer(scheme: ColorScheme, profile_uri: &str, pane_open: bool) -> View {
     let (width, size, radius) = if pane_open {
         (None, 27.0, 13.5)
@@ -1097,7 +1222,7 @@ fn profile_footer(scheme: ColorScheme, profile_uri: &str, pane_open: bool) -> Vi
     let footer = Border::new()
         .horizontal_alignment(HorizontalAlignment::Left)
         .vertical_alignment(VerticalAlignment::Bottom)
-        .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
+        .margin(Thickness::new(0.0, 4.0, 0.0, 6.0))
         .content(
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
