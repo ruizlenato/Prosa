@@ -1,7 +1,7 @@
 // SQLCipher encrypted local store with key verification adapted from ZapFast (MIT License).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -11,7 +11,9 @@ use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 use zeroize::Zeroizing;
 
-const MAX_MEDIA_META_CACHE: usize = 4096;
+const MAX_MEDIA_META_CACHE_ENTRIES: usize = 4096;
+const MAX_MEDIA_META_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MEDIA_META_ENTRY_OVERHEAD: usize = 256;
 
 use super::contacts::phone_digits_from_jid;
 use super::models::{
@@ -51,9 +53,173 @@ impl From<std::io::Error> for StoreError {
     }
 }
 
+struct CachedMediaMeta {
+    meta: Option<super::media::MediaMeta>,
+    thumb_uri: Option<String>,
+    bytes: usize,
+    stamp: u64,
+}
+
+struct MediaMetaCache {
+    entries: HashMap<String, CachedMediaMeta>,
+    order: VecDeque<(String, u64)>,
+    total_bytes: usize,
+    next_stamp: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for MediaMetaCache {
+    fn default() -> Self {
+        Self::new(MAX_MEDIA_META_CACHE_ENTRIES, MAX_MEDIA_META_CACHE_BYTES)
+    }
+}
+
+impl MediaMetaCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            next_stamp: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn estimate_entry_bytes(
+        key: &str,
+        meta: Option<&super::media::MediaMeta>,
+        thumb_uri: Option<&str>,
+    ) -> usize {
+        let mut bytes = MEDIA_META_ENTRY_OVERHEAD + key.len();
+        if let Some(uri) = thumb_uri {
+            bytes += uri.len();
+        }
+        if let Some(m) = meta {
+            bytes += m.cache_key.len();
+            if let Some(ref c) = m.caption {
+                bytes += c.len();
+            }
+            if let Some(ref t) = m.jpeg_thumbnail {
+                bytes += t.len();
+            }
+            if let Some(ref w) = m.waveform {
+                bytes += w.len();
+            }
+        }
+        bytes
+    }
+
+    fn get(&mut self, key: &str) -> Option<(Option<super::media::MediaMeta>, Option<String>)> {
+        let (result, stamp) = {
+            let entry = self.entries.get_mut(key)?;
+            self.next_stamp = self.next_stamp.wrapping_add(1);
+            entry.stamp = self.next_stamp;
+            ((entry.meta.clone(), entry.thumb_uri.clone()), entry.stamp)
+        };
+        self.order.push_back((key.to_string(), stamp));
+        self.compact_order_if_needed();
+        Some(result)
+    }
+
+    fn insert(&mut self, key: String, meta: Option<super::media::MediaMeta>) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        let bytes = Self::estimate_entry_bytes(&key, meta.as_ref(), None);
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || (self.total_bytes + bytes > self.max_bytes && !self.entries.is_empty())
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        let stamp = self.next_stamp;
+        self.total_bytes += bytes;
+        self.entries.insert(
+            key.clone(),
+            CachedMediaMeta {
+                meta,
+                thumb_uri: None,
+                bytes,
+                stamp,
+            },
+        );
+        self.order.push_back((key, stamp));
+        self.compact_order_if_needed();
+    }
+
+    fn strip_thumbnail(&mut self, key: &str, thumb_uri: String) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if let Some(ref mut meta) = entry.meta {
+            meta.jpeg_thumbnail = None;
+        }
+        entry.thumb_uri = Some(thumb_uri);
+        let new_bytes =
+            Self::estimate_entry_bytes(key, entry.meta.as_ref(), entry.thumb_uri.as_deref());
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes) + new_bytes;
+        entry.bytes = new_bytes;
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((candidate, stamp)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&candidate)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                if let Some(removed) = self.entries.remove(&candidate) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
+            self.order.retain(|(key, stamp)| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|entry| entry.stamp == *stamp)
+            });
+        }
+    }
+}
+
 pub struct Store {
     conn: Connection,
-    media_meta_cache: RefCell<HashMap<String, Option<super::media::MediaMeta>>>,
+    media_meta_cache: RefCell<MediaMetaCache>,
 }
 
 fn key_literal(key: &[u8; 32]) -> Zeroizing<String> {
@@ -101,7 +267,7 @@ impl Store {
 
         let store = Self {
             conn,
-            media_meta_cache: RefCell::new(HashMap::new()),
+            media_meta_cache: RefCell::new(MediaMetaCache::default()),
         };
         store.init_schema()?;
         Ok(store)
@@ -148,8 +314,6 @@ impl Store {
                 ON messages (chat_jid, timestamp DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_sender_ts
                 ON messages (sender_jid, timestamp DESC);
-            CREATE INDEX IF NOT EXISTS idx_messages_quoted_sender
-                ON messages (quoted_sender_jid) WHERE quoted_sender_jid IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_chats_list
                 ON chats (archived, pinned DESC, last_message_time DESC, jid ASC);
             CREATE TABLE IF NOT EXISTS reactions (
@@ -222,6 +386,11 @@ impl Store {
         )?;
         self.ensure_chat_columns()?;
         self.ensure_message_columns()?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_quoted_sender
+             ON messages (quoted_sender_jid) WHERE quoted_sender_jid IS NOT NULL",
+            [],
+        )?;
         self.ensure_contact_columns()?;
         self.ensure_status_columns()?;
         self.clean_group_sender_push_names()?;
@@ -629,6 +798,25 @@ impl Store {
             .flatten()
     }
 
+    fn resolve_thumbnail_uri(
+        &self,
+        cache_entry_id: Option<&str>,
+        meta: &super::media::MediaMeta,
+        cached_thumb_uri: Option<String>,
+    ) -> Option<String> {
+        if let Some(uri) = cached_thumb_uri {
+            return Some(uri);
+        }
+        let thumb = meta.jpeg_thumbnail.as_deref()?;
+        let uri = super::media::ensure_thumbnail_uri(&meta.cache_key, thumb)?;
+        if let Some(entry_id) = cache_entry_id {
+            self.media_meta_cache
+                .borrow_mut()
+                .strip_thumbnail(entry_id, uri.clone());
+        }
+        Some(uri)
+    }
+
     fn build_media_attachment(
         &self,
         id: &str,
@@ -636,7 +824,8 @@ impl Store {
         raw_proto: &[u8],
         decoded_slot: &mut Option<wa::Message>,
     ) -> Option<(MediaAttachment, Option<String>)> {
-        let meta = self.get_or_decode_media_meta(id, media_type, raw_proto, decoded_slot)?;
+        let (meta, cached_thumb_uri) =
+            self.get_or_decode_media_meta(id, media_type, raw_proto, decoded_slot)?;
         let caption = meta.caption.clone();
         let uri = if meta.is_view_once {
             None
@@ -646,15 +835,10 @@ impl Store {
         let thumb_uri = if meta.is_view_once {
             None
         } else if meta.kind == super::media::MediaKind::Video {
-            super::media::cached_video_hq_thumb_uri(&meta.cache_key).or_else(|| {
-                meta.jpeg_thumbnail
-                    .as_deref()
-                    .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
-            })
+            super::media::cached_video_hq_thumb_uri(&meta.cache_key)
+                .or_else(|| self.resolve_thumbnail_uri(Some(id), &meta, cached_thumb_uri))
         } else {
-            meta.jpeg_thumbnail
-                .as_deref()
-                .and_then(|b| super::media::ensure_thumbnail_uri(&meta.cache_key, b))
+            self.resolve_thumbnail_uri(Some(id), &meta, cached_thumb_uri)
         };
         Some((
             MediaAttachment {
@@ -671,7 +855,7 @@ impl Store {
                 is_view_once: meta.is_view_once,
                 is_hd: meta.is_hd,
                 downloading: false,
-                waveform: meta.waveform,
+                waveform: meta.waveform.as_deref().map(<[u8]>::to_vec),
             },
             caption,
         ))
@@ -687,9 +871,9 @@ impl Store {
         media_type: &str,
         raw_proto: &[u8],
         decoded_slot: &mut Option<wa::Message>,
-    ) -> Option<super::media::MediaMeta> {
-        if let Some(cached) = self.media_meta_cache.borrow().get(message_id) {
-            return cached.clone();
+    ) -> Option<(super::media::MediaMeta, Option<String>)> {
+        if let Some((cached, thumb_uri)) = self.media_meta_cache.borrow_mut().get(message_id) {
+            return cached.map(|meta| (meta, thumb_uri));
         }
         if decoded_slot.is_none() {
             *decoded_slot = whatsapp_rust::waproto::codec::message_decode(raw_proto).ok();
@@ -697,12 +881,10 @@ impl Store {
         let meta = decoded_slot
             .as_ref()
             .and_then(|msg| super::media::inspect_media_message(message_id, media_type, msg));
-        let mut cache = self.media_meta_cache.borrow_mut();
-        if cache.len() >= MAX_MEDIA_META_CACHE {
-            cache.clear();
-        }
-        cache.insert(message_id.to_string(), meta.clone());
-        meta
+        self.media_meta_cache
+            .borrow_mut()
+            .insert(message_id.to_string(), meta.clone());
+        meta.map(|m| (m, None))
     }
 
     fn extract_quoted_preview_uri_cached(
@@ -718,23 +900,29 @@ impl Store {
         }
         if let Some(raw) = quoted_raw_proto {
             let mut decoded_quoted = None;
-            let meta = if quoted_message_id.is_empty() {
-                whatsapp_rust::waproto::codec::message_decode(raw)
-                    .ok()
-                    .and_then(|msg| {
-                        super::media::inspect_media_message(
-                            quoted_message_id,
-                            quoted_media_type,
-                            &msg,
-                        )
-                    })
+            let (meta, cached_thumb_uri) = if quoted_message_id.is_empty() {
+                (
+                    whatsapp_rust::waproto::codec::message_decode(raw)
+                        .ok()
+                        .and_then(|msg| {
+                            super::media::inspect_media_message(
+                                quoted_message_id,
+                                quoted_media_type,
+                                &msg,
+                            )
+                        }),
+                    None,
+                )
             } else {
-                self.get_or_decode_media_meta(
+                match self.get_or_decode_media_meta(
                     quoted_message_id,
                     quoted_media_type,
                     raw,
                     &mut decoded_quoted,
-                )
+                ) {
+                    Some((meta, thumb_uri)) => (Some(meta), thumb_uri),
+                    None => (None, None),
+                }
             };
             if let Some(meta) = meta {
                 if meta.is_view_once {
@@ -753,9 +941,8 @@ impl Store {
                 {
                     return Some(uri);
                 }
-                if let Some(thumb) = meta.jpeg_thumbnail.as_deref()
-                    && let Some(uri) = super::media::ensure_thumbnail_uri(&meta.cache_key, thumb)
-                {
+                let cache_id = (!quoted_message_id.is_empty()).then_some(quoted_message_id);
+                if let Some(uri) = self.resolve_thumbnail_uri(cache_id, &meta, cached_thumb_uri) {
                     return Some(uri);
                 }
             }
@@ -1404,6 +1591,31 @@ impl Store {
             )?
             .execute(params![jid, clean, phone_number])?;
         Ok(())
+    }
+
+    pub fn dm_missing_verified_name(&self, jid: &str) -> bool {
+        self.conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM chats c
+                    LEFT JOIN contacts ct ON ct.jid = c.jid
+                    WHERE c.jid = ?1
+                      AND c.archived = 0
+                      AND c.jid NOT LIKE '%@g.us'
+                      AND c.jid NOT LIKE '%@newsletter'
+                      AND c.jid NOT LIKE '%@broadcast'
+                      AND c.jid NOT LIKE '%@status'
+                      AND COALESCE(ct.saved, 0) = 0
+                      AND COALESCE(ct.verified_name, '') = ''
+                )",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![jid], |row| row.get::<_, i64>(0).map(|v| v != 0))
+                    .ok()
+            })
+            .unwrap_or(false)
     }
 
     pub fn unsaved_dm_jids_missing_verified_name(&self) -> Vec<String> {
@@ -2200,6 +2412,34 @@ impl Store {
         Ok(())
     }
 
+    pub fn record_group_receipt_raw(
+        &self,
+        message_id: &str,
+        recipient_jid: &str,
+        delivered: bool,
+        read: bool,
+    ) -> Result<bool, StoreError> {
+        if recipient_jid.is_empty() || (!delivered && !read) {
+            return Ok(false);
+        }
+        let delivered_flag = i32::from(delivered || read);
+        let read_flag = i32::from(read);
+        let changed = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO message_receipts (message_id, recipient_jid, delivered, read)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(message_id, recipient_jid) DO UPDATE SET
+                     delivered = MAX(message_receipts.delivered, excluded.delivered),
+                     read = MAX(message_receipts.read, excluded.read)
+                 WHERE message_receipts.delivered < excluded.delivered
+                    OR message_receipts.read < excluded.read",
+            )?
+            .execute(params![message_id, recipient_jid, delivered_flag, read_flag])?
+            > 0;
+        Ok(changed)
+    }
+
     pub fn record_group_receipt(
         &self,
         chat_jid: &str,
@@ -2211,20 +2451,11 @@ impl Store {
         if recipient_jid.is_empty() || (!delivered && !read) {
             return Ok(false);
         }
-        let delivered_flag = i32::from(delivered || read);
-        let read_flag = i32::from(read);
-        self.conn.execute(
-            "INSERT INTO message_receipts (message_id, recipient_jid, delivered, read)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(message_id, recipient_jid) DO UPDATE SET
-                 delivered = MAX(message_receipts.delivered, excluded.delivered),
-                 read = MAX(message_receipts.read, excluded.read)",
-            params![message_id, recipient_jid, delivered_flag, read_flag],
-        )?;
+        let _ = self.record_group_receipt_raw(message_id, recipient_jid, delivered, read)?;
         self.recompute_group_receipt_for_message(chat_jid, message_id)
     }
 
-    fn recompute_group_receipt_for_message(
+    pub fn recompute_group_receipt_for_message(
         &self,
         chat_jid: &str,
         message_id: &str,
@@ -4500,5 +4731,221 @@ mod tests {
         let after_revoke = store.get_active_status_groups(now);
         assert_eq!(after_revoke[1].items.len(), 1);
         assert_eq!(after_revoke[1].unviewed_count, 1);
+    }
+
+    #[test]
+    fn migrates_legacy_db_missing_quoted_sender_jid_and_creates_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let key = [0x7Bu8; 32];
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "key", key_literal(&key).as_str())
+                .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    chat_jid TEXT NOT NULL,
+                    sender_jid TEXT NOT NULL,
+                    is_from_me INTEGER NOT NULL DEFAULT 0,
+                    is_delivered INTEGER NOT NULL DEFAULT 0,
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    text_content TEXT,
+                    message_type TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    push_name TEXT NOT NULL DEFAULT '',
+                    edited_at INTEGER,
+                    raw_proto BLOB
+                );",
+            )
+            .unwrap();
+            conn.close().unwrap();
+        }
+
+        let store = Store::open(&path, &key).unwrap();
+        let mut stmt = store.conn.prepare("PRAGMA table_info(messages)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        assert!(columns.iter().any(|c| c == "quoted_sender_jid"));
+
+        let index_name: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_quoted_sender'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(index_name.as_deref(), Some("idx_messages_quoted_sender"));
+    }
+
+    #[test]
+    fn media_meta_cache_evicts_lru_by_byte_budget_and_strips_thumbnails() {
+        use std::sync::Arc;
+
+        let make_meta = |key: &str, thumb_len: usize, wave_len: usize| {
+            super::super::media::MediaMeta {
+                kind: super::super::media::MediaKind::Image,
+                cache_key: key.to_string(),
+                ext: "jpg",
+                width: Some(800),
+                height: Some(600),
+                duration_secs: None,
+                file_length: Some(1234),
+                is_gif: false,
+                is_ptt: false,
+                is_view_once: false,
+                is_hd: false,
+                caption: Some("caption".to_string()),
+                jpeg_thumbnail: (thumb_len > 0).then(|| Arc::from(vec![0xAAu8; thumb_len])),
+                waveform: (wave_len > 0).then(|| Arc::from(vec![0x55u8; wave_len])),
+            }
+        };
+
+        let mut cache = MediaMetaCache::new(10, 3000);
+        cache.insert("m1".to_string(), Some(make_meta("k1", 1000, 0)));
+        cache.insert("m2".to_string(), Some(make_meta("k2", 1000, 0)));
+        assert!(cache.contains_key("m1"));
+        assert!(cache.contains_key("m2"));
+        assert!(cache.total_bytes() <= 3000);
+
+        let touched = cache.get("m1");
+        assert!(touched.is_some());
+
+        cache.insert("m3".to_string(), Some(make_meta("k3", 1000, 0)));
+        assert!(cache.contains_key("m1"));
+        assert!(!cache.contains_key("m2"));
+        assert!(cache.contains_key("m3"));
+        assert!(cache.total_bytes() <= 3000);
+
+        let bytes_before_strip = cache.total_bytes();
+        cache.strip_thumbnail("m1", "file:///thumbs/k1.jpg".to_string());
+        assert!(cache.total_bytes() < bytes_before_strip);
+
+        let (meta_after, uri_after) = cache.get("m1").unwrap();
+        assert!(meta_after.unwrap().jpeg_thumbnail.is_none());
+        assert_eq!(uri_after.as_deref(), Some("file:///thumbs/k1.jpg"));
+    }
+
+    #[test]
+    fn record_group_receipt_raw_batches_before_single_recompute() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x7Cu8; 32]).unwrap();
+        let group = "120363000000000088@g.us";
+        let p1 = "551100000081@s.whatsapp.net";
+        let p2 = "551100000082@s.whatsapp.net";
+
+        store.set_chat_participant_count(group, 3).unwrap();
+        store
+            .save_message(
+                &NewMessage {
+                    id: "batch_g1".to_string(),
+                    chat_jid: group.to_string(),
+                    sender_jid: "me".to_string(),
+                    is_from_me: true,
+                    is_delivered: false,
+                    is_read: false,
+                    text_content: Some("batch".to_string()),
+                    message_type: "text".to_string(),
+                    media_type: "text".to_string(),
+                    timestamp: 1000,
+                    push_name: String::new(),
+                    edited_at: None,
+                    raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(store.record_group_receipt_raw("batch_g1", p1, true, false).unwrap());
+        assert!(!store.record_group_receipt_raw("batch_g1", p1, true, false).unwrap());
+        assert!(store.record_group_receipt_raw("batch_g1", p2, true, true).unwrap());
+
+        let before = &store.get_recent_messages(group, 10)[0];
+        assert!(!before.is_delivered);
+        assert!(!before.is_read);
+
+        assert!(store.recompute_group_receipt_for_message(group, "batch_g1").unwrap());
+        let after_delivered = &store.get_recent_messages(group, 10)[0];
+        assert!(after_delivered.is_delivered);
+        assert!(!after_delivered.is_read);
+
+        assert!(store.record_group_receipt_raw("batch_g1", p1, true, true).unwrap());
+        assert!(store.recompute_group_receipt_for_message(group, "batch_g1").unwrap());
+        let after_read = &store.get_recent_messages(group, 10)[0];
+        assert!(after_read.is_delivered);
+        assert!(after_read.is_read);
+    }
+
+    #[test]
+    fn dm_missing_verified_name_matches_point_lookup_criteria() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x7Du8; 32]).unwrap();
+        let unsaved_dm = "551199991111@s.whatsapp.net";
+        let archived_dm = "551199992222@s.whatsapp.net";
+        let group = "120363000000000089@g.us";
+
+        for (jid, archived) in [(unsaved_dm, false), (archived_dm, true), (group, false)] {
+            store
+                .upsert_chat(
+                    &NewChat {
+                        jid: jid.to_string(),
+                        name: String::new(),
+                        muted: false,
+                        pinned: false,
+                        last_message_time: 1000,
+                        archived,
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+
+        assert!(store.dm_missing_verified_name(unsaved_dm));
+        assert!(!store.dm_missing_verified_name(archived_dm));
+        assert!(!store.dm_missing_verified_name(group));
+        assert!(!store.dm_missing_verified_name("551100000000@s.whatsapp.net"));
+
+        store.upsert_verified_name(unsaved_dm, "Acme Corp").unwrap();
+        assert!(!store.dm_missing_verified_name(unsaved_dm));
+
+        let saved_dm = "551199993333@s.whatsapp.net";
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: saved_dm.to_string(),
+                    name: String::new(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 2000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(store.dm_missing_verified_name(saved_dm));
+        store
+            .upsert_contact(&NewContact {
+                jid: saved_dm.to_string(),
+                full_name: Some("Saved Friend".to_string()),
+                first_name: None,
+                push_name: None,
+                phone_number: Some("551199993333".to_string()),
+                saved: true,
+            })
+            .unwrap();
+        assert!(!store.dm_missing_verified_name(saved_dm));
     }
 }

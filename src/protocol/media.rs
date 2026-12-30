@@ -143,13 +143,14 @@ pub struct MediaMeta {
     pub is_view_once: bool,
     pub is_hd: bool,
     pub caption: Option<String>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
-    pub waveform: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<Arc<[u8]>>,
+    pub waveform: Option<Arc<[u8]>>,
 }
 
 #[derive(Default)]
 pub struct MediaQueue {
     pending: VecDeque<String>,
+    pending_set: HashSet<String>,
     in_flight: HashSet<String>,
     completed: HashSet<String>,
     attempts: HashMap<String, u32>,
@@ -157,15 +158,18 @@ pub struct MediaQueue {
 
 impl MediaQueue {
     pub fn enqueue(&mut self, id: &str) {
-        if self.in_flight.contains(id) || self.completed.contains(id) {
+        if self.in_flight.contains(id)
+            || self.completed.contains(id)
+            || self.pending_set.contains(id)
+        {
             return;
         }
         if self.attempts.get(id).copied().unwrap_or(0) >= MEDIA_MAX_ATTEMPTS {
             return;
         }
-        if !self.pending.iter().any(|existing| existing == id) {
-            self.pending.push_back(id.to_string());
-        }
+        let owned = id.to_string();
+        self.pending_set.insert(owned.clone());
+        self.pending.push_back(owned);
     }
 
     pub fn enqueue_priority(&mut self, id: &str) {
@@ -174,7 +178,14 @@ impl MediaQueue {
         }
         self.completed.remove(id);
         self.attempts.remove(id);
-        self.pending.retain(|existing| existing != id);
+        if self.pending_set.contains(id) {
+            if self.pending.front().map(String::as_str) == Some(id) {
+                return;
+            }
+            self.pending.retain(|existing| existing != id);
+        } else {
+            self.pending_set.insert(id.to_string());
+        }
         self.pending.push_front(id.to_string());
     }
 
@@ -187,6 +198,7 @@ impl MediaQueue {
             return None;
         }
         let next = self.pending.pop_front()?;
+        self.pending_set.remove(&next);
         self.in_flight.insert(next.clone());
         Some(next)
     }
@@ -208,10 +220,14 @@ impl MediaQueue {
     pub fn invalidate(&mut self, id: &str) {
         self.completed.remove(id);
         self.attempts.remove(id);
+        if self.pending_set.remove(id) {
+            self.pending.retain(|existing| existing != id);
+        }
     }
 
     pub fn clear(&mut self) {
         self.pending.clear();
+        self.pending_set.clear();
         self.in_flight.clear();
         self.completed.clear();
         self.attempts.clear();
@@ -464,6 +480,7 @@ fn image_ext_from_bytes(bytes: &[u8], fallback: &'static str) -> &'static str {
 }
 
 fn encode_image_preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    let _worker = IMAGE_PREVIEW_WORKER.lock().ok()?;
     let mut decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
     let (width, height) = decoder.dimensions();
     let longest_side = width.max(height);
@@ -476,7 +493,6 @@ fn encode_image_preview(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let _worker = IMAGE_PREVIEW_WORKER.lock().ok()?;
     let orientation = decoder.orientation().ok()?;
     let mut preview = DynamicImage::from_decoder(decoder)
         .ok()?
@@ -701,7 +717,7 @@ pub fn inspect_media_message(
             img.jpeg_thumbnail
                 .as_deref()
                 .filter(|b| !b.is_empty() && b.len() <= MAX_THUMB_BYTES)
-                .map(|b| b.to_vec())
+                .map(Arc::from)
         };
         return Some(MediaMeta {
             kind: MediaKind::Image,
@@ -738,7 +754,7 @@ pub fn inspect_media_message(
             vid.jpeg_thumbnail
                 .as_deref()
                 .filter(|b| !b.is_empty() && b.len() <= MAX_THUMB_BYTES)
-                .map(|b| b.to_vec())
+                .map(Arc::from)
         };
         return Some(MediaMeta {
             kind: MediaKind::Video,
@@ -770,7 +786,7 @@ pub fn inspect_media_message(
             aud.waveform
                 .as_deref()
                 .filter(|w| !w.is_empty())
-                .map(|w| w.iter().take(64).copied().collect())
+                .map(|w| Arc::from(&w[..w.len().min(64)]))
         };
         return Some(MediaMeta {
             kind: MediaKind::Audio,
@@ -1264,6 +1280,72 @@ mod tests {
         assert_ne!(q.pop_next(4).as_deref(), Some("vid1"));
         q.enqueue_priority("vid1");
         assert_eq!(q.pop_next(4).as_deref(), Some("vid1"));
+    }
+
+    #[test]
+    fn media_queue_dedup_priority_invalidate_and_clear() {
+        let mut q = MediaQueue::default();
+        q.enqueue("a");
+        q.enqueue("b");
+        q.enqueue("a");
+        q.enqueue("b");
+        assert_eq!(q.pending.len(), 2);
+        assert_eq!(q.pending_set.len(), 2);
+
+        q.enqueue_priority("b");
+        assert_eq!(q.pending.len(), 2);
+        assert_eq!(q.pending_set.len(), 2);
+        assert_eq!(q.pending.front().map(String::as_str), Some("b"));
+
+        q.enqueue_priority("b");
+        assert_eq!(q.pending.len(), 2);
+        assert_eq!(q.pending_set.len(), 2);
+
+        q.enqueue_priority("c");
+        assert_eq!(q.pending.len(), 3);
+        assert_eq!(q.pending_set.len(), 3);
+
+        assert_eq!(q.pop_next(4).as_deref(), Some("c"));
+        assert!(!q.pending_set.contains("c"));
+        assert_eq!(q.pending.len(), 2);
+        assert_eq!(q.pending_set.len(), 2);
+
+        q.enqueue("c");
+        assert_eq!(q.pending.len(), 2);
+        assert_eq!(q.pending_set.len(), 2);
+
+        q.invalidate("a");
+        assert!(!q.pending_set.contains("a"));
+        assert_eq!(q.pending.len(), 1);
+        assert_eq!(q.pending_set.len(), 1);
+
+        q.enqueue("a");
+        assert!(q.pending_set.contains("a"));
+        assert_eq!(q.pending.len(), 2);
+        assert_eq!(q.pending_set.len(), 2);
+
+        assert_eq!(q.pop_next(4).as_deref(), Some("b"));
+        assert_eq!(q.pop_next(4).as_deref(), Some("a"));
+        assert_eq!(q.pop_next(4), None);
+        assert!(q.pending_set.is_empty());
+
+        q.finish("c", MediaOutcome::Cached);
+        q.enqueue("c");
+        assert!(q.pending.is_empty());
+        assert!(q.pending_set.is_empty());
+
+        q.invalidate("c");
+        q.enqueue("c");
+        assert_eq!(q.pending.len(), 1);
+        assert!(q.pending_set.contains("c"));
+
+        q.clear();
+        assert!(q.pending.is_empty());
+        assert!(q.pending_set.is_empty());
+        assert!(q.in_flight.is_empty());
+        assert!(q.completed.is_empty());
+        assert!(q.attempts.is_empty());
+        assert_eq!(q.pop_next(4), None);
     }
 
     #[test]
