@@ -41,7 +41,7 @@ use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
 use super::media::{self, MAX_CONCURRENT_MEDIA, MediaOutcome, MediaQueue};
 use super::models::{
-    ChatListItem, MessageDeleteTarget, MessageItem, MessageKind, NewChat, NewContact, NewMessage,
+    ChatListItem, MessageDeleteTarget, MessageItem, NewChat, NewContact, NewMessage,
     NewStatus, QuotedMessage, StatusGroup, TypingKind, TypingParticipant,
 };
 use super::read_sync::ReadSync;
@@ -4452,6 +4452,7 @@ fn generate_qr_png(data: &str, qr_gen: u64) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::models::MessageKind;
     use super::*;
 
     #[test]
