@@ -2,6 +2,7 @@
 
 mod components;
 mod diagnostics;
+mod notifications;
 mod protocol;
 mod safety;
 mod screens;
@@ -377,6 +378,26 @@ impl ProsaApp {
                 }
                 BackendEvent::LeftPanelRatioLoaded(ratio) => {
                     self.left_panel_ratio = ratio;
+                }
+                BackendEvent::NotificationOpenChat(jid) => {
+                    if self.screen == AppScreen::Main {
+                        if self.selected_chat_jid.as_deref() != Some(jid.as_str()) {
+                            self.messages = Arc::from([]);
+                            self.messages_chat_jid = None;
+                        }
+                        self.selected_chat_jid = Some(jid.clone());
+                        self.chat_open_generation = self.chat_open_generation.wrapping_add(1);
+                        self.older_available = false;
+                        self.jump_request = None;
+                        self.lightbox_message_id = None;
+                        self.lightbox_items = Arc::from([]);
+                        self.active_status_viewer = None;
+                        notifications::clear_chat(&jid);
+                        self.backend.send(Command::OpenChat {
+                            jid,
+                            generation: self.chat_open_generation,
+                        });
+                    }
                 }
                 BackendEvent::Error(msg) => {
                     self.error = Some(msg);

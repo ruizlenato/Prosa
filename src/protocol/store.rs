@@ -652,6 +652,60 @@ impl Store {
             .unwrap_or(0)
     }
 
+    pub fn get_chat_notification_info(&self, chat_jid: &str) -> (bool, String, bool) {
+        let sql = r"
+            SELECT
+                c.muted,
+                COALESCE(
+                    NULLIF(ct.full_name, ''),
+                    NULLIF(ct.verified_name, ''),
+                    NULLIF(c.name, ''),
+                    NULLIF(ct.push_name, ''),
+                    ''
+                ),
+                CASE
+                    WHEN COALESCE(ct.saved, 0) != 0 OR NULLIF(ct.verified_name, '') IS NOT NULL THEN 1
+                    ELSE 0
+                END
+            FROM chats c
+            LEFT JOIN contacts ct ON ct.jid = c.jid
+            WHERE c.jid = ?1
+            LIMIT 1
+        ";
+        self.conn
+            .query_row(sql, params![chat_jid], |row| {
+                let muted = row.get::<_, i64>(0)? != 0;
+                let name: String = row.get(1)?;
+                let saved = row.get::<_, i64>(2)? != 0;
+                Ok((muted, sanitize_display_name(&name), saved))
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or((false, String::new(), false))
+    }
+
+    pub fn get_sender_display_name(&self, sender_jid: &str) -> Option<String> {
+        let sql = r"
+            SELECT COALESCE(
+                NULLIF(full_name, ''),
+                NULLIF(verified_name, ''),
+                NULLIF(push_name, ''),
+                ''
+            )
+            FROM contacts
+            WHERE jid = ?1
+            LIMIT 1
+        ";
+        self.conn
+            .query_row(sql, params![sender_jid], |row| row.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .map(|name| sanitize_display_name(&name))
+            .filter(|name| !name.is_empty())
+    }
+
     pub fn get_chat_list(&self) -> Vec<ChatListItem> {
         let sql = r"
             SELECT

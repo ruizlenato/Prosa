@@ -371,6 +371,9 @@ pub enum Command {
         message_id: String,
         sender_jid: String,
     },
+    MarkChatRead {
+        jid: String,
+    },
     MarkStatusViewed {
         status_id: String,
         sender_jid: String,
@@ -475,6 +478,7 @@ pub enum BackendEvent {
     },
     ChatPresenceChanged(HashMap<String, Vec<TypingParticipant>>),
     LeftPanelRatioLoaded(f64),
+    NotificationOpenChat(String),
     Error(String),
 }
 
@@ -489,6 +493,33 @@ impl BackendHandle {
         let (ui_cmd_tx, ui_cmd_rx) = tokio_mpsc::unbounded_channel();
         let (bg_cmd_tx, bg_cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
+
+        let notify_cmd_tx = ui_cmd_tx.clone();
+        let notify_event_tx = event_tx.clone();
+        let notify_wake = Arc::clone(&wake);
+        crate::notifications::init(Arc::new(move |action| match action {
+            crate::notifications::NotificationAction::OpenChat(chat_jid) => {
+                let _ = notify_event_tx.send(BackendEvent::NotificationOpenChat(chat_jid));
+                notify_wake();
+            }
+            crate::notifications::NotificationAction::Reply { chat_jid, text } => {
+                let _ = notify_cmd_tx.send(Command::SendText {
+                    jid: chat_jid.clone(),
+                    text,
+                    reply_to: None,
+                });
+                let _ = notify_cmd_tx.send(Command::MarkChatRead {
+                    jid: chat_jid.clone(),
+                });
+                crate::notifications::clear_chat(&chat_jid);
+            }
+            crate::notifications::NotificationAction::MarkRead(chat_jid) => {
+                let _ = notify_cmd_tx.send(Command::MarkChatRead {
+                    jid: chat_jid.clone(),
+                });
+                crate::notifications::clear_chat(&chat_jid);
+            }
+        }));
 
         let thread = std::thread::Builder::new()
             .name("prosa-worker".to_string())
@@ -960,6 +991,23 @@ impl Worker {
                                 });
                             }
                         }
+                        Command::MarkChatRead { jid } => {
+                            let canonical = self.lid_dir.canonical_str(&jid);
+                            let read_update = self
+                                .store
+                                .as_ref()
+                                .and_then(|s| s.mark_chat_read_all(&canonical).ok());
+                            if let Some((targets, max_ts, changed)) = read_update {
+                                if changed {
+                                    self.chats_dirty = true;
+                                }
+                                self.spawn_mark_as_read(&canonical, targets);
+                                if changed {
+                                    self.queue_read_sync(&canonical, max_ts);
+                                }
+                            }
+                            crate::notifications::clear_chat(&canonical);
+                        }
                         Command::MarkStatusViewed {
                             status_id,
                             sender_jid,
@@ -1245,9 +1293,11 @@ impl Worker {
                             }
                         }
                         Command::Logout => {
+                            crate::notifications::clear_all();
                             self.reset_session("Signed out.").await;
                         }
                         Command::Shutdown => {
+                            crate::notifications::clear_all();
                             self.shutdown_session().await;
                             return true;
                         }
@@ -2028,6 +2078,8 @@ impl Worker {
         let Some(ref store) = self.store else {
             return;
         };
+        let awaiting_initial_history = self.awaiting_initial_history;
+        let app_foreground = crate::notifications::is_app_foreground();
         let early_events = &mut self.early_events;
         let Ok((
             changed_chats,
@@ -2039,6 +2091,7 @@ impl Worker {
             typing_clears,
             new_status_senders,
             revoked_status_media,
+            notifications,
         )) = store.in_transaction(|store| {
             let mut changed_chats = false;
             let mut changed_statuses = false;
@@ -2048,6 +2101,8 @@ impl Worker {
             let mut open_reads: Vec<(String, Vec<(String, String)>, i64)> = Vec::new();
             let mut read_through_by_chat: HashMap<String, i64> = HashMap::new();
             let mut open_read_chats: HashSet<String> = HashSet::new();
+            let mut notify_by_chat: HashMap<String, (String, String, String, String)> =
+                HashMap::new();
             let mut typing_clears: Vec<(String, String)> = Vec::new();
             let mut new_status_senders: Vec<String> = Vec::new();
             let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
@@ -2108,10 +2163,34 @@ impl Worker {
                         new_msg,
                     } => {
                         let msg_id = new_msg.id.clone();
+                        let should_notify = !is_from_me
+                            && !awaiting_initial_history
+                            && !(is_open_chat && app_foreground);
+                        let notify_payload = should_notify.then(|| {
+                            let body = new_msg
+                                .text_content
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.replace(['\r', '\n'], " "))
+                                .unwrap_or_else(|| {
+                                    crate::screens::chat_detail::media_label(&new_msg.media_type)
+                                        .to_string()
+                                });
+                            (
+                                msg_id.clone(),
+                                sender_jid.clone(),
+                                push_name.clone(),
+                                body,
+                            )
+                        });
                         let early_receipt = early_events.take_receipt(&chat_jid, &msg_id);
                         let early_hd_upgrade = early_events.take_hd_upgrade(&chat_jid, &msg_id);
                         if !store.save_message(&new_msg, early_receipt).unwrap_or(false) {
                             continue;
+                        }
+                        if let Some((nid, nsender, npush, nbody)) = notify_payload {
+                            notify_by_chat.insert(chat_jid.clone(), (nid, nsender, npush, nbody));
                         }
                         if let Some((hd_raw_proto, hd_caption)) = early_hd_upgrade
                             && store
@@ -2203,6 +2282,30 @@ impl Worker {
                     let _ = store.mark_read_through(&chat_jid, through_ts);
                 }
             }
+            let mut notifications = Vec::new();
+            for (chat_jid, (msg_id, sender_jid, push_name, raw_body)) in notify_by_chat {
+                let (muted, display_name, contact_saved) = store.get_chat_notification_info(&chat_jid);
+                if muted {
+                    continue;
+                }
+                let title =
+                    crate::screens::contact_display_title(&chat_jid, &display_name, contact_saved);
+                let body = if chat_jid.ends_with("@g.us") {
+                    let sender_label = store
+                        .get_sender_display_name(&sender_jid)
+                        .or_else(|| (!push_name.is_empty()).then_some(push_name))
+                        .unwrap_or_else(|| crate::screens::jid_phone(&sender_jid));
+                    if sender_label.is_empty() {
+                        raw_body
+                    } else {
+                        format!("{sender_label}: {raw_body}")
+                    }
+                } else {
+                    raw_body
+                };
+                let avatar_uri = super::avatars::avatar_uri(&chat_jid);
+                notifications.push((chat_jid, msg_id, title, body, avatar_uri));
+            }
             (
                 changed_chats,
                 changed_statuses,
@@ -2213,10 +2316,21 @@ impl Worker {
                 typing_clears,
                 new_status_senders,
                 revoked_status_media,
+                notifications,
             )
         }) else {
             return;
         };
+
+        for (chat_jid, msg_id, title, body, avatar_uri) in notifications {
+            crate::notifications::show_message(
+                &chat_jid,
+                &msg_id,
+                &title,
+                &body,
+                avatar_uri.as_deref(),
+            );
+        }
 
         for (parent_id, old_media) in upgraded_media {
             if let Some((old_type, old_raw)) = old_media {
@@ -3352,6 +3466,7 @@ impl Worker {
     }
 
     fn handle_open_chat(&mut self, jid: String, generation: u64) {
+        crate::notifications::clear_chat(&jid);
         self.open_chat = Some(OpenChatState {
             jid: jid.clone(),
             generation,
