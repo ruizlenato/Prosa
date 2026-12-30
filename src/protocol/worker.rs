@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,10 +31,10 @@ use super::avatars::{self, AvatarOutcome, AvatarQueue, MAX_CONCURRENT_AVATARS};
 use super::contacts::{LidDirectory, lookup_lid_pn, normalize_bare_jid, phone_digits_from_jid};
 use super::early_events::EarlyEvents;
 use super::history::{
-    MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, extract_mentioned_jids,
-    extract_message_content, extract_message_mutation, extract_paired_media_upgrade,
-    extract_quoted_message, extract_status_bg_argb, extract_status_is_reshared,
-    is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
+    MessageMutation, PairedMediaUpgrade, ParsedHistoryChunk, ParsedHistoryConversation,
+    ParsedStatusMessage, extract_mentioned_jids, extract_message_content, extract_message_mutation,
+    extract_paired_media_upgrade, extract_quoted_message, extract_status_bg_argb,
+    extract_status_is_reshared, is_initial_messages_sync, is_on_demand_sync, parse_history_sync,
 };
 use super::keyring;
 use super::link_watch::{CHECK_INTERVAL, LinkWatch, Verdict};
@@ -50,6 +50,8 @@ use crate::diagnostics::protocol_summary;
 
 const INITIAL_MESSAGE_PAGE: i64 = 40;
 const OLDER_MESSAGE_PAGE: i64 = 40;
+const HISTORY_BATCH_CONV_LIMIT: usize = 50;
+const HISTORY_BATCH_MESSAGE_LIMIT: usize = 400;
 const META_LEFT_PANEL_RATIO: &str = "ui.left_panel_ratio";
 const TYPING_TTL: Duration = Duration::from_secs(25);
 const MAX_OUTGOING_TEXT_BYTES: usize = 65_536;
@@ -477,9 +479,9 @@ pub struct BackendHandle {
 
 impl BackendHandle {
     pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (ui_cmd_tx, ui_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (bg_cmd_tx, bg_cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
-        let worker_cmd_tx = cmd_tx.clone();
 
         let thread = std::thread::Builder::new()
             .name("prosa-worker".to_string())
@@ -491,14 +493,14 @@ impl BackendHandle {
                     return;
                 };
                 rt.block_on(async move {
-                    let mut worker = Worker::new(worker_cmd_tx, event_tx, wake);
-                    worker.run(cmd_rx).await;
+                    let mut worker = Worker::new(bg_cmd_tx, event_tx, wake);
+                    worker.run(ui_cmd_rx, bg_cmd_rx).await;
                 });
             })
             .expect("failed to spawn worker thread");
 
         Self {
-            cmd_tx,
+            cmd_tx: ui_cmd_tx,
             event_rx,
             thread: Some(thread),
         }
@@ -578,6 +580,51 @@ struct Worker {
     open_chat_dirty: bool,
     statuses_dirty: bool,
     open_chat: Option<OpenChatState>,
+    pending_history_chunks: VecDeque<PendingHistoryChunk>,
+}
+
+struct PendingHistoryChunk {
+    sync_type: i32,
+    on_demand: bool,
+    header_applied: bool,
+    lid_pairs: Vec<(String, String)>,
+    pushnames: Vec<(String, String)>,
+    status_updates: Vec<ParsedStatusMessage>,
+    status_revokes: Vec<String>,
+    conversations: VecDeque<ParsedHistoryConversation>,
+    learned: usize,
+    saved_pushnames: usize,
+    saved_messages: usize,
+    saved_statuses: usize,
+    revoked_statuses: bool,
+    status_senders: Vec<String>,
+    open_chat_affected: bool,
+    open_conv_saved: i64,
+    on_demand_outcomes: Vec<(String, usize)>,
+}
+
+impl PendingHistoryChunk {
+    fn from_chunk(chunk: ParsedHistoryChunk) -> Self {
+        Self {
+            sync_type: chunk.sync_type,
+            on_demand: is_on_demand_sync(chunk.sync_type),
+            header_applied: false,
+            lid_pairs: chunk.lid_pairs,
+            pushnames: chunk.pushnames,
+            status_updates: chunk.status_updates,
+            status_revokes: chunk.status_revokes,
+            conversations: VecDeque::from(chunk.conversations),
+            learned: 0,
+            saved_pushnames: 0,
+            saved_messages: 0,
+            saved_statuses: 0,
+            revoked_statuses: false,
+            status_senders: Vec::new(),
+            open_chat_affected: false,
+            open_conv_saved: 0,
+            on_demand_outcomes: Vec::new(),
+        }
+    }
 }
 
 async fn delete_message_target(
@@ -658,6 +705,7 @@ impl Worker {
             open_chat_dirty: false,
             statuses_dirty: false,
             open_chat: None,
+            pending_history_chunks: VecDeque::new(),
         }
     }
 
@@ -669,7 +717,11 @@ impl Worker {
         (self.wake)();
     }
 
-    async fn run(&mut self, mut cmd_rx: tokio_mpsc::UnboundedReceiver<Command>) {
+    async fn run(
+        &mut self,
+        mut ui_cmd_rx: tokio_mpsc::UnboundedReceiver<Command>,
+        mut bg_cmd_rx: tokio_mpsc::UnboundedReceiver<Command>,
+    ) {
         tokio::task::spawn_blocking(|| {
             let _ = media::video_codec_support();
         });
@@ -692,9 +744,50 @@ impl Worker {
         loop {
             tokio::select! {
                 biased;
-                cmd = cmd_rx.recv() => {
+                cmd = ui_cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
-                    match cmd {
+                    if self.handle_command(cmd, &wa_tx).await {
+                        break;
+                    }
+                }
+                cmd = bg_cmd_rx.recv() => {
+                    if let Some(cmd) = cmd
+                        && self.handle_command(cmd, &wa_tx).await
+                    {
+                        break;
+                    }
+                }
+                _ = tokio::task::yield_now(), if !self.pending_history_chunks.is_empty() => {
+                    self.process_next_history_batch();
+                }
+                wa_event = wa_rx.recv() => {
+                    if let Some((session, event)) = wa_event {
+                        if session == self.session_gen {
+                            self.handle_wa_event(event).await;
+                        }
+                    }
+                }
+                _ = ui_flush.tick(), if self.chats_dirty || self.open_chat_dirty || self.statuses_dirty => {
+                    self.flush_dirty_ui();
+                }
+                _ = typing_tick.tick(), if !self.typing_states.is_empty() => {
+                    if prune_typing_map(&mut self.typing_states, Instant::now()) {
+                        self.emit(BackendEvent::ChatPresenceChanged(self.build_typing_snapshot()));
+                    }
+                }
+                _ = tick.tick() => {
+                    self.check_link_health().await;
+                }
+            }
+        }
+    }
+
+    async fn handle_command(
+        &mut self,
+        cmd: Command,
+        wa_tx: &tokio_mpsc::UnboundedSender<(u64, Arc<Event>)>,
+    ) -> bool {
+        match cmd {
                         Command::Start => {
                             self.start_session(&wa_tx).await;
                         }
@@ -860,7 +953,8 @@ impl Worker {
                         }
                         Command::HistoryChunkDecoded { session, chunk } => {
                             if session == self.session_gen {
-                                self.apply_history_chunk(chunk);
+                                self.pending_history_chunks
+                                    .push_back(PendingHistoryChunk::from_chunk(chunk));
                             }
                         }
                         Command::ReadSyncFinished {
@@ -1043,30 +1137,10 @@ impl Worker {
                         }
                         Command::Shutdown => {
                             self.shutdown_session().await;
-                            break;
+                            return true;
                         }
                     }
-                }
-                wa_event = wa_rx.recv() => {
-                    if let Some((session, event)) = wa_event {
-                        if session == self.session_gen {
-                            self.handle_wa_event(event).await;
-                        }
-                    }
-                }
-                _ = ui_flush.tick(), if self.chats_dirty || self.open_chat_dirty || self.statuses_dirty => {
-                    self.flush_dirty_ui();
-                }
-                _ = typing_tick.tick(), if !self.typing_states.is_empty() => {
-                    if prune_typing_map(&mut self.typing_states, Instant::now()) {
-                        self.emit(BackendEvent::ChatPresenceChanged(self.build_typing_snapshot()));
-                    }
-                }
-                _ = tick.tick() => {
-                    self.check_link_health().await;
-                }
-            }
-        }
+        false
     }
 
     async fn start_session(&mut self, wa_tx: &tokio_mpsc::UnboundedSender<(u64, Arc<Event>)>) {
@@ -1094,6 +1168,7 @@ impl Worker {
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
+        self.pending_history_chunks.clear();
         self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Starting));
 
         let msg_path = messages_db_path();
@@ -1593,8 +1668,14 @@ impl Worker {
         });
 
         self.chats_dirty = true;
-        if self.open_chat.is_some() {
-            self.open_chat_dirty = true;
+        if let Some(ref open) = self.open_chat {
+            let open_canonical = self.lid_dir.canonical_str(&open.jid);
+            let affects_open = open_canonical == canonical
+                || (open_canonical.ends_with("@g.us")
+                    && store.chat_has_sender(&open_canonical, &canonical));
+            if affects_open {
+                self.open_chat_dirty = true;
+            }
         }
     }
 
@@ -2308,53 +2389,54 @@ impl Worker {
         }
     }
 
-    fn apply_history_chunk(&mut self, chunk: ParsedHistoryChunk) {
+    fn process_next_history_batch(&mut self) {
         let own_pn = self.own_jid_str();
         let own_lid = self.own_lid_str();
+        let open_chat_jid = self.open_chat.as_ref().map(|open| open.jid.clone());
         let Some(ref store) = self.store else {
+            return;
+        };
+        let Some(pending) = self.pending_history_chunks.front_mut() else {
             return;
         };
         let lid_dir = &mut self.lid_dir;
         let early_events = &mut self.early_events;
-        let open_canonical = self
-            .open_chat
-            .as_ref()
-            .map(|open| lid_dir.canonical_str(&open.jid));
-        let on_demand = is_on_demand_sync(chunk.sync_type);
+        let on_demand = pending.on_demand;
 
         let Ok((
-            learned,
-            saved_pushnames,
-            saved_messages,
-            saved_statuses,
+            batch_learned,
+            batch_pushnames,
+            batch_saved_messages,
+            batch_saved_statuses,
             revoked_status_media,
             status_images,
-            status_senders,
-            mut open_chat_affected,
-            open_conv_saved,
-            on_demand_outcomes,
+            batch_status_senders,
+            batch_open_chat_affected,
+            batch_open_conv_saved,
+            batch_on_demand_outcomes,
             upgraded_media,
-        )) =
-            store.in_transaction(|store| {
-                let mut learned = 0usize;
-                for (lid, pn) in &chunk.lid_pairs {
-                    if lid_dir.learn_pair(store, early_events, lid, pn).is_some() {
+        )) = store.in_transaction(|store| {
+            let mut learned = 0usize;
+            let mut saved_pushnames = 0usize;
+            let mut saved_statuses = 0usize;
+            let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
+            let mut status_images: Vec<String> = Vec::new();
+            let mut status_senders: Vec<String> = Vec::new();
+
+            if !pending.header_applied {
+                pending.header_applied = true;
+                for (lid, pn) in std::mem::take(&mut pending.lid_pairs) {
+                    if lid_dir.learn_pair(store, early_events, &lid, &pn).is_some() {
                         learned += 1;
                     }
                 }
-                let mut saved_pushnames = 0usize;
-                for (raw_jid, push_name) in &chunk.pushnames {
-                    let canonical = lid_dir.canonical_str(raw_jid);
-                    if store.upsert_push_name(&canonical, push_name).is_ok() {
+                for (raw_jid, push_name) in std::mem::take(&mut pending.pushnames) {
+                    let canonical = lid_dir.canonical_str(&raw_jid);
+                    if store.upsert_push_name(&canonical, &push_name).is_ok() {
                         saved_pushnames += 1;
                     }
                 }
-
-                let mut saved_statuses = 0usize;
-                let mut revoked_status_media: Vec<(String, String, Vec<u8>)> = Vec::new();
-                let mut status_images: Vec<String> = Vec::new();
-                let mut status_senders: Vec<String> = Vec::new();
-                for status in chunk.status_updates {
+                for status in std::mem::take(&mut pending.status_updates) {
                     let is_from_me = status.is_from_me
                         || (!status.raw_sender.is_empty()
                             && (own_pn.as_deref() == Some(status.raw_sender.as_str())
@@ -2417,7 +2499,7 @@ impl Worker {
                         }
                     }
                 }
-                for target_id in chunk.status_revokes {
+                for target_id in std::mem::take(&mut pending.status_revokes) {
                     let old_media = store.get_status_media_proto(&target_id);
                     if store.revoke_status(&target_id).unwrap_or(false)
                         && let Some((media_type, raw_proto)) = old_media
@@ -2425,69 +2507,81 @@ impl Worker {
                         revoked_status_media.push((target_id, media_type, raw_proto));
                     }
                 }
+            }
 
-                let mut saved_messages = 0usize;
-                let mut open_chat_affected = false;
-                let mut open_conv_saved: i64 = 0;
-                let mut on_demand_outcomes: Vec<(String, usize)> = Vec::new();
-                let mut upgraded_media: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
-                for conv in chunk.conversations {
-                    let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
-                    let chat_known = store.chat_exists(&chat_jid);
-                    let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
+            let open_canonical = open_chat_jid
+                .as_deref()
+                .map(|jid| lid_dir.canonical_str(jid));
 
-                    if !conv.name.is_empty()
-                        || conv.pinned
-                        || conv.archived
-                        || conv.muted
-                        || conv.last_msg_time_ms > 0
-                    {
-                        let _ = store.upsert_chat(
-                            &NewChat {
-                                jid: chat_jid.clone(),
-                                name: conv.name.clone(),
-                                muted: conv.muted,
-                                pinned: conv.pinned,
-                                last_message_time: conv.last_msg_time_ms,
-                                archived: conv.archived,
-                            },
-                            false,
-                        );
-                    }
-                    if conv.archived {
-                        let _ = store.set_chat_archived(&chat_jid, true);
-                    }
+            let mut saved_messages = 0usize;
+            let mut open_chat_affected = false;
+            let mut open_conv_saved: i64 = 0;
+            let mut on_demand_outcomes: Vec<(String, usize)> = Vec::new();
+            let mut upgraded_media: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
+            let mut batch_convs = 0usize;
+            let mut batch_msgs = 0usize;
 
-                    let mut newest = 0i64;
-                    let mut conv_saved = 0usize;
-                    for msg in conv.messages {
-                        newest = newest.max(msg.timestamp_ms);
-                        let sender_jid = lid_dir.canonical_str(&msg.raw_sender);
-                        if let Some(ref biz_name) = msg.verified_biz_name {
-                            let _ = store.set_chat_name(&chat_jid, biz_name, false);
-                            let target_jid = if !msg.is_from_me && !sender_jid.is_empty() {
-                                sender_jid.as_str()
-                            } else if !chat_jid.ends_with("@g.us") {
-                                chat_jid.as_str()
-                            } else {
-                                ""
-                            };
-                            if !target_jid.is_empty() {
-                                let _ = store.upsert_verified_name(target_jid, biz_name);
-                            }
+            while batch_convs < HISTORY_BATCH_CONV_LIMIT
+                && (batch_msgs < HISTORY_BATCH_MESSAGE_LIMIT || batch_convs == 0)
+            {
+                let Some(conv) = pending.conversations.pop_front() else {
+                    break;
+                };
+                batch_convs += 1;
+                batch_msgs += conv.messages.len();
+
+                let chat_jid = lid_dir.canonical_str(&conv.raw_jid);
+                let chat_known = store.chat_exists(&chat_jid);
+                let is_open_conv = open_canonical.as_deref() == Some(chat_jid.as_str());
+
+                if !conv.name.is_empty()
+                    || conv.pinned
+                    || conv.archived
+                    || conv.muted
+                    || conv.last_msg_time_ms > 0
+                {
+                    let _ = store.upsert_chat(
+                        &NewChat {
+                            jid: chat_jid.clone(),
+                            name: conv.name.clone(),
+                            muted: conv.muted,
+                            pinned: conv.pinned,
+                            last_message_time: conv.last_msg_time_ms,
+                            archived: conv.archived,
+                        },
+                        false,
+                    );
+                }
+                if conv.archived {
+                    let _ = store.set_chat_archived(&chat_jid, true);
+                }
+
+                let mut newest = 0i64;
+                let mut conv_saved = 0usize;
+                for msg in conv.messages {
+                    newest = newest.max(msg.timestamp_ms);
+                    let sender_jid = lid_dir.canonical_str(&msg.raw_sender);
+                    if let Some(ref biz_name) = msg.verified_biz_name {
+                        let _ = store.set_chat_name(&chat_jid, biz_name, false);
+                        let target_jid = if !msg.is_from_me && !sender_jid.is_empty() {
+                            sender_jid.as_str()
+                        } else if !chat_jid.ends_with("@g.us") {
+                            chat_jid.as_str()
+                        } else {
+                            ""
+                        };
+                        if !target_jid.is_empty() {
+                            let _ = store.upsert_verified_name(target_jid, biz_name);
                         }
-                        if !msg.is_from_me && !msg.push_name.is_empty() {
-                            let _ = store.upsert_push_name(&sender_jid, &msg.push_name);
-                        }
-                        let early = early_events.take_receipt(&chat_jid, &msg.id);
-                        let kind_str = msg.kind.as_str().to_string();
-                        let msg_id = msg.id.clone();
-                        let (
-                            quoted_message_id,
-                            quoted_sender_jid,
-                            quoted_text,
-                            quoted_media_type,
-                        ) = if let Some(q) = msg.quoted {
+                    }
+                    if !msg.is_from_me && !msg.push_name.is_empty() {
+                        let _ = store.upsert_push_name(&sender_jid, &msg.push_name);
+                    }
+                    let early = early_events.take_receipt(&chat_jid, &msg.id);
+                    let kind_str = msg.kind.as_str().to_string();
+                    let msg_id = msg.id.clone();
+                    let (quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type) =
+                        if let Some(q) = msg.quoted {
                             let canonical = if q.raw_sender.is_empty() {
                                 None
                             } else {
@@ -2509,75 +2603,60 @@ impl Worker {
                         } else {
                             (None, None, None, None)
                         };
-                        let new_msg = NewMessage {
-                            id: msg.id,
-                            chat_jid: chat_jid.clone(),
-                            sender_jid,
-                            is_from_me: msg.is_from_me,
-                            is_delivered: msg.is_delivered,
-                            is_read: msg.is_read,
-                            text_content: msg.text_content,
-                            message_type: kind_str.clone(),
-                            media_type: kind_str,
-                            timestamp: msg.timestamp_ms,
-                            push_name: msg.push_name,
-                            edited_at: None,
-                            raw_proto: msg.raw_proto,
-                            quoted_message_id,
-                            quoted_sender_jid,
-                            quoted_text,
-                            quoted_media_type,
-                            mentioned_jids: msg.mentioned_jids,
-                        };
-                        if store.save_message(&new_msg, early).unwrap_or(false) {
-                            saved_messages += 1;
-                            conv_saved += 1;
-                            if let Some((hd_raw_proto, hd_caption)) =
-                                early_events.take_hd_upgrade(&chat_jid, &msg_id)
-                                && store
-                                    .upgrade_message_media_proto(
-                                        &chat_jid,
-                                        &msg_id,
-                                        &hd_raw_proto,
-                                        hd_caption.as_deref(),
-                                    )
-                                    .unwrap_or(false)
+                    let new_msg = NewMessage {
+                        id: msg.id,
+                        chat_jid: chat_jid.clone(),
+                        sender_jid,
+                        is_from_me: msg.is_from_me,
+                        is_delivered: msg.is_delivered,
+                        is_read: msg.is_read,
+                        text_content: msg.text_content,
+                        message_type: kind_str.clone(),
+                        media_type: kind_str,
+                        timestamp: msg.timestamp_ms,
+                        push_name: msg.push_name,
+                        edited_at: None,
+                        raw_proto: msg.raw_proto,
+                        quoted_message_id,
+                        quoted_sender_jid,
+                        quoted_text,
+                        quoted_media_type,
+                        mentioned_jids: msg.mentioned_jids,
+                    };
+                    if store.save_message(&new_msg, early).unwrap_or(false) {
+                        saved_messages += 1;
+                        conv_saved += 1;
+                        if let Some((hd_raw_proto, hd_caption)) =
+                            early_events.take_hd_upgrade(&chat_jid, &msg_id)
+                            && store
+                                .upgrade_message_media_proto(
+                                    &chat_jid,
+                                    &msg_id,
+                                    &hd_raw_proto,
+                                    hd_caption.as_deref(),
+                                )
+                                .unwrap_or(false)
+                        {
+                            let old = new_msg
+                                .raw_proto
+                                .map(|raw| (new_msg.media_type.clone(), raw));
+                            upgraded_media.push((msg_id.clone(), old));
+                        }
+                        if is_open_conv {
+                            open_chat_affected = true;
+                        }
+                    }
+                    if new_msg.is_from_me && chat_jid.ends_with("@g.us") {
+                        for (r_user, delivered, read) in &msg.user_receipts {
+                            let canon = lid_dir.canonical_str(r_user);
+                            if canon.is_empty()
+                                || own_pn.as_deref() == Some(canon.as_str())
+                                || own_lid.as_deref() == Some(canon.as_str())
                             {
-                                let old = new_msg
-                                    .raw_proto
-                                    .map(|raw| (new_msg.media_type.clone(), raw));
-                                upgraded_media.push((msg_id.clone(), old));
+                                continue;
                             }
-                            if is_open_conv {
-                                open_chat_affected = true;
-                            }
-                        }
-                        if new_msg.is_from_me && chat_jid.ends_with("@g.us") {
-                            for (r_user, delivered, read) in &msg.user_receipts {
-                                let canon = lid_dir.canonical_str(r_user);
-                                if canon.is_empty()
-                                    || own_pn.as_deref() == Some(canon.as_str())
-                                    || own_lid.as_deref() == Some(canon.as_str())
-                                {
-                                    continue;
-                                }
-                                if store
-                                    .record_group_receipt(&chat_jid, &msg_id, &canon, *delivered, *read)
-                                    .unwrap_or(false)
-                                    && is_open_conv
-                                {
-                                    open_chat_affected = true;
-                                }
-                            }
-                        }
-                        for (r_sender, r_emoji, r_ts) in msg.reactions {
-                            let canon = if r_sender == "me" {
-                                r_sender
-                            } else {
-                                lid_dir.canonical_str(&r_sender)
-                            };
                             if store
-                                .apply_reaction(&msg_id, &canon, &r_emoji, r_ts)
+                                .record_group_receipt(&chat_jid, &msg_id, &canon, *delivered, *read)
                                 .unwrap_or(false)
                                 && is_open_conv
                             {
@@ -2585,82 +2664,109 @@ impl Worker {
                             }
                         }
                     }
-
-                    for upgrade in conv.hd_upgrades {
-                        let old_media = store.get_message_media_proto(&upgrade.parent_id);
-                        match store.upgrade_message_media_proto(
-                            &chat_jid,
-                            &upgrade.parent_id,
-                            &upgrade.raw_proto,
-                            upgrade.caption.as_deref(),
-                        ) {
-                            Ok(true) => {
-                                upgraded_media.push((upgrade.parent_id, old_media));
-                                if is_open_conv {
-                                    open_chat_affected = true;
-                                }
-                            }
-                            Ok(false) => {
-                                early_events.wait_hd_upgrade(
-                                    &chat_jid,
-                                    &upgrade.parent_id,
-                                    upgrade.raw_proto,
-                                    upgrade.caption,
-                                );
-                            }
-                            Err(_) => {}
-                        }
-                    }
-
-                    for (m_sender, mutation) in conv.mutations {
-                        let canon = if m_sender == "me" {
-                            m_sender
+                    for (r_sender, r_emoji, r_ts) in msg.reactions {
+                        let canon = if r_sender == "me" {
+                            r_sender
                         } else {
-                            lid_dir.canonical_str(&m_sender)
+                            lid_dir.canonical_str(&r_sender)
                         };
-                        if apply_mutation(store, &chat_jid, &canon, mutation) && is_open_conv {
+                        if store
+                            .apply_reaction(&msg_id, &canon, &r_emoji, r_ts)
+                            .unwrap_or(false)
+                            && is_open_conv
+                        {
                             open_chat_affected = true;
                         }
                     }
+                }
 
-                    if on_demand {
-                        on_demand_outcomes.push((chat_jid.clone(), conv_saved));
-                        if is_open_conv && conv_saved > 0 {
-                            open_conv_saved = open_conv_saved.saturating_add(conv_saved as i64);
-                        }
-                    }
-
-                    if !on_demand || !chat_known {
-                        match conv.unread_count {
-                            Some(0) => {
-                                let through = conv.read_through_hint_ms.max(newest);
-                                let _ = store.mark_read_through(&chat_jid, through);
+                for upgrade in conv.hd_upgrades {
+                    let old_media = store.get_message_media_proto(&upgrade.parent_id);
+                    match store.upgrade_message_media_proto(
+                        &chat_jid,
+                        &upgrade.parent_id,
+                        &upgrade.raw_proto,
+                        upgrade.caption.as_deref(),
+                    ) {
+                        Ok(true) => {
+                            upgraded_media.push((upgrade.parent_id, old_media));
+                            if is_open_conv {
+                                open_chat_affected = true;
                             }
-                            Some(unread) => {
-                                let local = store.history_unread(&chat_jid, i64::from(unread));
-                                let _ = store.set_chat_unread_max(&chat_jid, local);
-                            }
-                            None => {}
                         }
+                        Ok(false) => {
+                            early_events.wait_hd_upgrade(
+                                &chat_jid,
+                                &upgrade.parent_id,
+                                upgrade.raw_proto,
+                                upgrade.caption,
+                            );
+                        }
+                        Err(_) => {}
                     }
                 }
-                (
-                    learned,
-                    saved_pushnames,
-                    saved_messages,
-                    saved_statuses,
-                    revoked_status_media,
-                    status_images,
-                    status_senders,
-                    open_chat_affected,
-                    open_conv_saved,
-                    on_demand_outcomes,
-                    upgraded_media,
-                )
-            })
-        else {
+
+                for (m_sender, mutation) in conv.mutations {
+                    let canon = if m_sender == "me" {
+                        m_sender
+                    } else {
+                        lid_dir.canonical_str(&m_sender)
+                    };
+                    if apply_mutation(store, &chat_jid, &canon, mutation) && is_open_conv {
+                        open_chat_affected = true;
+                    }
+                }
+
+                if on_demand {
+                    on_demand_outcomes.push((chat_jid.clone(), conv_saved));
+                    if is_open_conv && conv_saved > 0 {
+                        open_conv_saved = open_conv_saved.saturating_add(conv_saved as i64);
+                    }
+                }
+
+                if !on_demand || !chat_known {
+                    match conv.unread_count {
+                        Some(0) => {
+                            let through = conv.read_through_hint_ms.max(newest);
+                            let _ = store.mark_read_through(&chat_jid, through);
+                        }
+                        Some(unread) => {
+                            let local = store.history_unread(&chat_jid, i64::from(unread));
+                            let _ = store.set_chat_unread_max(&chat_jid, local);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            (
+                learned,
+                saved_pushnames,
+                saved_messages,
+                saved_statuses,
+                revoked_status_media,
+                status_images,
+                status_senders,
+                open_chat_affected,
+                open_conv_saved,
+                on_demand_outcomes,
+                upgraded_media,
+            )
+        }) else {
+            self.pending_history_chunks.pop_front();
             return;
         };
+
+        let batch_revoked_statuses = !revoked_status_media.is_empty();
+        pending.learned += batch_learned;
+        pending.saved_pushnames += batch_pushnames;
+        pending.saved_messages += batch_saved_messages;
+        pending.saved_statuses += batch_saved_statuses;
+        pending.revoked_statuses |= batch_revoked_statuses;
+        pending.status_senders.extend(batch_status_senders);
+        pending.open_chat_affected |= batch_open_chat_affected;
+        pending.open_conv_saved = pending.open_conv_saved.saturating_add(batch_open_conv_saved);
+        pending.on_demand_outcomes.extend(batch_on_demand_outcomes);
+        let chunk_done = pending.conversations.is_empty();
 
         for (parent_id, old_media) in upgraded_media {
             if let Some((old_type, old_raw)) = old_media {
@@ -2668,35 +2774,52 @@ impl Worker {
             }
             self.media.invalidate(&parent_id);
         }
-        let revoked_statuses = !revoked_status_media.is_empty();
         for (status_id, media_type, raw_proto) in revoked_status_media {
             media::remove_cached_media_for_proto(&status_id, &media_type, &raw_proto);
             self.media.invalidate(&status_id);
         }
-        let chats = store.get_chat_list();
-        let mut chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
-        chat_jids.extend(status_senders);
-
         if !status_images.is_empty() {
             for id in status_images {
                 self.media.enqueue(&id);
             }
             self.pump_media();
         }
-        if saved_statuses > 0 || revoked_statuses || learned > 0 || saved_pushnames > 0 {
+        if batch_saved_statuses > 0
+            || batch_revoked_statuses
+            || batch_learned > 0
+            || batch_pushnames > 0
+        {
             self.statuses_dirty = true;
         }
 
+        if !chunk_done {
+            if batch_open_chat_affected {
+                self.emit_open_chat_refresh();
+            }
+            return;
+        }
+
+        let Some(done) = self.pending_history_chunks.pop_front() else {
+            return;
+        };
+        let chats = self
+            .store
+            .as_ref()
+            .map(Store::get_chat_list)
+            .unwrap_or_default();
+        let mut chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
+        chat_jids.extend(done.status_senders);
+
         tracing::info!(
-            sync_type = chunk.sync_type,
-            lid_mappings = learned,
-            pushnames = saved_pushnames,
-            messages = saved_messages,
-            statuses = saved_statuses,
+            sync_type = done.sync_type,
+            lid_mappings = done.learned,
+            pushnames = done.saved_pushnames,
+            messages = done.saved_messages,
+            statuses = done.saved_statuses,
             "Applied history sync chunk"
         );
         if self.awaiting_initial_history {
-            if saved_messages > 0 || is_initial_messages_sync(chunk.sync_type) {
+            if done.saved_messages > 0 || is_initial_messages_sync(done.sync_type) {
                 self.awaiting_initial_history = false;
                 if !chats.is_empty() {
                     self.emit(BackendEvent::ChatsUpdated(chats));
@@ -2708,17 +2831,18 @@ impl Worker {
             self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
         }
 
-        if on_demand {
-            if open_conv_saved > 0
+        let mut open_chat_affected = done.open_chat_affected;
+        if done.on_demand {
+            if done.open_conv_saved > 0
                 && let Some(ref mut open) = self.open_chat
             {
-                open.loaded_limit = open.loaded_limit.saturating_add(open_conv_saved);
+                open.loaded_limit = open.loaded_limit.saturating_add(done.open_conv_saved);
             }
-            if on_demand_outcomes.is_empty() {
+            if done.on_demand_outcomes.is_empty() {
                 self.on_demand_in_flight.clear();
                 open_chat_affected = true;
             } else {
-                for (chat_jid, conv_saved) in on_demand_outcomes {
+                for (chat_jid, conv_saved) in done.on_demand_outcomes {
                     self.on_demand_in_flight.remove(&chat_jid);
                     if conv_saved == 0 {
                         self.on_demand_exhausted.insert(chat_jid);
@@ -2727,7 +2851,7 @@ impl Worker {
                 }
             }
         }
-        if open_chat_affected || learned > 0 || saved_pushnames > 0 {
+        if open_chat_affected || done.learned > 0 || done.saved_pushnames > 0 {
             self.emit_open_chat_refresh();
         }
         if !chat_jids.is_empty() {
@@ -3836,6 +3960,7 @@ impl Worker {
         self.avatars.clear();
         self.stickers.clear();
         self.media.clear();
+        self.pending_history_chunks.clear();
         self.clear_qr_file();
 
         if let Some(client) = self.client.take() {
@@ -3870,6 +3995,7 @@ impl Worker {
     async fn shutdown_session(&mut self) {
         self.connected = false;
         self.typing_states.clear();
+        self.pending_history_chunks.clear();
         self.clear_qr_file();
         self.client.take();
         if let Some(handle) = self.bot_handle.take() {

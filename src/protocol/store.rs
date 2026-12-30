@@ -96,6 +96,7 @@ impl Store {
 
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
         let store = Self {
@@ -147,6 +148,8 @@ impl Store {
                 ON messages (chat_jid, timestamp DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_sender_ts
                 ON messages (sender_jid, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_quoted_sender
+                ON messages (quoted_sender_jid) WHERE quoted_sender_jid IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_chats_list
                 ON chats (archived, pinned DESC, last_message_time DESC, jid ASC);
             CREATE TABLE IF NOT EXISTS reactions (
@@ -158,6 +161,8 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_reactions_message_id
                 ON reactions (message_id);
+            CREATE INDEX IF NOT EXISTS idx_reactions_sender
+                ON reactions (sender_jid);
             CREATE TABLE IF NOT EXISTS contacts (
                 jid TEXT PRIMARY KEY,
                 full_name TEXT,
@@ -184,6 +189,8 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_message_receipts_msg
                 ON message_receipts (message_id);
+            CREATE INDEX IF NOT EXISTS idx_message_receipts_recipient
+                ON message_receipts (recipient_jid);
             CREATE TABLE IF NOT EXISTS status_updates (
                 id TEXT PRIMARY KEY,
                 sender_jid TEXT NOT NULL,
@@ -202,11 +209,15 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_status_updates_ts
                 ON status_updates (timestamp DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_status_updates_sender
+                ON status_updates (sender_jid);
             CREATE TABLE IF NOT EXISTS status_views (
                 status_id TEXT NOT NULL,
                 viewer_jid TEXT NOT NULL,
                 PRIMARY KEY (status_id, viewer_jid)
             );
+            CREATE INDEX IF NOT EXISTS idx_status_views_viewer
+                ON status_views (viewer_jid);
             ",
         )?;
         self.ensure_chat_columns()?;
@@ -1520,89 +1531,124 @@ impl Store {
         if lid == pn {
             return Ok(());
         }
+        let has_rows: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM contacts WHERE jid = ?1)
+                     OR EXISTS(SELECT 1 FROM chats WHERE jid = ?1)
+                     OR EXISTS(SELECT 1 FROM messages WHERE chat_jid = ?1)
+                     OR EXISTS(SELECT 1 FROM messages WHERE sender_jid = ?1)
+                     OR EXISTS(SELECT 1 FROM messages WHERE quoted_sender_jid = ?1)
+                     OR EXISTS(SELECT 1 FROM reactions WHERE sender_jid = ?1)
+                     OR EXISTS(SELECT 1 FROM message_receipts WHERE recipient_jid = ?1)
+                     OR EXISTS(SELECT 1 FROM status_updates WHERE sender_jid = ?1)
+                     OR EXISTS(SELECT 1 FROM status_views WHERE viewer_jid = ?1)",
+            )?
+            .query_row(params![lid], |row| row.get(0))?;
+        if has_rows == 0 {
+            return Ok(());
+        }
         let phone = phone_digits_from_jid(pn);
         self.conn.execute_batch("SAVEPOINT reconcile_lid")?;
         let res = (|| -> Result<(), StoreError> {
-            self.conn.execute(
-                "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, verified_name, saved)
-                 SELECT ?2, full_name, first_name, push_name, ?3, verified_name, saved
-                 FROM contacts WHERE jid = ?1
-                 ON CONFLICT(jid) DO UPDATE SET
-                     full_name = COALESCE(NULLIF(contacts.full_name, ''), excluded.full_name),
-                     first_name = COALESCE(NULLIF(contacts.first_name, ''), excluded.first_name),
-                     push_name = COALESCE(NULLIF(contacts.push_name, ''), excluded.push_name),
-                     phone_number = COALESCE(contacts.phone_number, excluded.phone_number),
-                     verified_name = COALESCE(NULLIF(contacts.verified_name, ''), excluded.verified_name),
-                     saved = MAX(contacts.saved, excluded.saved)",
-                params![lid, pn, phone],
-            )?;
-            self.conn.execute("DELETE FROM contacts WHERE jid = ?1", params![lid])?;
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, verified_name, saved)
+                     SELECT ?2, full_name, first_name, push_name, ?3, verified_name, saved
+                     FROM contacts WHERE jid = ?1
+                     ON CONFLICT(jid) DO UPDATE SET
+                         full_name = COALESCE(NULLIF(contacts.full_name, ''), excluded.full_name),
+                         first_name = COALESCE(NULLIF(contacts.first_name, ''), excluded.first_name),
+                         push_name = COALESCE(NULLIF(contacts.push_name, ''), excluded.push_name),
+                         phone_number = COALESCE(contacts.phone_number, excluded.phone_number),
+                         verified_name = COALESCE(NULLIF(contacts.verified_name, ''), excluded.verified_name),
+                         saved = MAX(contacts.saved, excluded.saved)",
+                )?
+                .execute(params![lid, pn, phone])?;
+            self.conn
+                .prepare_cached("DELETE FROM contacts WHERE jid = ?1")?
+                .execute(params![lid])?;
 
-            self.conn.execute(
-                "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived, unread_count, read_through)
-                 SELECT ?2, name, muted, pinned, last_message_time, archived, unread_count, read_through
-                 FROM chats WHERE jid = ?1
-                 ON CONFLICT(jid) DO UPDATE SET
-                     name = CASE WHEN chats.name = '' THEN excluded.name ELSE chats.name END,
-                     muted = MAX(chats.muted, excluded.muted),
-                     pinned = MAX(chats.pinned, excluded.pinned),
-                     last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
-                     archived = MAX(chats.archived, excluded.archived),
-                     unread_count = chats.unread_count + excluded.unread_count,
-                     read_through = CASE
-                         WHEN chats.read_through IS NULL THEN excluded.read_through
-                         WHEN excluded.read_through IS NULL THEN chats.read_through
-                         ELSE MAX(chats.read_through, excluded.read_through)
-                     END",
-                params![lid, pn],
-            )?;
-            self.conn.execute("DELETE FROM chats WHERE jid = ?1", params![lid])?;
+            let mut chat_or_msg_changed = false;
+            chat_or_msg_changed |= self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO chats (jid, name, muted, pinned, last_message_time, archived, unread_count, read_through)
+                     SELECT ?2, name, muted, pinned, last_message_time, archived, unread_count, read_through
+                     FROM chats WHERE jid = ?1
+                     ON CONFLICT(jid) DO UPDATE SET
+                         name = CASE WHEN chats.name = '' THEN excluded.name ELSE chats.name END,
+                         muted = MAX(chats.muted, excluded.muted),
+                         pinned = MAX(chats.pinned, excluded.pinned),
+                         last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
+                         archived = MAX(chats.archived, excluded.archived),
+                         unread_count = chats.unread_count + excluded.unread_count,
+                         read_through = CASE
+                             WHEN chats.read_through IS NULL THEN excluded.read_through
+                             WHEN excluded.read_through IS NULL THEN chats.read_through
+                             ELSE MAX(chats.read_through, excluded.read_through)
+                         END",
+                )?
+                .execute(params![lid, pn])?
+                > 0;
+            chat_or_msg_changed |= self
+                .conn
+                .prepare_cached("DELETE FROM chats WHERE jid = ?1")?
+                .execute(params![lid])?
+                > 0;
 
-            self.conn.execute(
-                "UPDATE OR IGNORE messages SET chat_jid = ?2 WHERE chat_jid = ?1",
-                params![lid, pn],
-            )?;
-            self.conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![lid])?;
-            self.conn.execute(
-                "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
-                params![lid, pn],
-            )?;
-            self.conn.execute(
-                "UPDATE messages SET quoted_sender_jid = ?2 WHERE quoted_sender_jid = ?1",
-                params![lid, pn],
-            )?;
-            self.conn.execute(
-                "UPDATE OR IGNORE reactions SET sender_jid = ?2 WHERE sender_jid = ?1",
-                params![lid, pn],
-            )?;
-            self.conn.execute("DELETE FROM reactions WHERE sender_jid = ?1", params![lid])?;
-            self.conn.execute(
-                "INSERT INTO message_receipts (message_id, recipient_jid, delivered, read)
-                 SELECT message_id, ?2, delivered, read
-                 FROM message_receipts WHERE recipient_jid = ?1
-                 ON CONFLICT(message_id, recipient_jid) DO UPDATE SET
-                     delivered = MAX(message_receipts.delivered, excluded.delivered),
-                     read = MAX(message_receipts.read, excluded.read)",
-                params![lid, pn],
-            )?;
-            self.conn.execute(
-                "DELETE FROM message_receipts WHERE recipient_jid = ?1",
-                params![lid],
-            )?;
-            self.conn.execute(
-                "UPDATE status_updates SET sender_jid = ?2 WHERE sender_jid = ?1",
-                params![lid, pn],
-            )?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO status_views (status_id, viewer_jid)
-                 SELECT status_id, ?2 FROM status_views WHERE viewer_jid = ?1",
-                params![lid, pn],
-            )?;
-            self.conn.execute(
-                "DELETE FROM status_views WHERE viewer_jid = ?1",
-                params![lid],
-            )?;
-            self.refresh_chat_last_message(pn, false)?;
+            chat_or_msg_changed |= self
+                .conn
+                .prepare_cached("UPDATE OR IGNORE messages SET chat_jid = ?2 WHERE chat_jid = ?1")?
+                .execute(params![lid, pn])?
+                > 0;
+            chat_or_msg_changed |= self
+                .conn
+                .prepare_cached("DELETE FROM messages WHERE chat_jid = ?1")?
+                .execute(params![lid])?
+                > 0;
+            self.conn
+                .prepare_cached("UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1")?
+                .execute(params![lid, pn])?;
+            self.conn
+                .prepare_cached(
+                    "UPDATE messages SET quoted_sender_jid = ?2 WHERE quoted_sender_jid = ?1",
+                )?
+                .execute(params![lid, pn])?;
+            self.conn
+                .prepare_cached("UPDATE OR IGNORE reactions SET sender_jid = ?2 WHERE sender_jid = ?1")?
+                .execute(params![lid, pn])?;
+            self.conn
+                .prepare_cached("DELETE FROM reactions WHERE sender_jid = ?1")?
+                .execute(params![lid])?;
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO message_receipts (message_id, recipient_jid, delivered, read)
+                     SELECT message_id, ?2, delivered, read
+                     FROM message_receipts WHERE recipient_jid = ?1
+                     ON CONFLICT(message_id, recipient_jid) DO UPDATE SET
+                         delivered = MAX(message_receipts.delivered, excluded.delivered),
+                         read = MAX(message_receipts.read, excluded.read)",
+                )?
+                .execute(params![lid, pn])?;
+            self.conn
+                .prepare_cached("DELETE FROM message_receipts WHERE recipient_jid = ?1")?
+                .execute(params![lid])?;
+            self.conn
+                .prepare_cached("UPDATE status_updates SET sender_jid = ?2 WHERE sender_jid = ?1")?
+                .execute(params![lid, pn])?;
+            self.conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO status_views (status_id, viewer_jid)
+                     SELECT status_id, ?2 FROM status_views WHERE viewer_jid = ?1",
+                )?
+                .execute(params![lid, pn])?;
+            self.conn
+                .prepare_cached("DELETE FROM status_views WHERE viewer_jid = ?1")?
+                .execute(params![lid])?;
+            if chat_or_msg_changed {
+                self.refresh_chat_last_message(pn, false)?;
+            }
             Ok(())
         })();
         match res {
@@ -2826,6 +2872,47 @@ mod tests {
         let msgs = store.get_recent_messages(pn, 10);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].sender_jid, pn);
+    }
+
+    #[test]
+    fn reconcile_lid_to_pn_is_noop_when_lid_has_no_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x24u8; 32]).unwrap();
+        let unused_lid = "1122334455@lid";
+        let pn = "5511988776655@s.whatsapp.net";
+
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: pn.to_string(),
+                    name: "Existing".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                true,
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE chats SET last_message_id = 'sentinel' WHERE jid = ?1",
+                params![pn],
+            )
+            .unwrap();
+
+        store.reconcile_lid_to_pn(unused_lid, pn).unwrap();
+
+        let last_msg_id: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT last_message_id FROM chats WHERE jid = ?1",
+                params![pn],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_msg_id.as_deref(), Some("sentinel"));
     }
 
     #[test]
