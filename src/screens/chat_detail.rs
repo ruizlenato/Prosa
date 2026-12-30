@@ -1429,6 +1429,7 @@ fn build_audio_bubble(
     sender_line: Option<View>,
     meta: View,
     playback: AudioPlaybackView,
+    audio_bars: Option<&[f64]>,
     actions: &RowActions,
     bubble_bg: Color,
     bubble_max_width: f64,
@@ -1598,7 +1599,9 @@ fn build_audio_bubble(
             .content(play_content)
     };
 
-    let bars = resample_waveform(att.waveform.as_deref(), AUDIO_WAVE_BARS);
+    let bars = audio_bars
+        .map(|bars| bars.to_vec())
+        .unwrap_or_else(|| resample_waveform(att.waveform.as_deref(), AUDIO_WAVE_BARS));
     let wave_view = build_waveform_with_thumb(
         msg.id.clone(),
         AUDIO_WAVE_WIDTH,
@@ -2425,9 +2428,27 @@ pub struct OutOfChatAudioBar {
     audio_timer: Option<ComponentTimer>,
     last_message_id: String,
     was_playing: bool,
+    cached_bars: Vec<f64>,
+    cached_bar_count: usize,
+    cached_waveform: Option<Vec<u8>>,
+}
+
+fn out_of_chat_wave_metrics(panel_width: f64) -> (f64, usize) {
+    let wave_width = (panel_width - 134.0).max(100.0);
+    let bar_count = ((wave_width / 4.2).round() as usize).clamp(24, 96);
+    (wave_width, bar_count)
 }
 
 impl OutOfChatAudioBar {
+    fn sync_waveform(&mut self, input: &OutOfChatAudioProps) {
+        let (_, bar_count) = out_of_chat_wave_metrics(input.panel_width);
+        if self.cached_bar_count != bar_count || self.cached_waveform != input.waveform {
+            self.cached_bar_count = bar_count;
+            self.cached_waveform = input.waveform.clone();
+            self.cached_bars = resample_waveform(input.waveform.as_deref(), bar_count);
+        }
+    }
+
     fn sync_audio(
         &mut self,
         input: &OutOfChatAudioProps,
@@ -2477,17 +2498,23 @@ impl Component for OutOfChatAudioBar {
     type Message = ();
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let (_, bar_count) = out_of_chat_wave_metrics(input.panel_width);
+        let cached_bars = resample_waveform(input.waveform.as_deref(), bar_count);
         let mut bar = Self {
             playback: None,
             audio_timer: None,
             last_message_id: input.control.message_id.clone(),
             was_playing: false,
+            cached_bars,
+            cached_bar_count: bar_count,
+            cached_waveform: input.waveform.clone(),
         };
         bar.sync_audio(input, context, true);
         bar
     }
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        self.sync_waveform(input);
         self.sync_audio(input, context, true);
     }
 
@@ -2683,13 +2710,11 @@ impl Component for OutOfChatAudioBar {
                     .vertical_alignment(VerticalAlignment::Center),
             );
 
-        let wave_width = (input.panel_width - 134.0).max(100.0);
-        let bar_count = ((wave_width / 4.2).round() as usize).clamp(24, 96);
-        let bars = resample_waveform(input.waveform.as_deref(), bar_count);
+        let (wave_width, _) = out_of_chat_wave_metrics(input.panel_width);
         let wave_stack = build_waveform_with_thumb(
             msg_id,
             wave_width,
-            bars,
+            self.cached_bars.clone(),
             progress,
             accent,
             scheme,
@@ -2757,6 +2782,7 @@ struct RowText {
     source: Arc<MessageItem>,
     time: String,
     segments: Vec<(String, bool, bool)>,
+    audio_bars: Option<Vec<f64>>,
 }
 
 fn row_content(msg: &MessageItem) -> &str {
@@ -2766,12 +2792,25 @@ fn row_content(msg: &MessageItem) -> &str {
         .unwrap_or_else(|| media_label(&msg.media_type))
 }
 
+fn row_audio_waveform(msg: &MessageItem) -> Option<Option<&[u8]>> {
+    let att = msg.media.as_ref()?;
+    if !att.is_audio || att.is_view_once {
+        return None;
+    }
+    Some(att.waveform.as_deref())
+}
+
+fn row_audio_bars(msg: &MessageItem) -> Option<Vec<f64>> {
+    row_audio_waveform(msg).map(|waveform| resample_waveform(waveform, AUDIO_WAVE_BARS))
+}
+
 impl RowText {
     fn new(msg: &Arc<MessageItem>) -> Self {
         Self {
             source: Arc::clone(msg),
             time: format_time(msg.timestamp),
             segments: message_segments(row_content(msg)),
+            audio_bars: row_audio_bars(msg),
         }
     }
 
@@ -2784,6 +2823,9 @@ impl RowText {
         }
         if row_content(&self.source) != row_content(msg) {
             self.segments = message_segments(row_content(msg));
+        }
+        if row_audio_waveform(&self.source) != row_audio_waveform(msg) {
+            self.audio_bars = row_audio_bars(msg);
         }
         self.source = Arc::clone(msg);
     }
@@ -3025,6 +3067,7 @@ impl Component for MessageRow {
                     sender_line,
                     meta,
                     playback,
+                    self.text.audio_bars.as_deref(),
                     actions,
                     bubble_bg,
                     bubble_max_width,

@@ -156,8 +156,9 @@ pub struct HomeScreen {
 
 impl Drop for HomeScreen {
     fn drop(&mut self) {
-        if let Some(ref player) = self.audio_player {
+        if let Some(player) = self.audio_player.take() {
             let _ = player.Pause();
+            let _ = player.Close();
         }
     }
 }
@@ -204,8 +205,9 @@ impl HomeScreen {
     }
 
     fn stop_audio(&mut self) {
-        if let Some(ref player) = self.audio_player {
+        if let Some(player) = self.audio_player.take() {
             let _ = player.Pause();
+            let _ = player.Close();
         }
         self.active_audio = None;
         self.audio_pending_play = None;
@@ -615,6 +617,15 @@ impl Component for HomeScreen {
                     rate: self.audio_rate,
                 })
         });
+        let chat_audio_control = if self
+            .active_audio
+            .as_ref()
+            .is_some_and(|t| self.selected_chat.as_deref() == Some(t.chat_jid.as_str()))
+        {
+            active_audio_control.as_ref()
+        } else {
+            None
+        };
         let out_of_chat_bar: Option<View> = match (&self.active_audio, &active_audio_control) {
             (Some(track), Some(control))
                 if self.selected_nav != "chats"
@@ -727,7 +738,7 @@ impl Component for HomeScreen {
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 true,
-                active_audio_control.as_ref(),
+                chat_audio_control,
                 &audio_callbacks,
                 &selection,
                 scheme,
@@ -823,7 +834,7 @@ impl Component for HomeScreen {
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 selected_chat_admins_only,
-                active_audio_control.as_ref(),
+                chat_audio_control,
                 &audio_callbacks,
                 &selection,
                 scheme,
@@ -1105,14 +1116,14 @@ fn split_grid(
         .vertical_alignment(VerticalAlignment::Top)
         .into();
 
-    let left_column: View = if let Some(bar) = out_of_chat_audio {
-        Grid::new()
-            .grid_column(0)
-            .children((children.0, bar))
-            .into()
-    } else {
-        children.0
-    };
+    let mut left_children = vec![KeyedView::new("left-panel", children.0)];
+    if let Some(bar) = out_of_chat_audio {
+        left_children.push(KeyedView::new("out-of-chat-audio", bar));
+    }
+    let left_column: View = Grid::new()
+        .grid_column(0)
+        .keyed_children(left_children)
+        .into();
 
     Border::new()
         .on_pointer_moved(context.callback(|info: PointerEventInfo| HomeMessage::DragMove {
