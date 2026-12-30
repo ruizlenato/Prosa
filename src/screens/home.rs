@@ -11,8 +11,13 @@ use crate::screens::chat_list;
 use crate::screens::chat_row::avatar_placeholder;
 use crate::screens::status;
 use crate::screens::{
-    badge_fill, badge_text, chat_canvas_background, layer_fill, secondary_text,
+    badge_fill, badge_text, chat_canvas_background, contact_display_title, layer_fill,
+    secondary_text,
 };
+use windows::Foundation::{TimeSpan, Uri};
+use windows::Media::Core::MediaSource;
+use windows::Media::Playback::MediaPlayer;
+use windows::core::HSTRING;
 use windows_reactor::*;
 
 pub const DEFAULT_LEFT_PANEL_RATIO: f64 = 0.36;
@@ -98,7 +103,23 @@ pub enum HomeMessage {
     CancelSelect,
     RequestDelete(Vec<String>),
     DeleteDialogClosed(ContentDialogResult),
+    AudioToggle(String),
+    AudioCycleSpeed(String),
+    AudioSeek(String, f64),
+    CloseAudio,
+    OpenAudioChat,
     DismissError,
+}
+
+struct ActiveAudioTrack {
+    chat_jid: String,
+    chat_name: String,
+    message_id: String,
+    avatar_uri: Option<String>,
+    is_from_me: bool,
+    is_ptt: bool,
+    duration_secs: u32,
+    waveform: Option<Vec<u8>>,
 }
 
 pub struct HomeScreen {
@@ -121,10 +142,58 @@ pub struct HomeScreen {
     selected_message_ids: Vec<String>,
     delete_request: Option<Vec<String>>,
     on_chat_selected: Callback<String>,
+    on_download_media: Callback<String>,
     on_left_panel_ratio_changed: Callback<f64>,
     on_open_media: Callback<String>,
     on_close_media: Callback<()>,
     on_open_status: Callback<(String, usize)>,
+    audio_player: Option<MediaPlayer>,
+    active_audio: Option<ActiveAudioTrack>,
+    audio_revision: u64,
+    audio_rate: f64,
+    audio_pending_play: Option<(String, String)>,
+}
+
+impl Drop for HomeScreen {
+    fn drop(&mut self) {
+        if let Some(ref player) = self.audio_player {
+            let _ = player.Pause();
+        }
+    }
+}
+
+fn build_audio_track(
+    input: &HomeProps,
+    chat_jid: &str,
+    msg: &MessageItem,
+) -> Option<(ActiveAudioTrack, Option<String>, bool)> {
+    let att = msg.media.as_ref()?;
+    if !att.is_audio || att.is_view_once {
+        return None;
+    }
+    let chat_item = input
+        .chat_list
+        .iter()
+        .chain(input.channel_list.iter())
+        .find(|c| c.jid == chat_jid);
+    let chat_name = chat_item
+        .map(|c| contact_display_title(chat_jid, &c.display_name, c.contact_saved))
+        .unwrap_or_else(|| "Voice message".to_string());
+    let avatar_uri = msg
+        .sender_avatar_uri
+        .clone()
+        .or_else(|| chat_item.and_then(|c| c.avatar_uri.clone()));
+    let track = ActiveAudioTrack {
+        chat_jid: chat_jid.to_string(),
+        chat_name,
+        message_id: msg.id.clone(),
+        avatar_uri,
+        is_from_me: msg.is_from_me,
+        is_ptt: att.is_ptt,
+        duration_secs: att.duration_secs.unwrap_or(0),
+        waveform: att.waveform.clone(),
+    };
+    Some((track, att.uri.clone(), att.downloading))
 }
 
 impl HomeScreen {
@@ -132,6 +201,38 @@ impl HomeScreen {
         self.selection_mode = false;
         self.selected_message_ids.clear();
         self.delete_request = None;
+    }
+
+    fn stop_audio(&mut self) {
+        if let Some(ref player) = self.audio_player {
+            let _ = player.Pause();
+        }
+        self.active_audio = None;
+        self.audio_pending_play = None;
+        self.audio_revision = self.audio_revision.wrapping_add(1);
+    }
+
+    fn start_audio_track(&mut self, track: ActiveAudioTrack, uri: &str) {
+        if self.audio_player.is_none() {
+            self.audio_player = MediaPlayer::new().ok();
+        }
+        let Some(ref player) = self.audio_player else {
+            return;
+        };
+        let Ok(win_uri) = Uri::CreateUri(&HSTRING::from(uri)) else {
+            return;
+        };
+        let Ok(source) = MediaSource::CreateFromUri(&win_uri) else {
+            return;
+        };
+        if player.SetSource(&source).is_ok() {
+            if let Ok(session) = player.PlaybackSession() {
+                let _ = session.SetPlaybackRate(self.audio_rate);
+            }
+            let _ = player.Play();
+            self.active_audio = Some(track);
+            self.audio_revision = self.audio_revision.wrapping_add(1);
+        }
     }
 }
 
@@ -163,15 +264,22 @@ impl Component for HomeScreen {
             selected_message_ids: Vec::new(),
             delete_request: None,
             on_chat_selected: input.on_chat_selected.clone(),
+            on_download_media: input.on_download_media.clone(),
             on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
             on_open_media: input.on_open_media.clone(),
             on_close_media: input.on_close_media.clone(),
             on_open_status: input.on_open_status.clone(),
+            audio_player: None,
+            active_audio: None,
+            audio_revision: 0,
+            audio_rate: 1.0,
+            audio_pending_play: None,
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
         self.on_chat_selected = input.on_chat_selected.clone();
+        self.on_download_media = input.on_download_media.clone();
         self.on_left_panel_ratio_changed = input.on_left_panel_ratio_changed.clone();
         self.on_open_media = input.on_open_media.clone();
         self.on_close_media = input.on_close_media.clone();
@@ -191,6 +299,30 @@ impl Component for HomeScreen {
             if self.selected_message_ids.is_empty() {
                 self.selection_mode = false;
             }
+        }
+        let pending_ready = self.audio_pending_play.as_ref().and_then(|(jid, msg_id)| {
+            if input.messages_chat_jid.as_deref() != Some(jid.as_str()) {
+                return None;
+            }
+            let msg = input.messages.iter().find(|m| &m.id == msg_id)?;
+            let (track, Some(uri), _) = build_audio_track(input, jid, msg)? else {
+                return None;
+            };
+            Some((track, uri))
+        });
+        if let Some((track, uri)) = pending_ready {
+            self.audio_pending_play = None;
+            self.start_audio_track(track, &uri);
+        }
+        let deleted_active = self.active_audio.as_ref().is_some_and(|track| {
+            input.messages_chat_jid.as_deref() == Some(track.chat_jid.as_str())
+                && input
+                    .messages
+                    .iter()
+                    .any(|m| m.id == track.message_id && m.is_deleted)
+        });
+        if deleted_active {
+            self.stop_audio();
         }
     }
 
@@ -326,6 +458,89 @@ impl Component for HomeScreen {
                     input.on_delete_messages.call((jid, targets, for_everyone));
                 }
             }
+            HomeMessage::AudioToggle(message_id) => {
+                if self
+                    .active_audio
+                    .as_ref()
+                    .is_some_and(|track| track.message_id == message_id)
+                {
+                    if let Some(ref player) = self.audio_player
+                        && let Ok(session) = player.PlaybackSession()
+                    {
+                        if session.PlaybackState().is_ok_and(chat_detail::audio_running) {
+                            let _ = player.Pause();
+                        } else {
+                            let _ = session.SetPlaybackRate(self.audio_rate);
+                            let _ = player.Play();
+                        }
+                        self.audio_revision = self.audio_revision.wrapping_add(1);
+                    }
+                } else {
+                    let target = {
+                        let input = context.input();
+                        input
+                            .messages_chat_jid
+                            .as_deref()
+                            .or(self.selected_chat.as_deref())
+                            .and_then(|chat_jid| {
+                                let msg = input.messages.iter().find(|m| m.id == message_id)?;
+                                build_audio_track(input, chat_jid, msg)
+                            })
+                    };
+                    if let Some((track, Some(uri), _)) = target {
+                        self.audio_pending_play = None;
+                        self.start_audio_track(track, &uri);
+                    } else if let Some((track, None, downloading)) = target
+                        && !downloading
+                    {
+                        self.audio_pending_play = Some((track.chat_jid, message_id.clone()));
+                        self.on_download_media.call(message_id);
+                    }
+                }
+            }
+            HomeMessage::AudioCycleSpeed(message_id) => {
+                self.audio_rate = chat_detail::next_playback_rate(self.audio_rate);
+                if self
+                    .active_audio
+                    .as_ref()
+                    .is_some_and(|track| track.message_id == message_id)
+                    && let Some(ref player) = self.audio_player
+                    && let Ok(session) = player.PlaybackSession()
+                {
+                    let _ = session.SetPlaybackRate(self.audio_rate);
+                }
+                self.audio_revision = self.audio_revision.wrapping_add(1);
+            }
+            HomeMessage::AudioSeek(message_id, fraction) => {
+                if self
+                    .active_audio
+                    .as_ref()
+                    .is_some_and(|track| track.message_id == message_id)
+                    && let Some(ref player) = self.audio_player
+                    && let Ok(session) = player.PlaybackSession()
+                    && let Ok(duration) = session.NaturalDuration()
+                    && duration.duration > 0
+                {
+                    let ts = TimeSpan {
+                        duration: (fraction.clamp(0.0, 1.0) * duration.duration as f64) as i64,
+                    };
+                    let _ = session.SetPosition(ts);
+                    self.audio_revision = self.audio_revision.wrapping_add(1);
+                }
+            }
+            HomeMessage::CloseAudio => self.stop_audio(),
+            HomeMessage::OpenAudioChat => {
+                if let Some(chat_jid) = self.active_audio.as_ref().map(|a| a.chat_jid.clone()) {
+                    self.selected_nav = "chats".to_string();
+                    self.selected_chat = Some(chat_jid.clone());
+                    (self.on_close_media).call(());
+                    self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
+                    self.typed_char_event = None;
+                    self.composer_focused.store(false, Ordering::Release);
+                    self.cancel_selection();
+                    (self.on_chat_selected).call(chat_jid);
+                }
+            }
             HomeMessage::DismissError => context.input().on_dismiss_error.call(()),
         }
     }
@@ -383,6 +598,48 @@ impl Component for HomeScreen {
             on_toggle: context.callback(HomeMessage::ToggleSelect),
             on_cancel: context.message(HomeMessage::CancelSelect),
             on_delete: context.callback(HomeMessage::RequestDelete),
+        };
+
+        let audio_callbacks = chat_detail::AudioCallbacks {
+            on_toggle: context.callback(HomeMessage::AudioToggle),
+            on_cycle_speed: context.callback(HomeMessage::AudioCycleSpeed),
+            on_seek: context.callback(|(id, ratio)| HomeMessage::AudioSeek(id, ratio)),
+        };
+        let active_audio_control = self.active_audio.as_ref().and_then(|track| {
+            self.audio_player
+                .clone()
+                .map(|player| chat_detail::AudioControl {
+                    message_id: track.message_id.clone(),
+                    player,
+                    revision: self.audio_revision,
+                    rate: self.audio_rate,
+                })
+        });
+        let out_of_chat_bar: Option<View> = match (&self.active_audio, &active_audio_control) {
+            (Some(track), Some(control))
+                if self.selected_nav != "chats"
+                    || self.selected_chat.as_deref() != Some(track.chat_jid.as_str()) =>
+            {
+                Some(View::component::<chat_detail::OutOfChatAudioBar>(
+                    chat_detail::OutOfChatAudioProps {
+                        chat_name: track.chat_name.clone(),
+                        avatar_uri: track.avatar_uri.clone(),
+                        is_from_me: track.is_from_me,
+                        is_ptt: track.is_ptt,
+                        duration_secs: track.duration_secs,
+                        waveform: track.waveform.clone(),
+                        control: control.clone(),
+                        panel_width: left_width,
+                        scheme,
+                        on_open_chat: context.message(HomeMessage::OpenAudioChat),
+                        on_close: context.message(HomeMessage::CloseAudio),
+                        on_toggle: audio_callbacks.on_toggle.clone(),
+                        on_cycle_speed: audio_callbacks.on_cycle_speed.clone(),
+                        on_seek: audio_callbacks.on_seek.clone(),
+                    },
+                ))
+            }
+            _ => None,
         };
 
         let messages_loaded_for_selected =
@@ -470,6 +727,8 @@ impl Component for HomeScreen {
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 true,
+                active_audio_control.as_ref(),
+                &audio_callbacks,
                 &selection,
                 scheme,
             );
@@ -480,6 +739,7 @@ impl Component for HomeScreen {
                 left_width,
                 &self.panel_probe,
                 (channel_list_panel, splitter, channel_detail),
+                out_of_chat_bar,
                 context,
             )
         } else if self.selected_nav == "chats" {
@@ -563,6 +823,8 @@ impl Component for HomeScreen {
                 self.selected_chat.as_deref().unwrap_or_default(),
                 selected_chat_saved,
                 selected_chat_admins_only,
+                active_audio_control.as_ref(),
+                &audio_callbacks,
                 &selection,
                 scheme,
             );
@@ -573,6 +835,7 @@ impl Component for HomeScreen {
                 left_width,
                 &self.panel_probe,
                 (chat_list_panel, splitter, chat_detail),
+                out_of_chat_bar,
                 context,
             )
         } else if self.selected_nav == "status" {
@@ -590,6 +853,7 @@ impl Component for HomeScreen {
                 left_width,
                 &self.panel_probe,
                 (list_panel, splitter, detail_panel),
+                out_of_chat_bar,
                 context,
             )
         } else {
@@ -829,6 +1093,7 @@ fn split_grid(
     list_width: f64,
     panel_probe: &ElementRef<ScrollView>,
     children: (View, View, View),
+    out_of_chat_audio: Option<View>,
     context: &ViewContext<HomeScreen>,
 ) -> View {
     let probe: View = ScrollView::new()
@@ -839,6 +1104,15 @@ fn split_grid(
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Top)
         .into();
+
+    let left_column: View = if let Some(bar) = out_of_chat_audio {
+        Grid::new()
+            .grid_column(0)
+            .children((children.0, bar))
+            .into()
+    } else {
+        children.0
+    };
 
     Border::new()
         .on_pointer_moved(context.callback(|info: PointerEventInfo| HomeMessage::DragMove {
@@ -853,7 +1127,7 @@ fn split_grid(
                     GridLength::Auto,
                     GridLength::STAR,
                 ])
-                .children((probe, children.0, children.2, children.1)),
+                .children((probe, left_column, children.2, children.1)),
         )
         .into()
 }

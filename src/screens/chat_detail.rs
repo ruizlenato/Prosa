@@ -14,11 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Foundation::Uri;
-use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
 use windows::core::HSTRING;
 use windows_composition::{
-    BorderMode, CompositionColor, CompositionColorBrush, Compositor, SpriteVisual, Vector2, Vector3,
+    BorderMode, CompositionColor, CompositionColorBrush, Compositor, ContainerVisual, SpriteVisual,
+    Vector2, Vector3,
 };
 use windows_reactor::*;
 
@@ -1081,6 +1081,7 @@ fn to_comp_color(color: Color) -> CompositionColor {
 #[derive(Clone)]
 struct AudioWaveformProps {
     msg_id: String,
+    width: f64,
     bars: Vec<f64>,
     progress: f64,
     active_color: Color,
@@ -1095,6 +1096,7 @@ fn active_bars(progress: f64, count: usize) -> usize {
 impl PartialEq for AudioWaveformProps {
     fn eq(&self, other: &Self) -> bool {
         self.msg_id == other.msg_id
+            && (self.width - other.width).abs() < 0.5
             && self.bars == other.bars
             && active_bars(self.progress, self.bars.len()) == active_bars(other.progress, other.bars.len())
             && self.active_color == other.active_color
@@ -1110,10 +1112,12 @@ enum AudioWaveformMessage {
 struct AudioWaveform {
     host_ref: ElementRef<Grid>,
     _host_observation: ElementObservation,
+    width: f64,
     bars: Vec<f64>,
     progress: f64,
     active_color: Color,
     inactive_color: Color,
+    root_visual: Option<ContainerVisual>,
     active_brush: Option<CompositionColorBrush>,
     inactive_brush: Option<CompositionColorBrush>,
     bar_visuals: Vec<SpriteVisual>,
@@ -1139,13 +1143,16 @@ impl AudioWaveform {
     }
 
     fn layout_bars(&self) {
+        if let Some(ref root) = self.root_visual {
+            root.set_size(self.width as f32, AUDIO_WAVE_HEIGHT as f32);
+        }
         let count = self.bar_visuals.len();
         if count == 0 {
             return;
         }
         let bar_w = 3.0_f32;
         let gap = if count > 1 {
-            ((AUDIO_WAVE_WIDTH as f32) - bar_w * (count as f32)) / ((count - 1) as f32)
+            (((self.width as f32) - bar_w * (count as f32)) / ((count - 1) as f32)).max(0.0)
         } else {
             0.0
         };
@@ -1172,10 +1179,12 @@ impl Component for AudioWaveform {
         Self {
             host_ref,
             _host_observation: host_observation,
+            width: input.width,
             bars: input.bars.clone(),
             progress: input.progress,
             active_color: input.active_color,
             inactive_color: input.inactive_color,
+            root_visual: None,
             active_brush: None,
             inactive_brush: None,
             bar_visuals: Vec::new(),
@@ -1195,9 +1204,15 @@ impl Component for AudioWaveform {
                 brush.set_color(to_comp_color(input.inactive_color));
             }
         }
+        let width_changed = (self.width - input.width).abs() >= 0.5;
         let bars_changed = self.bars != input.bars;
+        if width_changed {
+            self.width = input.width;
+        }
         if bars_changed {
             self.bars = input.bars.clone();
+        }
+        if width_changed || bars_changed {
             self.layout_bars();
         }
         let previous = std::mem::replace(&mut self.progress, input.progress);
@@ -1213,7 +1228,7 @@ impl Component for AudioWaveform {
             return;
         };
         let root = comp.create_container_visual();
-        root.set_size(AUDIO_WAVE_WIDTH as f32, AUDIO_WAVE_HEIGHT as f32);
+        root.set_size(self.width as f32, AUDIO_WAVE_HEIGHT as f32);
 
         let active_brush = comp.create_color_brush(to_comp_color(self.active_color));
         let inactive_brush = comp.create_color_brush(to_comp_color(self.inactive_color));
@@ -1224,6 +1239,8 @@ impl Component for AudioWaveform {
             root.children().insert_at_top(&sprite);
             self.bar_visuals.push(sprite);
         }
+        let host_visual = root.host_visual();
+        self.root_visual = Some(root);
         self.active_brush = Some(active_brush);
         self.inactive_brush = Some(inactive_brush);
         self.layout_bars();
@@ -1231,26 +1248,27 @@ impl Component for AudioWaveform {
 
         let _ = self
             .host_ref
-            .request_set_child_visual(Some(root.host_visual()), |_| {});
+            .request_set_child_visual(Some(host_visual), |_| {});
     }
 
     fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
         let on_seek = input.on_seek.clone();
         let msg_id = input.msg_id.clone();
+        let width = input.width;
         Border::new()
-            .width(AUDIO_WAVE_WIDTH)
+            .width(width)
             .height(AUDIO_WAVE_HEIGHT)
             .background(Color::transparent())
             .on_pointer_pressed(move |info: PointerEventInfo| {
-                if is_primary_press(&info) {
-                    let ratio = (info.x / AUDIO_WAVE_WIDTH).clamp(0.0, 1.0);
+                if is_primary_press(&info) && width > 0.0 {
+                    let ratio = (info.x / width).clamp(0.0, 1.0);
                     on_seek.call((msg_id.clone(), ratio));
                 }
             })
             .content(
                 Grid::new()
                     .element_ref(&self.host_ref)
-                    .width(AUDIO_WAVE_WIDTH)
+                    .width(width)
                     .height(AUDIO_WAVE_HEIGHT),
             )
             .into()
@@ -1276,7 +1294,7 @@ fn format_playback_rate(rate: f64) -> &'static str {
     }
 }
 
-fn next_playback_rate(rate: f64) -> f64 {
+pub(crate) fn next_playback_rate(rate: f64) -> f64 {
     if (rate - 1.0).abs() < 0.05 {
         1.5
     } else if (rate - 1.5).abs() < 0.05 {
@@ -1506,6 +1524,7 @@ fn build_audio_bubble(
     let bars = resample_waveform(att.waveform.as_deref(), AUDIO_WAVE_BARS);
     let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
         msg_id: msg.id.clone(),
+        width: AUDIO_WAVE_WIDTH,
         bars,
         progress,
         active_color: accent,
@@ -2129,6 +2148,8 @@ struct MessageListProps {
     on_download_media: Callback<String>,
     on_open_media: Callback<String>,
     on_reply: Callback<QuotedMessage>,
+    active_audio: Option<AudioControl>,
+    audio_callbacks: AudioCallbacks,
     selection: MessageSelection,
     scheme: ColorScheme,
 }
@@ -2149,6 +2170,7 @@ impl PartialEq for MessageListProps {
             && self.jump_request == other.jump_request
             && self.typing == other.typing
             && self.can_reply == other.can_reply
+            && self.active_audio == other.active_audio
             && self.selection == other.selection
             && self.scheme == other.scheme
     }
@@ -2172,9 +2194,6 @@ enum MessageListMessage {
     StartSelect(String),
     ToggleSelect(String),
     DeleteMessage(String),
-    AudioToggle(String),
-    AudioCycleSpeed(String),
-    AudioSeek(String, f64),
     ClearHighlight,
 }
 
@@ -2267,21 +2286,395 @@ impl PartialEq for MessageRowProps {
 }
 
 #[derive(Clone, PartialEq)]
-struct AudioControl {
-    player: MediaPlayer,
-    revision: u64,
-    rate: f64,
+pub struct AudioControl {
+    pub message_id: String,
+    pub player: MediaPlayer,
+    pub revision: u64,
+    pub rate: f64,
 }
 
-fn audio_running(state: MediaPlaybackState) -> bool {
+#[derive(Clone)]
+pub struct AudioCallbacks {
+    pub on_toggle: Callback<String>,
+    pub on_cycle_speed: Callback<String>,
+    pub on_seek: Callback<(String, f64)>,
+}
+
+pub(crate) fn audio_running(state: MediaPlaybackState) -> bool {
     matches!(
         state,
         MediaPlaybackState::Playing | MediaPlaybackState::Opening | MediaPlaybackState::Buffering
     )
 }
 
-fn audio_seconds(time: TimeSpan) -> f64 {
+pub(crate) fn audio_seconds(time: TimeSpan) -> f64 {
     time.duration.max(0) as f64 / 10_000_000.0
+}
+
+#[derive(Clone)]
+pub struct OutOfChatAudioProps {
+    pub chat_name: String,
+    pub avatar_uri: Option<String>,
+    pub is_from_me: bool,
+    pub is_ptt: bool,
+    pub duration_secs: u32,
+    pub waveform: Option<Vec<u8>>,
+    pub control: AudioControl,
+    pub panel_width: f64,
+    pub scheme: ColorScheme,
+    pub on_open_chat: Callback<()>,
+    pub on_close: Callback<()>,
+    pub on_toggle: Callback<String>,
+    pub on_cycle_speed: Callback<String>,
+    pub on_seek: Callback<(String, f64)>,
+}
+
+impl PartialEq for OutOfChatAudioProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.chat_name == other.chat_name
+            && self.avatar_uri == other.avatar_uri
+            && self.is_from_me == other.is_from_me
+            && self.is_ptt == other.is_ptt
+            && self.duration_secs == other.duration_secs
+            && self.waveform == other.waveform
+            && self.control == other.control
+            && (self.panel_width - other.panel_width).abs() < 0.5
+            && self.scheme == other.scheme
+    }
+}
+
+pub struct OutOfChatAudioBar {
+    playback: Option<AudioPlaybackView>,
+    audio_timer: Option<ComponentTimer>,
+    last_message_id: String,
+    was_playing: bool,
+}
+
+impl OutOfChatAudioBar {
+    fn sync_audio(
+        &mut self,
+        input: &OutOfChatAudioProps,
+        context: &ComponentContext<Self>,
+        command: bool,
+    ) {
+        self.audio_timer = None;
+        self.playback = None;
+        if self.last_message_id != input.control.message_id {
+            self.last_message_id = input.control.message_id.clone();
+            self.was_playing = false;
+        }
+        let Ok(session) = input.control.player.PlaybackSession() else {
+            self.was_playing = false;
+            return;
+        };
+        let is_playing = session.PlaybackState().is_ok_and(audio_running);
+        let mut position_secs = session.Position().map(audio_seconds).unwrap_or_default();
+        let duration_secs = session.NaturalDuration().map(audio_seconds).unwrap_or_default();
+        if self.was_playing
+            && !is_playing
+            && duration_secs > 0.0
+            && position_secs >= duration_secs - 0.35
+        {
+            self.was_playing = false;
+            input.on_close.call(());
+            return;
+        }
+        self.was_playing = is_playing;
+        if is_playing || command {
+            self.audio_timer = Some(context.set_timeout(Duration::from_millis(200), ()));
+        } else if duration_secs > 0.0 && position_secs >= duration_secs - 0.35 {
+            position_secs = 0.0;
+        }
+        self.playback = Some(AudioPlaybackView {
+            is_active: true,
+            is_playing,
+            position_secs,
+            duration_secs,
+            rate: input.control.rate,
+        });
+    }
+}
+
+impl Component for OutOfChatAudioBar {
+    type Input = OutOfChatAudioProps;
+    type Message = ();
+
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let mut bar = Self {
+            playback: None,
+            audio_timer: None,
+            last_message_id: input.control.message_id.clone(),
+            was_playing: false,
+        };
+        bar.sync_audio(input, context, true);
+        bar
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        self.sync_audio(input, context, true);
+    }
+
+    fn update(&mut self, (): (), context: &ComponentContext<Self>) {
+        self.sync_audio(context.input(), context, false);
+    }
+
+    fn view(&self, input: &Self::Input, _context: &mut ViewContext<Self>) -> View {
+        let scheme = input.scheme;
+        let playback = self.playback.clone().unwrap_or(AudioPlaybackView {
+            is_active: true,
+            is_playing: false,
+            position_secs: 0.0,
+            duration_secs: f64::from(input.duration_secs),
+            rate: input.control.rate,
+        });
+        let accent = audio_accent_color(input.is_from_me, scheme);
+        let total_secs = if playback.duration_secs > 0.0 {
+            playback.duration_secs
+        } else {
+            f64::from(input.duration_secs)
+        };
+        let progress = if total_secs > 0.0 {
+            (playback.position_secs / total_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (border_color, header_bg, body_bg) = match scheme {
+            ColorScheme::Light => (
+                Color::argb(0x1F, 0x00, 0x00, 0x00),
+                Color::rgb(0xF3, 0xF3, 0xF3),
+                Color::rgb(0xFF, 0xFF, 0xFF),
+            ),
+            ColorScheme::Dark => (
+                Color::argb(0x28, 0xFF, 0xFF, 0xFF),
+                Color::rgb(0x20, 0x20, 0x20),
+                Color::rgb(0x2C, 0x2C, 0x2C),
+            ),
+        };
+        let default_avatar = crate::components::assets::default_avatar_uri();
+        let msg_id = input.control.message_id.clone();
+
+        let on_open_chat = input.on_open_chat.clone();
+        let on_close = input.on_close.clone();
+        let header_row = Border::new()
+            .grid_row(0)
+            .background(header_bg)
+            .corner_radius(CornerRadius::new(5.0, 5.0, 0.0, 0.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Pixel(32.0)])
+                    .children((
+                        Border::new()
+                            .grid_column(0)
+                            .background(Color::transparent())
+                            .on_pointer_pressed(move |info: PointerEventInfo| {
+                                if is_primary_press(&info) {
+                                    on_open_chat.call(());
+                                }
+                            })
+                            .content(
+                                TextBlock::new()
+                                    .text(&input.chat_name)
+                                    .font_size(12.0)
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .foreground(secondary_text(scheme))
+                                    .margin(Thickness::new(10.0, 0.0, 4.0, 0.0))
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .text_wrapping(TextWrapping::NoWrap)
+                                    .max_lines(1)
+                                    .text_trimming(TextTrimming::CharacterEllipsis),
+                            ),
+                        Border::new()
+                            .grid_column(1)
+                            .width(28.0)
+                            .height(24.0)
+                            .corner_radius(4.0)
+                            .background(Color::transparent())
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_pointer_pressed(move |info: PointerEventInfo| {
+                                if is_primary_press(&info) {
+                                    on_close.call(());
+                                }
+                            })
+                            .content(
+                                FontIcon::new()
+                                    .glyph("\u{E711}")
+                                    .font_size(10.0)
+                                    .foreground(secondary_text(scheme))
+                                    .horizontal_alignment(HorizontalAlignment::Center)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            ),
+                    )),
+            );
+
+        let leading_slot: View = if playback.is_playing {
+            let on_speed = input.on_cycle_speed.clone();
+            let speed_msg_id = msg_id.clone();
+            let pill_bg = match scheme {
+                ColorScheme::Light => Color::argb(0xCC, 0x54, 0x65, 0x6F),
+                ColorScheme::Dark => Color::argb(0xCC, 0x24, 0x35, 0x3F),
+            };
+            Border::new()
+                .width(40.0)
+                .height(28.0)
+                .corner_radius(14.0)
+                .background(pill_bg)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .on_pointer_pressed(move |info: PointerEventInfo| {
+                    if is_primary_press(&info) {
+                        on_speed.call(speed_msg_id.clone());
+                    }
+                })
+                .content(
+                    TextBlock::new()
+                        .text(format_playback_rate(playback.rate))
+                        .font_size(12.0)
+                        .font_weight(FontWeight::BOLD)
+                        .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into()
+        } else if input.is_ptt {
+            let avatar_uri = input.avatar_uri.as_deref().unwrap_or(default_avatar);
+            let mic_badge = Border::new()
+                .width(16.0)
+                .height(16.0)
+                .corner_radius(8.0)
+                .background(body_bg)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .content(
+                    FontIcon::new()
+                        .glyph("\u{E720}")
+                        .font_size(9.5)
+                        .foreground(accent)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                );
+            Grid::new()
+                .width(40.0)
+                .height(40.0)
+                .children((
+                    Border::new()
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(avatar_placeholder(avatar_uri, 36.0, 18.0, scheme)),
+                    mic_badge,
+                ))
+                .into()
+        } else {
+            Border::new()
+                .width(36.0)
+                .height(36.0)
+                .corner_radius(18.0)
+                .background(accent)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(
+                    FontIcon::new()
+                        .glyph("\u{E8D6}")
+                        .font_size(15.0)
+                        .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into()
+        };
+
+        let on_toggle = input.on_toggle.clone();
+        let toggle_msg_id = msg_id.clone();
+        let play_btn = Border::new()
+            .grid_column(1)
+            .width(32.0)
+            .height(32.0)
+            .corner_radius(16.0)
+            .background(Color::transparent())
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_pointer_pressed(move |info: PointerEventInfo| {
+                if is_primary_press(&info) {
+                    on_toggle.call(toggle_msg_id.clone());
+                }
+            })
+            .content(
+                FontIcon::new()
+                    .glyph(if playback.is_playing {
+                        "\u{E769}"
+                    } else {
+                        "\u{E768}"
+                    })
+                    .font_size(15.0)
+                    .foreground(ThemeBrush::PrimaryText)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+
+        let inactive_bar = match scheme {
+            ColorScheme::Light => Color::argb(0x4D, 0x00, 0x00, 0x00),
+            ColorScheme::Dark => Color::argb(0x4D, 0xFF, 0xFF, 0xFF),
+        };
+        let wave_width = (input.panel_width - 122.0).clamp(100.0, 220.0);
+        let bars = resample_waveform(input.waveform.as_deref(), AUDIO_WAVE_BARS);
+        let wave_view = View::component::<AudioWaveform>(AudioWaveformProps {
+            msg_id,
+            width: wave_width,
+            bars,
+            progress,
+            active_color: accent,
+            inactive_color: inactive_bar,
+            on_seek: input.on_seek.clone(),
+        });
+
+        let shown_secs = if playback.is_playing || playback.position_secs > 0.5 {
+            playback.position_secs.round().max(0.0) as u32
+        } else {
+            total_secs.round().max(0.0) as u32
+        };
+        let duration_el = TextBlock::new()
+            .text(&format_duration(shown_secs))
+            .font_size(11.0)
+            .foreground(secondary_text(scheme));
+
+        let body_row = Border::new()
+            .grid_row(1)
+            .background(body_bg)
+            .corner_radius(CornerRadius::new(0.0, 0.0, 5.0, 5.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                    .children((
+                        Border::new()
+                            .grid_column(0)
+                            .width(44.0)
+                            .height(44.0)
+                            .margin(Thickness::new(8.0, 0.0, 2.0, 0.0))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(leading_slot),
+                        play_btn,
+                        StackPanel::new()
+                            .grid_column(2)
+                            .spacing(2.0)
+                            .margin(Thickness::new(4.0, 0.0, 10.0, 0.0))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((wave_view, duration_el)),
+                    )),
+            );
+
+        Border::new()
+            .height(90.0)
+            .margin(Thickness::new(5.0, 5.0, 5.0, 5.0))
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .border_brush(border_color)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(6.0)
+            .content(
+                Grid::new()
+                    .rows([GridLength::Pixel(30.0), GridLength::Pixel(60.0)])
+                    .children((header_row, body_row)),
+            )
+            .into()
+    }
 }
 
 struct MessageRow {
@@ -2800,52 +3193,9 @@ struct MessageList {
     last_message_count: usize,
     highlighted_id: Option<String>,
     _highlight_timer: Option<ComponentTimer>,
-    audio_player: Option<MediaPlayer>,
-    audio_playing_id: Option<String>,
-    audio_revision: u64,
-    audio_rate: f64,
-    audio_pending_play_id: Option<String>,
-}
-
-impl Drop for MessageList {
-    fn drop(&mut self) {
-        if let Some(ref player) = self.audio_player {
-            let _ = player.Pause();
-        }
-    }
 }
 
 impl MessageList {
-    fn stop_audio(&mut self) {
-        if let Some(ref player) = self.audio_player {
-            let _ = player.Pause();
-        }
-        self.audio_playing_id = None;
-        self.audio_pending_play_id = None;
-    }
-
-    fn start_audio_uri(&mut self, id: &str, uri: &str) {
-        if self.audio_player.is_none() {
-            self.audio_player = MediaPlayer::new().ok();
-        }
-        let Some(ref player) = self.audio_player else {
-            return;
-        };
-        let Ok(win_uri) = Uri::CreateUri(&HSTRING::from(uri)) else {
-            return;
-        };
-        let Ok(source) = MediaSource::CreateFromUri(&win_uri) else {
-            return;
-        };
-        if player.SetSource(&source).is_ok() {
-            if let Ok(session) = player.PlaybackSession() {
-                let _ = session.SetPlaybackRate(self.audio_rate);
-            }
-            let _ = player.Play();
-            self.audio_playing_id = Some(id.to_string());
-            self.audio_revision = self.audio_revision.wrapping_add(1);
-        }
-    }
 
     fn try_scroll_to_latest(&mut self) {
         if !self.pending_open
@@ -3116,11 +3466,6 @@ impl Component for MessageList {
             last_message_count: input.messages.len(),
             highlighted_id: None,
             _highlight_timer: None,
-            audio_player: None,
-            audio_playing_id: None,
-            audio_revision: 0,
-            audio_rate: 1.0,
-            audio_pending_play_id: None,
         }
     }
 
@@ -3151,29 +3496,6 @@ impl Component for MessageList {
             self.highlighted_id = None;
             self._highlight_timer = None;
             self.last_message_count = input.messages.len();
-            self.stop_audio();
-        }
-        if let Some(pending_id) = self.audio_pending_play_id.clone()
-            && let Some(uri) = input
-                .messages
-                .iter()
-                .find(|m| m.id == pending_id)
-                .and_then(|m| {
-                    let att = m.media.as_ref()?;
-                    if att.is_audio {
-                        att.uri.as_deref()
-                    } else {
-                        None
-                    }
-                })
-        {
-            self.audio_pending_play_id = None;
-            self.start_audio_uri(&pending_id, uri);
-        }
-        if let Some(playing_id) = self.audio_playing_id.clone()
-            && !input.messages.iter().any(|m| m.id == playing_id)
-        {
-            self.stop_audio();
         }
         if self.open_generation != input.open_generation {
             chat_or_gen_changed = true;
@@ -3392,66 +3714,6 @@ impl Component for MessageList {
             MessageListMessage::DeleteMessage(message_id) => {
                 context.input().selection.on_delete.call(vec![message_id]);
             }
-            MessageListMessage::AudioToggle(message_id) => {
-                if self.audio_playing_id.as_deref() == Some(message_id.as_str()) {
-                    if let Some(ref player) = self.audio_player
-                        && let Ok(session) = player.PlaybackSession()
-                    {
-                        if session.PlaybackState().is_ok_and(audio_running) {
-                            let _ = player.Pause();
-                        } else {
-                            let _ = session.SetPlaybackRate(self.audio_rate);
-                            let _ = player.Play();
-                        }
-                        self.audio_revision = self.audio_revision.wrapping_add(1);
-                    }
-                } else {
-                    let target = context
-                        .input()
-                        .messages
-                        .iter()
-                        .find(|m| m.id == message_id)
-                        .and_then(|m| {
-                            let att = m.media.as_ref()?;
-                            if !att.is_audio || att.is_view_once {
-                                return None;
-                            }
-                            Some((att.uri.as_deref(), att.downloading))
-                        });
-                    if let Some((Some(uri), _)) = target {
-                        self.audio_pending_play_id = None;
-                        self.start_audio_uri(&message_id, uri);
-                    } else if let Some((None, downloading)) = target
-                        && !downloading
-                    {
-                        self.audio_pending_play_id = Some(message_id.clone());
-                        context.input().on_download_media.call(message_id);
-                    }
-                }
-            }
-            MessageListMessage::AudioCycleSpeed(message_id) => {
-                self.audio_rate = next_playback_rate(self.audio_rate);
-                if self.audio_playing_id.as_deref() == Some(message_id.as_str())
-                    && let Some(ref player) = self.audio_player
-                    && let Ok(session) = player.PlaybackSession()
-                {
-                    let _ = session.SetPlaybackRate(self.audio_rate);
-                }
-            }
-            MessageListMessage::AudioSeek(message_id, fraction) => {
-                if self.audio_playing_id.as_deref() == Some(message_id.as_str())
-                    && let Some(ref player) = self.audio_player
-                    && let Ok(session) = player.PlaybackSession()
-                    && let Ok(duration) = session.NaturalDuration()
-                    && duration.duration > 0
-                {
-                    let ts = TimeSpan {
-                        duration: (fraction.clamp(0.0, 1.0) * duration.duration as f64) as i64,
-                    };
-                    let _ = session.SetPosition(ts);
-                    self.audio_revision = self.audio_revision.wrapping_add(1);
-                }
-            }
             MessageListMessage::ClearHighlight => {
                 self.highlighted_id = None;
                 self._highlight_timer = None;
@@ -3585,10 +3847,9 @@ impl Component for MessageList {
                     .callback(|(jid, target_id)| MessageListMessage::JumpToQuote(jid, target_id)),
                 on_download_media: context.callback(MessageListMessage::DownloadMedia),
                 on_open_media: context.callback(MessageListMessage::OpenMedia),
-                on_audio_toggle: context.callback(MessageListMessage::AudioToggle),
-                on_audio_cycle_speed: context.callback(MessageListMessage::AudioCycleSpeed),
-                on_audio_seek: context
-                    .callback(|(id, ratio)| MessageListMessage::AudioSeek(id, ratio)),
+                on_audio_toggle: input.audio_callbacks.on_toggle.clone(),
+                on_audio_cycle_speed: input.audio_callbacks.on_cycle_speed.clone(),
+                on_audio_seek: input.audio_callbacks.on_seek.clone(),
                 on_reply: context.callback(MessageListMessage::Reply),
                 on_start_select: context.callback(MessageListMessage::StartSelect),
                 on_toggle_select: context.callback(MessageListMessage::ToggleSelect),
@@ -3641,17 +3902,11 @@ impl Component for MessageList {
                 let bubble_max_width = if msg.is_from_me { normal_width } else { incoming_width };
                 let is_audio_msg = !msg.is_deleted
                     && msg.media.as_ref().is_some_and(|att| att.is_audio);
-                let audio_playback = if is_audio_msg
-                    && self.audio_playing_id.as_deref() == Some(msg.id.as_str())
-                {
-                    self.audio_player.clone().map(|player| AudioControl {
-                        player,
-                        revision: self.audio_revision,
-                        rate: self.audio_rate,
-                    })
-                } else {
-                    None
-                };
+                let audio_playback = input
+                    .active_audio
+                    .as_ref()
+                    .filter(|control| is_audio_msg && control.message_id == msg.id)
+                    .cloned();
 
                 bubbles.push(KeyedView::new(
                     msg.id.clone(),
@@ -4090,6 +4345,8 @@ pub fn chat_detail(
     chat_jid: &str,
     contact_saved: bool,
     admins_only: bool,
+    active_audio: Option<&AudioControl>,
+    audio_callbacks: &AudioCallbacks,
     selection: &MessageSelection,
     scheme: ColorScheme,
 ) -> View {
@@ -4169,6 +4426,8 @@ pub fn chat_detail(
             on_download_media: on_download_media.clone(),
             on_open_media: on_open_media.clone(),
             on_reply: on_reply.clone(),
+            active_audio: active_audio.cloned(),
+            audio_callbacks: audio_callbacks.clone(),
             selection: selection.clone(),
             scheme,
         });
