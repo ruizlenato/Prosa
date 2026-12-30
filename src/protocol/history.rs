@@ -77,6 +77,7 @@ pub struct ParsedHistoryMessage {
     pub verified_biz_name: Option<String>,
     pub is_delivered: bool,
     pub is_read: bool,
+    pub is_played: bool,
     pub user_receipts: Vec<(String, bool, bool)>,
     pub reactions: Vec<(String, String, i64)>,
     pub quoted: Option<ParsedQuote>,
@@ -744,6 +745,11 @@ pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
             let is_from_me = wmi.key.from_me.unwrap_or(false);
             let (is_delivered, is_read) =
                 outgoing_delivery_state(is_from_me, is_group, wmi.status, &wmi.user_receipt);
+            let is_played = matches!(wmi.status, Some(web_message_info::Status::Played))
+                || wmi
+                    .user_receipt
+                    .iter()
+                    .any(|r| r.played_timestamp.is_some_and(|t| t > 0));
             let user_receipts = if is_from_me && is_group {
                 wmi.user_receipt
                     .iter()
@@ -833,6 +839,7 @@ pub fn parse_history_sync(history: HistorySync) -> ParsedHistoryChunk {
                 verified_biz_name,
                 is_delivered,
                 is_read,
+                is_played,
                 user_receipts,
                 reactions,
                 quoted,

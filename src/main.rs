@@ -46,6 +46,7 @@ enum Message {
     LoadOlder(String),
     JumpToMessage(String, String),
     DownloadMedia(String),
+    MarkAudioPlayed(String, String, String),
     SendText(String, String, Option<QuotedMessage>),
     DeleteMessages(String, Vec<MessageDeleteTarget>, bool),
     DismissError,
@@ -420,6 +421,13 @@ impl Component for ProsaApp {
             Message::DownloadMedia(message_id) => {
                 self.backend.send(Command::DownloadMedia { message_id });
             }
+            Message::MarkAudioPlayed(chat_jid, message_id, sender_jid) => {
+                self.backend.send(Command::MarkAudioPlayed {
+                    chat_jid,
+                    message_id,
+                    sender_jid,
+                });
+            }
             Message::SendText(jid, text, reply_to) => {
                 self.backend.send(Command::SendText {
                     jid,
@@ -555,6 +563,9 @@ impl Component for ProsaApp {
                 let older_cb = context.callback(Message::LoadOlder);
                 let jump_cb = context.callback(|(jid, target_id)| Message::JumpToMessage(jid, target_id));
                 let download_cb = context.callback(Message::DownloadMedia);
+                let mark_audio_played_cb = context.callback(|(chat_jid, message_id, sender_jid)| {
+                    Message::MarkAudioPlayed(chat_jid, message_id, sender_jid)
+                });
                 let send_text_cb = context
                     .callback(|(jid, text, reply_to)| Message::SendText(jid, text, reply_to));
                 let ratio_cb = context.callback(Message::LeftPanelRatioChanged);
@@ -586,6 +597,7 @@ impl Component for ProsaApp {
                     on_load_older: older_cb,
                     on_jump_to_message: jump_cb,
                     on_download_media: download_cb,
+                    on_mark_audio_played: mark_audio_played_cb,
                     on_send_text: send_text_cb,
                     on_delete_messages: delete_cb,
                     on_dismiss_error: dismiss_error_cb,

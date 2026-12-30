@@ -366,6 +366,11 @@ pub enum Command {
     },
     DownloadMedia { message_id: String },
     DownloadStatusMedia { status_id: String },
+    MarkAudioPlayed {
+        chat_jid: String,
+        message_id: String,
+        sender_jid: String,
+    },
     MarkStatusViewed {
         status_id: String,
         sender_jid: String,
@@ -904,6 +909,52 @@ impl Worker {
                         Command::DownloadStatusMedia { status_id } => {
                             self.media.enqueue_priority(&status_id);
                             self.pump_media();
+                        }
+                        Command::MarkAudioPlayed {
+                            chat_jid,
+                            message_id,
+                            sender_jid,
+                        } => {
+                            let canonical = self.lid_dir.canonical_str(&chat_jid);
+                            let changed = self
+                                .store
+                                .as_ref()
+                                .and_then(|s| s.mark_message_played(&message_id).ok())
+                                .unwrap_or(false);
+                            if changed
+                                && self.open_chat.as_ref().is_some_and(|open| {
+                                    self.lid_dir.canonical_str(&open.jid) == canonical
+                                })
+                            {
+                                self.open_chat_dirty = true;
+                            }
+                            if self.connected
+                                && let Some(client) = self.client.clone()
+                                && let Ok(chat) = canonical.parse::<Jid>()
+                            {
+                                let sender = if canonical.ends_with("@g.us")
+                                    && !sender_jid.is_empty()
+                                {
+                                    sender_jid.parse::<Jid>().ok()
+                                } else {
+                                    None
+                                };
+                                tokio::spawn(async move {
+                                    if let Err(err) = client
+                                        .mark_as_played(
+                                            &chat,
+                                            sender.as_ref(),
+                                            &[message_id.as_str()],
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            reason = %protocol_summary(&err.to_string()),
+                                            "Failed to send audio played receipt"
+                                        );
+                                    }
+                                });
+                            }
                         }
                         Command::MarkStatusViewed {
                             status_id,
@@ -1950,6 +2001,7 @@ impl Worker {
                 is_from_me: info.source.is_from_me,
                 is_delivered: false,
                 is_read: false,
+                is_played: false,
                 text_content,
                 message_type: kind_str.clone(),
                 media_type: kind_str,
@@ -2311,8 +2363,10 @@ impl Worker {
 
         match receipt.r#type {
             ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
+                let is_played = matches!(receipt.r#type, ReceiptType::PlayedSelf);
                 let through_ms = receipt.timestamp.as_millis();
                 let mut status_updated = false;
+                let mut audio_updated = false;
                 if let Some(ref store) = self.store {
                     let _ = store.mark_read_through(&chat_jid, through_ms);
                     for msg_id in &receipt.message_ids {
@@ -2320,15 +2374,27 @@ impl Worker {
                         if store.mark_status_viewed(&id).unwrap_or(false) {
                             status_updated = true;
                         }
+                        if is_played && store.mark_message_played(&id).unwrap_or(false) {
+                            audio_updated = true;
+                        }
                     }
                 }
                 if status_updated {
                     self.statuses_dirty = true;
                 }
+                if audio_updated
+                    && self
+                        .open_chat
+                        .as_ref()
+                        .is_some_and(|open| self.lid_dir.canonical_str(&open.jid) == chat_jid)
+                {
+                    self.open_chat_dirty = true;
+                }
                 self.pending_read_sync.remove(&chat_jid);
                 self.chats_dirty = true;
             }
             ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played => {
+                let is_played = matches!(receipt.r#type, ReceiptType::Played);
                 let is_read = matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played);
                 let is_delivered = is_read || matches!(receipt.r#type, ReceiptType::Delivered);
                 if chat_jid.ends_with("@g.us") {
@@ -2354,6 +2420,9 @@ impl Worker {
                                         )
                                         .unwrap_or(false)
                                     {
+                                        any_updated = true;
+                                    }
+                                    if is_played && store.mark_message_played(&id).unwrap_or(false) {
                                         any_updated = true;
                                     }
                                 }
@@ -2397,6 +2466,9 @@ impl Worker {
                                     is_delivered,
                                     is_read,
                                 ),
+                            }
+                            if is_played && store.mark_message_played(&id).unwrap_or(false) {
+                                any_updated = true;
                             }
                         }
                         any_updated
@@ -2684,6 +2756,7 @@ impl Worker {
                         is_from_me: msg.is_from_me,
                         is_delivered: msg.is_delivered,
                         is_read: msg.is_read,
+                        is_played: msg.is_played,
                         text_content: msg.text_content,
                         message_type: kind_str.clone(),
                         media_type: kind_str,
@@ -3861,6 +3934,7 @@ impl Worker {
             is_from_me: true,
             is_delivered: false,
             is_read: false,
+            is_played: false,
             text_content: Some(crate::safety::sanitize_message_text(&text)),
             message_type: "text".to_string(),
             media_type: "text".to_string(),

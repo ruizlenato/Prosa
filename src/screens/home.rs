@@ -47,6 +47,7 @@ pub struct HomeProps {
     pub on_load_older: Callback<String>,
     pub on_jump_to_message: Callback<(String, String)>,
     pub on_download_media: Callback<String>,
+    pub on_mark_audio_played: Callback<(String, String, String)>,
     pub on_send_text: Callback<(String, String, Option<QuotedMessage>)>,
     pub on_delete_messages: Callback<(String, Vec<MessageDeleteTarget>, bool)>,
     pub on_dismiss_error: Callback<()>,
@@ -115,8 +116,10 @@ struct ActiveAudioTrack {
     chat_jid: String,
     chat_name: String,
     message_id: String,
+    sender_jid: String,
     avatar_uri: Option<String>,
     is_from_me: bool,
+    is_played: bool,
     is_ptt: bool,
     duration_secs: u32,
     waveform: Option<Vec<u8>>,
@@ -143,6 +146,7 @@ pub struct HomeScreen {
     delete_request: Option<Vec<String>>,
     on_chat_selected: Callback<String>,
     on_download_media: Callback<String>,
+    on_mark_audio_played: Callback<(String, String, String)>,
     on_left_panel_ratio_changed: Callback<f64>,
     on_open_media: Callback<String>,
     on_close_media: Callback<()>,
@@ -188,8 +192,10 @@ fn build_audio_track(
         chat_jid: chat_jid.to_string(),
         chat_name,
         message_id: msg.id.clone(),
+        sender_jid: msg.sender_jid.clone(),
         avatar_uri,
         is_from_me: msg.is_from_me,
+        is_played: msg.is_played,
         is_ptt: att.is_ptt,
         duration_secs: att.duration_secs.unwrap_or(0),
         waveform: att.waveform.clone(),
@@ -214,7 +220,7 @@ impl HomeScreen {
         self.audio_revision = self.audio_revision.wrapping_add(1);
     }
 
-    fn start_audio_track(&mut self, track: ActiveAudioTrack, uri: &str) {
+    fn start_audio_track(&mut self, mut track: ActiveAudioTrack, uri: &str) {
         if self.audio_player.is_none() {
             self.audio_player = MediaPlayer::new().ok();
         }
@@ -231,7 +237,14 @@ impl HomeScreen {
             if let Ok(session) = player.PlaybackSession() {
                 let _ = session.SetPlaybackRate(self.audio_rate);
             }
-            let _ = player.Play();
+            if player.Play().is_ok() && !track.is_from_me && !track.is_played {
+                track.is_played = true;
+                self.on_mark_audio_played.call((
+                    track.chat_jid.clone(),
+                    track.message_id.clone(),
+                    track.sender_jid.clone(),
+                ));
+            }
             self.active_audio = Some(track);
             self.audio_revision = self.audio_revision.wrapping_add(1);
         }
@@ -267,6 +280,7 @@ impl Component for HomeScreen {
             delete_request: None,
             on_chat_selected: input.on_chat_selected.clone(),
             on_download_media: input.on_download_media.clone(),
+            on_mark_audio_played: input.on_mark_audio_played.clone(),
             on_left_panel_ratio_changed: input.on_left_panel_ratio_changed.clone(),
             on_open_media: input.on_open_media.clone(),
             on_close_media: input.on_close_media.clone(),
@@ -282,6 +296,7 @@ impl Component for HomeScreen {
     fn input_changed(&mut self, input: &Self::Input, _context: &ComponentContext<Self>) {
         self.on_chat_selected = input.on_chat_selected.clone();
         self.on_download_media = input.on_download_media.clone();
+        self.on_mark_audio_played = input.on_mark_audio_played.clone();
         self.on_left_panel_ratio_changed = input.on_left_panel_ratio_changed.clone();
         self.on_open_media = input.on_open_media.clone();
         self.on_close_media = input.on_close_media.clone();
@@ -636,6 +651,7 @@ impl Component for HomeScreen {
                         chat_name: track.chat_name.clone(),
                         avatar_uri: track.avatar_uri.clone(),
                         is_from_me: track.is_from_me,
+                        is_played: track.is_played,
                         is_ptt: track.is_ptt,
                         duration_secs: track.duration_secs,
                         waveform: track.waveform.clone(),

@@ -1358,10 +1358,12 @@ fn resample_waveform(waveform: Option<&[u8]>, count: usize) -> Vec<f64> {
         .collect()
 }
 
-fn audio_accent_color(_is_from_me: bool, scheme: ColorScheme) -> Color {
-    match scheme {
-        ColorScheme::Light => Color::rgb(0x1B, 0x87, 0x55),
-        ColorScheme::Dark => Color::rgb(0x1D, 0xAA, 0x61),
+fn audio_accent_color(is_from_me: bool, is_played: bool, scheme: ColorScheme) -> Color {
+    match (is_from_me, is_played, scheme) {
+        (false, true, _) => Color::rgb(0x33, 0x76, 0xD0),
+        (true, true, _) => Color::rgb(0x34, 0x7E, 0xE0),
+        (_, false, ColorScheme::Light) => Color::rgb(0x1B, 0x87, 0x55),
+        (_, false, ColorScheme::Dark) => Color::rgb(0x1D, 0xAA, 0x61),
     }
 }
 
@@ -1465,7 +1467,7 @@ fn build_audio_bubble(
             .into();
     }
 
-    let accent = audio_accent_color(msg.is_from_me, scheme);
+    let accent = audio_accent_color(msg.is_from_me, msg.is_played, scheme);
     let total_secs = if playback.is_active && playback.duration_secs > 0.0 {
         playback.duration_secs
     } else {
@@ -2396,6 +2398,7 @@ pub struct OutOfChatAudioProps {
     pub chat_name: String,
     pub avatar_uri: Option<String>,
     pub is_from_me: bool,
+    pub is_played: bool,
     pub is_ptt: bool,
     pub duration_secs: u32,
     pub waveform: Option<Vec<u8>>,
@@ -2414,6 +2417,7 @@ impl PartialEq for OutOfChatAudioProps {
         self.chat_name == other.chat_name
             && self.avatar_uri == other.avatar_uri
             && self.is_from_me == other.is_from_me
+            && self.is_played == other.is_played
             && self.is_ptt == other.is_ptt
             && self.duration_secs == other.duration_secs
             && self.waveform == other.waveform
@@ -2531,7 +2535,7 @@ impl Component for OutOfChatAudioBar {
             duration_secs: f64::from(input.duration_secs),
             rate: input.control.rate,
         });
-        let accent = audio_accent_color(input.is_from_me, scheme);
+        let accent = audio_accent_color(input.is_from_me, input.is_played, scheme);
         let total_secs = if playback.duration_secs > 0.0 {
             playback.duration_secs
         } else {
@@ -4718,6 +4722,7 @@ mod tests {
             is_from_me: false,
             is_delivered: false,
             is_read: false,
+            is_played: false,
             sender_jid: sender_jid.to_string(),
             sender_avatar_uri: None,
             text_content: Some("hi".to_string()),

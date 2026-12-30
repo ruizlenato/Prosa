@@ -296,6 +296,7 @@ impl Store {
                 is_from_me INTEGER NOT NULL DEFAULT 0,
                 is_delivered INTEGER NOT NULL DEFAULT 0,
                 is_read INTEGER NOT NULL DEFAULT 0,
+                is_played INTEGER NOT NULL DEFAULT 0,
                 text_content TEXT,
                 message_type TEXT NOT NULL,
                 media_type TEXT NOT NULL,
@@ -489,6 +490,7 @@ impl Store {
             .collect();
         drop(stmt);
         for (col, def) in [
+            ("is_played", "INTEGER NOT NULL DEFAULT 0"),
             ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
             ("quoted_message_id", "TEXT"),
             ("quoted_sender_jid", "TEXT"),
@@ -1053,7 +1055,8 @@ impl Store {
                     ELSE NULL
                 END AS quoted_proto,
                 m.mentioned_jids,
-                qm.mentioned_jids
+                qm.mentioned_jids,
+                COALESCE(m.is_played, 0)
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -1128,7 +1131,8 @@ impl Store {
                     ELSE NULL
                 END AS quoted_proto,
                 m.mentioned_jids,
-                qm.mentioned_jids
+                qm.mentioned_jids,
+                COALESCE(m.is_played, 0)
             FROM messages m
             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
             LEFT JOIN messages qm
@@ -1234,6 +1238,7 @@ impl Store {
                 is_from_me,
                 is_delivered: row.get::<_, i64>(2)? != 0,
                 is_read: row.get::<_, i64>(3)? != 0,
+                is_played: row.get::<_, i64>(24)? != 0,
                 sender_jid,
                 sender_avatar_uri,
                 text_content,
@@ -2031,11 +2036,11 @@ impl Store {
             .conn
             .prepare_cached(
                 "INSERT OR IGNORE INTO messages
-                 (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, text_content,
+                 (id, chat_jid, sender_jid, is_from_me, is_delivered, is_read, is_played, text_content,
                   message_type, media_type, timestamp, push_name, edited_at, raw_proto,
                   quoted_message_id, quoted_sender_jid, quoted_text, quoted_media_type,
                   mentioned_jids)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )?
             .execute(params![
                 msg.id,
@@ -2044,6 +2049,7 @@ impl Store {
                 i32::from(msg.is_from_me),
                 i32::from(msg.is_delivered),
                 i32::from(msg.is_read),
+                i32::from(msg.is_played),
                 msg.text_content,
                 msg.message_type,
                 msg.media_type,
@@ -2088,12 +2094,14 @@ impl Store {
                 self.conn
                     .prepare_cached(
                         "UPDATE messages SET is_delivered = MAX(is_delivered, ?2),
-                         is_read = MAX(is_read, ?3) WHERE id = ?1 AND is_from_me = 1",
+                         is_read = MAX(is_read, ?3), is_played = MAX(is_played, ?4)
+                         WHERE id = ?1 AND is_from_me = 1",
                     )?
                     .execute(params![
                         msg.id,
                         i32::from(msg.is_delivered),
                         i32::from(msg.is_read),
+                        i32::from(msg.is_played),
                     ])?;
             }
         }
@@ -2359,6 +2367,15 @@ impl Store {
             )?
             .execute(params![message_id, sender_jid, clean, timestamp])?;
         Ok(true)
+    }
+
+    pub fn mark_message_played(&self, id: &str) -> Result<bool, StoreError> {
+        let updated = self
+            .conn
+            .prepare_cached("UPDATE messages SET is_played = 1 WHERE id = ?1 AND is_played = 0")?
+            .execute(params![id])?
+            > 0;
+        Ok(updated)
     }
 
     pub fn mark_message_receipt(
@@ -3188,6 +3205,7 @@ mod tests {
             is_from_me: false,
             is_delivered: false,
             is_read: false,
+            is_played: false,
             text_content: Some("hi".to_string()),
             message_type: "text".to_string(),
             media_type: "text".to_string(),
@@ -3256,6 +3274,7 @@ mod tests {
                             is_from_me: false,
                             is_delivered: false,
                             is_read: false,
+                            is_played: false,
                             text_content: Some(id.to_string()),
                             message_type: "text".to_string(),
                             media_type: "text".to_string(),
@@ -3308,6 +3327,7 @@ mod tests {
                         is_from_me: true,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: None,
                         message_type: "image".to_string(),
                         media_type: "image".to_string(),
@@ -3421,6 +3441,7 @@ mod tests {
                         is_from_me: from_me,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some(id.to_string()),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -3462,6 +3483,7 @@ mod tests {
                     is_from_me: false,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("original".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3537,6 +3559,7 @@ mod tests {
                         is_from_me: false,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some("hi".to_string()),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -3562,6 +3585,7 @@ mod tests {
                         is_from_me: false,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some("hey".to_string()),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -3587,6 +3611,7 @@ mod tests {
                         is_from_me: false,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some("yo".to_string()),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -3642,6 +3667,7 @@ mod tests {
                     is_from_me: true,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("hello group".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3699,6 +3725,7 @@ mod tests {
                     is_from_me: true,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("waiting".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3745,6 +3772,7 @@ mod tests {
                     is_from_me: true,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("dedup".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3809,6 +3837,7 @@ mod tests {
                     is_from_me: true,
                     is_delivered: true,
                     is_read: true,
+                    is_played: false,
                     text_content: Some("My original message".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3835,6 +3864,7 @@ mod tests {
                     is_from_me: true,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("Got it".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3861,6 +3891,7 @@ mod tests {
                     is_from_me: false,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("Sounds good".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -3921,6 +3952,7 @@ mod tests {
                         is_from_me: false,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some(format!("msg {i}")),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -4055,6 +4087,7 @@ mod tests {
                         is_from_me: true,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some(text.to_string()),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -4148,6 +4181,7 @@ mod tests {
                     is_from_me: false,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("Parent caption".to_string()),
                     message_type: "image".to_string(),
                     media_type: "image".to_string(),
@@ -4239,6 +4273,7 @@ mod tests {
                         is_from_me: true,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: None,
                         message_type: mtype.to_string(),
                         media_type: mtype.to_string(),
@@ -4309,6 +4344,7 @@ mod tests {
             is_from_me: false,
             is_delivered: false,
             is_read: false,
+            is_played: false,
             text_content: Some(text.to_string()),
             message_type: "text".to_string(),
             media_type: "text".to_string(),
@@ -4422,6 +4458,7 @@ mod tests {
                     is_from_me: false,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: None,
                     message_type: "image".to_string(),
                     media_type: "image".to_string(),
@@ -4480,6 +4517,7 @@ mod tests {
                     is_from_me: false,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("hi".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -4545,6 +4583,7 @@ mod tests {
                         is_from_me: false,
                         is_delivered: false,
                         is_read: false,
+                        is_played: false,
                         text_content: Some(text.to_string()),
                         message_type: "text".to_string(),
                         media_type: "text".to_string(),
@@ -4852,6 +4891,7 @@ mod tests {
                     is_from_me: true,
                     is_delivered: false,
                     is_read: false,
+                    is_played: false,
                     text_content: Some("batch".to_string()),
                     message_type: "text".to_string(),
                     media_type: "text".to_string(),
@@ -4947,5 +4987,66 @@ mod tests {
             })
             .unwrap();
         assert!(!store.dm_missing_verified_name(saved_dm));
+    }
+
+    #[test]
+    fn mark_message_played_persists_and_migrates_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("messages.db");
+        let key = [0x41u8; 32];
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "key", key_literal(&key).as_str()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    chat_jid TEXT NOT NULL,
+                    sender_jid TEXT NOT NULL,
+                    is_from_me INTEGER NOT NULL DEFAULT 0,
+                    is_delivered INTEGER NOT NULL DEFAULT 0,
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    text_content TEXT,
+                    message_type TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    push_name TEXT NOT NULL DEFAULT '',
+                    edited_at INTEGER,
+                    raw_proto BLOB
+                );",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path, &key).unwrap();
+        let chat = "551100000099@s.whatsapp.net";
+        store
+            .save_message(
+                &NewMessage {
+                    id: "aud_1".to_string(),
+                    chat_jid: chat.to_string(),
+                    sender_jid: chat.to_string(),
+                    is_from_me: false,
+                    is_delivered: true,
+                    is_read: true,
+                    is_played: false,
+                    text_content: None,
+                    message_type: "audio".to_string(),
+                    media_type: "audio".to_string(),
+                    timestamp: 1000,
+                    push_name: "Ana".to_string(),
+                    edited_at: None,
+                    raw_proto: None,
+                    quoted_message_id: None,
+                    quoted_sender_jid: None,
+                    quoted_text: None,
+                    quoted_media_type: None,
+                    mentioned_jids: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(!store.get_recent_messages(chat, 10)[0].is_played);
+        assert!(store.mark_message_played("aud_1").unwrap());
+        assert!(!store.mark_message_played("aud_1").unwrap());
+        assert!(store.get_recent_messages(chat, 10)[0].is_played);
     }
 }
