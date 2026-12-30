@@ -455,6 +455,7 @@ pub enum Command {
 pub enum BackendEvent {
     LinkStatusChanged(LinkStatus),
     ChatsUpdated(Vec<ChatListItem>),
+    ArchivedChatsUpdated(Vec<ChatListItem>),
     StatusesUpdated(Vec<StatusGroup>),
     ProfilePictureUpdated(Option<String>),
     MessagesLoaded {
@@ -1518,6 +1519,11 @@ impl Worker {
                     .as_ref()
                     .map(Store::get_chat_list)
                     .unwrap_or_default();
+                let archived = self
+                    .store
+                    .as_ref()
+                    .map(Store::get_archived_chat_list)
+                    .unwrap_or_default();
                 let mut avatar_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let status_groups = self
@@ -1530,10 +1536,11 @@ impl Worker {
                         avatar_jids.push(group.sender_jid.clone());
                     }
                 }
-                if self.awaiting_initial_history || chats.is_empty() {
+                if self.awaiting_initial_history || (chats.is_empty() && archived.is_empty()) {
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Syncing));
                 } else {
                     self.emit(BackendEvent::ChatsUpdated(chats));
+                    self.emit(BackendEvent::ArchivedChatsUpdated(archived));
                     self.emit(BackendEvent::StatusesUpdated(status_groups));
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
                 }
@@ -1598,8 +1605,10 @@ impl Worker {
                 tracing::info!(count = done.count, "Offline sync completed");
                 if let Some(ref store) = self.store {
                     let chats = store.get_chat_list();
-                    if !chats.is_empty() {
+                    let archived = store.get_archived_chat_list();
+                    if !chats.is_empty() || !archived.is_empty() {
                         self.emit(BackendEvent::ChatsUpdated(chats));
+                        self.emit(BackendEvent::ArchivedChatsUpdated(archived));
                     }
                 }
                 if !self.awaiting_initial_history {
@@ -2652,6 +2661,9 @@ impl Worker {
             self.chats_dirty = false;
             if let Some(ref store) = self.store {
                 self.emit(BackendEvent::ChatsUpdated(store.get_chat_list()));
+                self.emit(BackendEvent::ArchivedChatsUpdated(
+                    store.get_archived_chat_list(),
+                ));
             }
         }
         if self.open_chat_dirty {
@@ -3114,6 +3126,11 @@ impl Worker {
             .as_ref()
             .map(Store::get_chat_list)
             .unwrap_or_default();
+        let archived = self
+            .store
+            .as_ref()
+            .map(Store::get_archived_chat_list)
+            .unwrap_or_default();
         let mut chat_jids: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
         chat_jids.extend(done.status_senders);
 
@@ -3136,13 +3153,15 @@ impl Worker {
         if self.awaiting_initial_history {
             if done.saved_messages > 0 || is_initial_messages_sync(done.sync_type) {
                 self.awaiting_initial_history = false;
-                if !chats.is_empty() {
+                if !chats.is_empty() || !archived.is_empty() {
                     self.emit(BackendEvent::ChatsUpdated(chats));
+                    self.emit(BackendEvent::ArchivedChatsUpdated(archived));
                     self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
                 }
             }
-        } else if !chats.is_empty() {
+        } else if !chats.is_empty() || !archived.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
+            self.emit(BackendEvent::ArchivedChatsUpdated(archived));
             self.emit(BackendEvent::LinkStatusChanged(LinkStatus::Connected));
         }
 
@@ -3539,7 +3558,14 @@ impl Worker {
             .mark_chat_read_all(&jid)
             .ok()
             .and_then(|(targets, max_ts, changed)| {
-                changed.then(|| (targets, max_ts, store.get_chat_list()))
+                changed.then(|| {
+                    (
+                        targets,
+                        max_ts,
+                        store.get_chat_list(),
+                        store.get_archived_chat_list(),
+                    )
+                })
             });
         self.enqueue_auto_images(&messages);
         self.enqueue_missing_video_hq_thumbs(&jid, &messages);
@@ -3551,8 +3577,9 @@ impl Worker {
             older_available,
         });
 
-        if let Some((targets, max_ts, chats)) = read_update {
+        if let Some((targets, max_ts, chats, archived)) = read_update {
             self.emit(BackendEvent::ChatsUpdated(chats));
+            self.emit(BackendEvent::ArchivedChatsUpdated(archived));
             self.spawn_mark_as_read(&jid, targets);
             self.queue_read_sync(&jid, max_ts);
         }
@@ -4206,8 +4233,10 @@ impl Worker {
         }
         let _ = store.mark_read_through(&canonical, timestamp_ms);
         let chats = store.get_chat_list();
-        if !chats.is_empty() {
+        let archived = store.get_archived_chat_list();
+        if !chats.is_empty() || !archived.is_empty() {
             self.emit(BackendEvent::ChatsUpdated(chats));
+            self.emit(BackendEvent::ArchivedChatsUpdated(archived));
         }
         if let Some(ref mut open) = self.open_chat
             && self.lid_dir.canonical_str(&open.jid) == canonical

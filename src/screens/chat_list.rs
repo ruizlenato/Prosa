@@ -246,7 +246,11 @@ impl Component for ChatListPanel {
 
         let list_content: View = if items.is_empty() {
             let empty_message = if search_empty {
-                "No chats yet"
+                if input.title == "Archived" {
+                    "No archived chats"
+                } else {
+                    "No chats yet"
+                }
             } else {
                 "No matching chats"
             };

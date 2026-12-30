@@ -76,6 +76,7 @@ struct ProsaApp {
     sync_total: i32,
     sync_completed_count: i32,
     chat_list: Arc<[Arc<ChatListItem>]>,
+    archived_list: Arc<[Arc<ChatListItem>]>,
     channel_list: Arc<[Arc<ChatListItem>]>,
     status_groups: Arc<[StatusGroup]>,
     typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
@@ -151,6 +152,7 @@ fn update_chat_list(
 fn coalesce_backend_events(events: Vec<BackendEvent>) -> Vec<BackendEvent> {
     let mut keep = vec![true; events.len()];
     let mut seen_chats = false;
+    let mut seen_archived = false;
     let mut seen_statuses = false;
     let mut seen_messages: HashSet<(&str, u64)> = HashSet::new();
 
@@ -161,6 +163,13 @@ fn coalesce_backend_events(events: Vec<BackendEvent>) -> Vec<BackendEvent> {
                     keep[index] = false;
                 } else {
                     seen_chats = true;
+                }
+            }
+            BackendEvent::ArchivedChatsUpdated(_) => {
+                if seen_archived {
+                    keep[index] = false;
+                } else {
+                    seen_archived = true;
                 }
             }
             BackendEvent::StatusesUpdated(_) => {
@@ -256,6 +265,8 @@ impl ProsaApp {
                         self.selected_chat_jid = None;
                         self.lightbox_message_id = None;
                         self.lightbox_items = Arc::from([]);
+                        self.chat_list = Arc::from([]);
+                        self.archived_list = Arc::from([]);
                         self.status_groups = Arc::from([]);
                         self.active_status_viewer = None;
                         self.screen = AppScreen::Welcome;
@@ -263,6 +274,9 @@ impl ProsaApp {
                 },
                 BackendEvent::ChatsUpdated(chats) => {
                     self.chat_list = update_chat_list(&self.chat_list, chats);
+                }
+                BackendEvent::ArchivedChatsUpdated(archived) => {
+                    self.archived_list = update_chat_list(&self.archived_list, archived);
                 }
                 BackendEvent::StatusesUpdated(groups) => {
                     self.status_groups = Arc::from(groups);
@@ -439,6 +453,7 @@ impl Component for ProsaApp {
             sync_total: 0,
             sync_completed_count: 0,
             chat_list: Arc::from([]),
+            archived_list: Arc::from([]),
             channel_list: Arc::from([]),
             status_groups: Arc::from([]),
             typing_by_chat: Arc::new(HashMap::new()),
@@ -693,6 +708,7 @@ impl Component for ProsaApp {
                     .callback(|(sender, index)| Message::OpenStatusViewer(sender, index));
                 View::component::<screens::home::HomeScreen>(screens::home::HomeProps {
                     chat_list: Arc::clone(&self.chat_list),
+                    archived_list: Arc::clone(&self.archived_list),
                     channel_list: Arc::clone(&self.channel_list),
                     status_groups: Arc::clone(&self.status_groups),
                     typing_by_chat: Arc::clone(&self.typing_by_chat),

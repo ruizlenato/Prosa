@@ -29,6 +29,7 @@ const MAX_LEFT_PANEL_WIDTH: f64 = 540.0;
 #[derive(Clone)]
 pub struct HomeProps {
     pub chat_list: Arc<[Arc<ChatListItem>]>,
+    pub archived_list: Arc<[Arc<ChatListItem>]>,
     pub channel_list: Arc<[Arc<ChatListItem>]>,
     pub status_groups: Arc<[StatusGroup]>,
     pub typing_by_chat: Arc<HashMap<String, Vec<TypingParticipant>>>,
@@ -62,6 +63,8 @@ pub struct HomeProps {
 impl PartialEq for HomeProps {
     fn eq(&self, other: &Self) -> bool {
         (Arc::ptr_eq(&self.chat_list, &other.chat_list) || self.chat_list == other.chat_list)
+            && (Arc::ptr_eq(&self.archived_list, &other.archived_list)
+                || self.archived_list == other.archived_list)
             && (Arc::ptr_eq(&self.channel_list, &other.channel_list)
                 || self.channel_list == other.channel_list)
             && (Arc::ptr_eq(&self.status_groups, &other.status_groups)
@@ -183,6 +186,7 @@ fn build_audio_track(
     let chat_item = input
         .chat_list
         .iter()
+        .chain(input.archived_list.iter())
         .chain(input.channel_list.iter())
         .find(|c| c.jid == chat_jid);
     let chat_name = chat_item
@@ -566,7 +570,16 @@ impl Component for HomeScreen {
             HomeMessage::CloseAudio => self.stop_audio(),
             HomeMessage::OpenAudioChat => {
                 if let Some(chat_jid) = self.active_audio.as_ref().map(|a| a.chat_jid.clone()) {
-                    self.selected_nav = "chats".to_string();
+                    let is_archived = context
+                        .input()
+                        .archived_list
+                        .iter()
+                        .any(|c| c.jid == chat_jid);
+                    self.selected_nav = if is_archived {
+                        "archived".to_string()
+                    } else {
+                        "chats".to_string()
+                    };
                     self.selected_chat = Some(chat_jid.clone());
                     (self.on_close_media).call(());
                     self.composer_focus_gen = self.composer_focus_gen.wrapping_add(1);
@@ -601,6 +614,20 @@ impl Component for HomeScreen {
                 "999+".to_string()
             } else {
                 unread_total.to_string()
+            })
+        } else {
+            None
+        };
+        let archived_unread_total: i64 = input
+            .archived_list
+            .iter()
+            .map(|item| item.unread_count)
+            .sum();
+        let archived_badge = if archived_unread_total > 0 {
+            Some(if archived_unread_total > 999 {
+                "999+".to_string()
+            } else {
+                archived_unread_total.to_string()
             })
         } else {
             None
@@ -664,7 +691,7 @@ impl Component for HomeScreen {
         };
         let out_of_chat_bar: Option<View> = match (&self.active_audio, &active_audio_control) {
             (Some(track), Some(control))
-                if self.selected_nav != "chats"
+                if (self.selected_nav != "chats" && self.selected_nav != "archived")
                     || self.selected_chat.as_deref() != Some(track.chat_jid.as_str()) =>
             {
                 Some(View::component::<chat_detail::OutOfChatAudioBar>(
@@ -796,49 +823,32 @@ impl Component for HomeScreen {
                 out_of_chat_bar,
                 context,
             )
-        } else if self.selected_nav == "chats" {
-            let selected_chat_name = self.selected_chat.as_ref().and_then(|jid| {
-                input
-                    .chat_list
+        } else if self.selected_nav == "chats" || self.selected_nav == "archived" {
+            let is_archived = self.selected_nav == "archived";
+            let active_list = if is_archived {
+                &input.archived_list
+            } else {
+                &input.chat_list
+            };
+            let list_title = if is_archived { "Archived" } else { "Chats" };
+            let selected_item = self.selected_chat.as_ref().and_then(|jid| {
+                active_list
                     .iter()
+                    .chain(input.chat_list.iter())
+                    .chain(input.archived_list.iter())
                     .find(|item| &item.jid == jid)
-                    .map(|item| item.display_name.clone())
             });
-            let selected_chat_avatar = self.selected_chat.as_ref().and_then(|jid| {
-                input
-                    .chat_list
-                    .iter()
-                    .find(|item| &item.jid == jid)
-                    .and_then(|item| item.avatar_uri.clone())
-            });
-            let selected_chat_saved = self
-                .selected_chat
-                .as_ref()
-                .and_then(|jid| {
-                    input
-                        .chat_list
-                        .iter()
-                        .find(|item| &item.jid == jid)
-                        .map(|item| item.contact_saved)
-                })
-                .unwrap_or(false);
-            let selected_chat_admins_only = self
-                .selected_chat
-                .as_ref()
-                .and_then(|jid| {
-                    input
-                        .chat_list
-                        .iter()
-                        .find(|item| &item.jid == jid)
-                        .map(|item| item.admins_only)
-                })
-                .unwrap_or(false);
+            let selected_chat_name = selected_item.map(|item| item.display_name.clone());
+            let selected_chat_avatar = selected_item.and_then(|item| item.avatar_uri.clone());
+            let selected_chat_saved = selected_item.map(|item| item.contact_saved).unwrap_or(false);
+            let selected_chat_admins_only =
+                selected_item.map(|item| item.admins_only).unwrap_or(false);
 
             let on_open_status =
                 context.callback(|(sender, index)| HomeMessage::OpenStatus(sender, index));
             let chat_list_panel = View::component::<chat_list::ChatListPanel>(chat_list::ChatListPanelProps {
-                title: "Chats".to_string(),
-                chats: Arc::clone(&input.chat_list),
+                title: list_title.to_string(),
+                chats: Arc::clone(active_list),
                 status_groups: Arc::clone(&input.status_groups),
                 typing_by_chat: Arc::clone(&input.typing_by_chat),
                 search_text: self.search_text.clone(),
@@ -995,6 +1005,17 @@ impl Component for HomeScreen {
                             ),
                         ),
                     ])
+                    .keyed_footer_menu_items([KeyedView::new(
+                        "archived",
+                        nav_item(
+                            "Archived chats",
+                            "archived",
+                            Icon::font("\u{E7B8}"),
+                            self.selected_nav == "archived",
+                            archived_badge.as_deref(),
+                            scheme,
+                        ),
+                    )])
                     .content(content)
                     .pane_footer(profile_footer(scheme, profile_uri, input.pane_open)),
             )

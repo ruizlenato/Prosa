@@ -709,6 +709,14 @@ impl Store {
     }
 
     pub fn get_chat_list(&self) -> Vec<ChatListItem> {
+        self.get_chat_list_by_archived(false)
+    }
+
+    pub fn get_archived_chat_list(&self) -> Vec<ChatListItem> {
+        self.get_chat_list_by_archived(true)
+    }
+
+    fn get_chat_list_by_archived(&self, archived: bool) -> Vec<ChatListItem> {
         let sql = r"
             SELECT
                 c.jid,
@@ -752,7 +760,7 @@ impl Store {
             LEFT JOIN contacts ct ON ct.jid = c.jid
             LEFT JOIN messages m ON m.id = c.last_message_id
             LEFT JOIN contacts sct ON sct.jid = m.sender_jid
-            WHERE c.archived = 0
+            WHERE c.archived = ?1
               AND c.jid NOT LIKE '%@newsletter'
               AND c.jid NOT LIKE '%@broadcast'
               AND c.jid NOT LIKE '%@status'
@@ -762,7 +770,7 @@ impl Store {
         let Ok(mut stmt) = self.conn.prepare_cached(sql) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map([], |row| {
+        let Ok(rows) = stmt.query_map(params![i32::from(archived)], |row| {
             let jid: String = row.get(0)?;
             let raw_display: String = row.get(1)?;
             let contact_saved: bool = row.get::<_, i64>(2)? != 0;
@@ -5379,5 +5387,47 @@ mod tests {
             store.get_chat_notification_info(archived),
             (false, true, "Archived Group".to_string(), false)
         );
+    }
+
+    #[test]
+    fn get_archived_chat_list_returns_only_archived_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("messages.db"), &[0x55u8; 32]).unwrap();
+        let active = "551199990001@s.whatsapp.net";
+        let archived = "551199990002@s.whatsapp.net";
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: active.to_string(),
+                    name: "Active".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 1000,
+                    archived: false,
+                },
+                false,
+            )
+            .unwrap();
+        store
+            .upsert_chat(
+                &NewChat {
+                    jid: archived.to_string(),
+                    name: "Archived".to_string(),
+                    muted: false,
+                    pinned: false,
+                    last_message_time: 2000,
+                    archived: true,
+                },
+                false,
+            )
+            .unwrap();
+
+        let active_list = store.get_chat_list();
+        assert_eq!(active_list.len(), 1);
+        assert_eq!(active_list[0].jid, active);
+
+        let archived_list = store.get_archived_chat_list();
+        assert_eq!(archived_list.len(), 1);
+        assert_eq!(archived_list[0].jid, archived);
     }
 }
